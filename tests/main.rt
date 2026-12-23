@@ -7,9 +7,18 @@ mod scheduling;
 mod primitives;
 
 use nanio::{Error, Result};
+use std::panic::Location;
+use std::sync::Mutex;
 
+static FAILURE: Mutex<Option<Location<'static>>> = Mutex::new(None);
+
+#[partial]
+#[track_caller]
 fn require(ok: bool) -> Result<()> {
-    if ok { Ok(()) } else { Err(Error::InvalidData) }
+    if ok { return Ok(()); }
+    let mut failure = FAILURE.lock();
+    if failure.is_none() { *failure = Some(Location::caller()); }
+    Err(Error::InvalidData)
 }
 
 #[partial]
@@ -32,6 +41,9 @@ fn main() -> u8 {
             0
         }
         Err(error) => {
+            if let Some(location) = FAILURE.lock().take() {
+                let _ = writeln!(std::io::stderr(), "检查条件未满足，文件 {}，第 {} 行", location.file(), location.line());
+            }
             let _ = writeln!(std::io::stderr(), "运行时验证失败 {error}");
             1
         }

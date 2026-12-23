@@ -1,0 +1,98 @@
+use super::{Registry, Status};
+use crate::{Error, Signal, checked, ffi};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy)]
+pub(super) struct Alarm {
+    at: u64,
+    id: u64,
+}
+
+impl Alarm {
+    fn before(self, other: Alarm) -> bool {
+        self.at < other.at || (self.at == other.at && self.id < other.id)
+    }
+}
+
+impl Registry {
+    pub(super) fn deadline(&self) -> u64 {
+        match self.timers.first() {
+            Some(alarm) => alarm.at,
+            None => u64::MAX,
+        }
+    }
+
+    fn put(&mut self, index: usize, alarm: Alarm) {
+        if let Some(place) = self.timers.get_mut(index) { *place = alarm; }
+        if let Some(slot) = self.slot(alarm.id) {
+            if let Status::Timer(position, _) = &mut slot.status { *position = index; }
+        }
+    }
+
+    #[partial]
+    fn rise(&mut self, mut index: usize, alarm: Alarm) {
+        while index > 0 {
+            let parent = index.wrapping_sub(1) >> 1;
+            let Some(&above) = self.timers.get(parent) else { break; };
+            if !alarm.before(above) { break; }
+            self.put(index, above);
+            index = parent;
+        }
+        self.put(index, alarm);
+    }
+
+    #[partial]
+    pub(super) fn insert_timer(&mut self, at: u64, id: u64) {
+        let index = self.timers.len();
+        let alarm = Alarm { at, id };
+        self.timers.push(alarm);
+        if index != 0 { self.rise(index, alarm); }
+    }
+
+    #[partial]
+    pub(super) fn remove_timer(&mut self, mut index: usize) {
+        let Some(tail) = self.timers.pop() else { return; };
+        if index >= self.timers.len() { return; }
+        if index != 0 {
+            if let Some(&parent) = self.timers.get(index.wrapping_sub(1) >> 1) {
+                if tail.before(parent) {
+                    self.rise(index, tail);
+                    return;
+                }
+            }
+        }
+        while index < self.timers.len() >> 1 {
+            let left = (index << 1) | 1;
+            let Some(&first) = self.timers.get(left) else { break; };
+            let right = left.wrapping_add(1);
+            let (child, next) = match self.timers.get(right) {
+                Some(&second) if second.before(first) => (right, second),
+                _ => (left, first),
+            };
+            if !next.before(tail) { break; }
+            self.put(index, next);
+            index = child;
+        }
+        self.put(index, tail);
+    }
+
+    #[partial]
+    pub(super) fn expire(&mut self, wakes: &mut VecDeque<Signal>) -> bool {
+        let mut now = 0;
+        let result = if self.closed { Err(Error::Closed) } else { checked(ffi::nio_clock(&mut now)) };
+        let mut advanced = false;
+        for _ in 0..64 {
+            let Some(&alarm) = self.timers.first() else { break; };
+            if result.is_ok() && alarm.at > now { break; }
+            self.remove_timer(0);
+            let Some(slot) = self.slot(alarm.id) else { continue; };
+            if !matches!(slot.status, Status::Timer(_, _)) { continue; }
+            let previous = std::mem::replace(&mut slot.status, Status::Elapsed(result));
+            if let Status::Timer(_, signal) = previous { wakes.push_back(signal); }
+            self.pending = self.pending.saturating_sub(1);
+            ffi::nio_log("定时器结束".as_bytes(), alarm.id, result.unwrap_or(-1));
+            advanced = true;
+        }
+        advanced
+    }
+}

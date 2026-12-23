@@ -4,6 +4,11 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.nanio.crate.needs use impl-std-fmt-Display-for-Error-fmt-returns-goal
 
+pub from Rattle.nanio.crate.proofs.Job use
+    job-impl-Job-new-by_hand, job-impl-Job-advance-by_hand, job-impl-Drop-for-Job-drop-by_hand
+
+pub mod Job
+
 pub impl-std-fmt-Display-for-Error-fmt-returns {𝓁} : impl-std-fmt-Display-for-Error-fmt-returns-goal {𝓁}
 impl-std-fmt-Display-for-Error-fmt-returns known =
     let wrote = known.pad.ensures.value in

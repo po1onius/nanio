@@ -1,9 +1,134 @@
 use crate::require;
-use nanio::{Either, Error, Result, Runtime, current, join, select, yield_now};
-use nanio::net::TcpListener;
+use nanio::{Either, Error, Handle, Result, Runtime, current, join, select, yield_now};
+use nanio::net::{TcpListener, TcpStream};
 use nanio::time::{Duration, interval, now, sleep_ms, timeout};
 use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::thread;
+
+struct Tracked {
+    started: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    completes: bool,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+impl Future for Tracked {
+    type Output = usize;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<usize> {
+        self.started.store(true, Ordering::Release);
+        if self.completes { Poll::Ready(37) } else { Poll::Pending }
+    }
+
+    fn finish(pin self) {}
+}
+
+#[partial]
+fn drop_order() -> Result<()> {
+    let runtime = Runtime::new(2)?;
+    for i in 0..32 {
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let completes = i & 1 == 0;
+        let job = runtime.spawn(Tracked { started: started.clone(), dropped: dropped.clone(), completes })?;
+        if completes {
+            require(job.join()? == 37)?;
+        } else {
+            while !started.load(Ordering::Acquire) { thread::yield_now(); }
+            require(job.abort())?;
+            require(matches!(job.join(), Err(Error::Cancelled)))?;
+        }
+        require(dropped.load(Ordering::Acquire))?;
+    }
+    Ok(())
+}
+
+#[partial]
+async fn gated(gate: Arc<Barrier>, finish: bool) -> Result<u64> {
+    gate.wait();
+    gate.wait();
+    if !finish { sleep_ms(60000).await?; }
+    Ok(29)
+}
+
+#[partial]
+fn first_poll() -> Result<()> {
+    let runtime = Runtime::new(1)?;
+    let gate = Arc::new(Barrier::new(2));
+    let running = runtime.spawn(gated(gate.clone(), true))?;
+    gate.wait();
+    let started = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let waiting = runtime.spawn(Tracked {
+        started: started.clone(), dropped: dropped.clone(), completes: true,
+    });
+    let queued = match &waiting {
+        Ok(task) => task.abort(),
+        Err(_) => false,
+    };
+    let active = running.abort();
+    gate.wait();
+    require(queued && active)?;
+    require(running.join()?? == 29)?;
+    require(matches!(waiting?.join(), Err(Error::Cancelled)))?;
+    require(!started.load(Ordering::Acquire) && dropped.load(Ordering::Acquire))?;
+    let pending = runtime.spawn(gated(gate.clone(), false))?;
+    gate.wait();
+    let cancelled = pending.abort();
+    gate.wait();
+    require(cancelled && matches!(pending.join(), Err(Error::Cancelled)))?;
+    Ok(())
+}
+
+#[partial]
+async fn thread_id() -> thread::ThreadId {
+    thread::current().id()
+}
+
+#[partial]
+async fn visit(foreign: Handle) -> Result<()> {
+    let home = thread::current().id();
+    let local = nanio::spawn(thread_id())?;
+    let other = foreign.spawn(thread_id())?;
+    require(local.await? == home)?;
+    require(other.await? != home)?;
+    require(thread::current().id() == home)?;
+    let again = nanio::spawn(thread_id())?;
+    require(again.await? == home)
+}
+
+#[partial]
+fn cross_runtime() -> Result<()> {
+    let a = Runtime::new(1)?;
+    let b = Runtime::new(1)?;
+    let first = a.spawn(visit(b.handle()))?;
+    let second = b.spawn(visit(a.handle()))?;
+    first.join()??;
+    second.join()??;
+    let expected = b.spawn(thread_id())?.join()?;
+    let other = b.handle();
+    let found = a.block_on(async move { other.spawn(thread_id())?.await })??;
+    require(expected == found)?;
+    let closed = a.handle();
+    a.shutdown();
+    b.spawn(visit_closed(closed))?.join()??;
+    Ok(())
+}
+
+#[partial]
+async fn visit_closed(closed: Handle) -> Result<()> {
+    require(matches!(closed.spawn(thread_id()), Err(Error::Closed)))?;
+    let job = nanio::spawn(thread_id())?;
+    require(job.await? == thread::current().id())
+}
 
 #[partial]
 async fn parallel(gate: Arc<Barrier>) -> thread::ThreadId {
@@ -106,6 +231,10 @@ fn racing() -> Result<()> {
 #[partial]
 fn stopping() -> Result<()> {
     let pool = Runtime::with_depth(1, 2)?;
+    pool.spawn(timer_burst())?.join()??;
+    pool.spawn(timer_cancellations())?.join()??;
+    require(pool.metrics().pending_io == 0)?;
+    pool.spawn(accept_burst())?.join()??;
     let handle = pool.handle();
     let task = handle.spawn(long_wait())?;
     pool.spawn(yield_now())?.join()??;
@@ -129,6 +258,151 @@ pub fn run() -> Result<()> {
     require(matches!(Runtime::new(0), Err(Error::InvalidInput)))?;
     require(matches!(Runtime::with_depth(1, 0), Err(Error::InvalidInput)))?;
     require(matches!(current(), Err(Error::OutsideRuntime)))?;
+    drop_order()?;
+    first_poll()?;
+    cross_runtime()?;
     racing()?;
-    stopping()
+    stopping()?;
+    cross_thread()?;
+    task_shutdown()
+}
+
+#[partial]
+async fn parked_signal(tx: nanio::sync::oneshot::Sender<nanio::Signal>) -> Result<()> {
+    let signal = current()?;
+    let id = signal.id();
+    tx.send(signal).map_err(|_| Error::Closed)?;
+    let asleep = sleep_ms(60000).await;
+    require(current()?.id() == id)?;
+    asleep
+}
+
+#[partial]
+async fn ping() -> Result<u64> {
+    let id = current()?.id();
+    yield_now().await?;
+    require(current()?.id() == id)?;
+    Ok(id)
+}
+
+#[partial]
+fn cross_thread() -> Result<()> {
+    let runtime = Runtime::with_depth(1, 2)?;
+    let mut old: Option<nanio::Signal> = None;
+    for i in 0..32 {
+        let (tx, rx) = nanio::sync::oneshot::channel();
+        let task = runtime.spawn(parked_signal(tx))?;
+        let active = runtime.block_on(rx)??;
+        require(active.id() == task.id())?;
+        if let Some(previous) = old.take() {
+            require(active.id() != previous.id())?;
+            previous.wake();
+        }
+        if i < 2 { runtime.block_on(sleep_ms(2))??; }
+        let ping = runtime.spawn(ping())?;
+        let ping_id = ping.id();
+        require(ping.join()?? == ping_id)?;
+        require(runtime.metrics().pending_io >= 1)?;
+        let remote = active.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            for _ in 0..256 { remote.wake(); }
+        }).map_err(|_| Error::Exhausted)?;
+        for _ in 0..32 { active.wake(); }
+        require(task.abort())?;
+        require(matches!(task.join(), Err(Error::Cancelled)))?;
+        worker.join();
+        old = Some(active);
+    }
+    runtime.shutdown();
+    if let Some(stale) = old { stale.wake(); }
+    Ok(())
+}
+
+#[partial]
+fn task_shutdown() -> Result<()> {
+    let runtime = Runtime::new(2)?;
+    let handle = runtime.handle();
+    let pending = runtime.spawn(long_wait())?;
+    while runtime.metrics().pending_io == 0 {
+        require(!pending.is_finished())?;
+        thread::yield_now();
+    }
+    let closer = handle.spawn(async move {
+        runtime.shutdown();
+        17u32
+    })?;
+    require(closer.join()? == 17)?;
+    require(!pending.abort())?;
+    require(matches!(pending.join(), Err(Error::Cancelled)))?;
+    require(matches!(handle.spawn(ping()), Err(Error::Closed)))?;
+    Ok(())
+}
+
+#[partial]
+async fn progress_watch(stop: Arc<AtomicBool>) -> Result<()> {
+    while !stop.load(Ordering::Acquire) { yield_now().await?; }
+    Ok(())
+}
+
+#[partial]
+async fn alarm(at: Duration) -> Result<()> {
+    nanio::time::sleep_until(at).await?;
+    require(now()? >= at)
+}
+
+#[partial]
+async fn timer_burst() -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let active = nanio::spawn(progress_watch(stop.clone()))?;
+    let at = now()?.saturating_add(Duration::from_millis(4));
+    let mut alarms = Vec::new();
+    for _ in 0..128 { alarms.push(nanio::spawn(alarm(at))?); }
+    for alarm in alarms { alarm.await??; }
+    stop.store(true, Ordering::Release);
+    active.await??;
+    Ok(())
+}
+
+#[partial]
+async fn timer_cancellations() -> Result<()> {
+    let first = now()?.saturating_add(Duration::from_millis(4));
+    let mut timers = Vec::new();
+    for i in 0..257u64 {
+        let rank = i.wrapping_mul(149) % 257;
+        let delay = if rank & 1 == 0 { Duration::from_micros(rank) } else { Duration::from_secs(rank) };
+        let task = nanio::spawn(alarm(first.saturating_add(delay)))?;
+        timers.push((rank, task));
+    }
+    yield_now().await?;
+    for (rank, task) in &timers {
+        if *rank & 1 != 0 { require(task.abort())?; }
+    }
+    while let Some((rank, task)) = timers.pop() {
+        if rank & 1 != 0 {
+            require(matches!(task.await, Err(Error::Cancelled)))?;
+        } else {
+            task.await??;
+        }
+    }
+    Ok(())
+}
+
+#[partial]
+async fn accept_burst() -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let active = nanio::spawn(progress_watch(stop.clone()))?;
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    for _ in 0..128 {
+        let cancelled = select(listener.accept(), async {}).await;
+        require(matches!(cancelled, Either::Right(())))?;
+    }
+    let client = TcpStream::connect("127.0.0.1", listener.local_port()?).await?;
+    let server = listener.accept().await?;
+    client.write_all(b"ok").await?;
+    let mut received = [0u8; 2];
+    server.read_exact(&mut received).await?;
+    require(received == [111, 107])?;
+    stop.store(true, Ordering::Release);
+    active.await??;
+    Ok(())
 }

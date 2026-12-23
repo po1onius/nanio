@@ -89,5 +89,46 @@ pub fn run() -> Result<()> {
     rt.block_on(cancel_io())??;
     rt.block_on(tcp("127.0.0.1"))??;
     rt.block_on(tcp("::1"))??;
+    let narrow = Runtime::with_depth(2, 2)?;
+    narrow.spawn(staged_cancel())?.join()??;
+    narrow.spawn(cancel_files())?.join()??;
     Ok(())
+}
+
+#[partial]
+async fn staged_cancel() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let peer = TcpStream::connect("127.0.0.1", listener.local_port()?).await?;
+    let conn = listener.accept().await?;
+    let mut small = [0u8; 64];
+    let mut large = vec![29u8; 65536];
+    for i in 0..96u8 {
+        if i & 1 == 0 {
+            let pending = select(conn.read(&mut large), immediate()).await;
+            require(matches!(pending, Either::Right(())))?;
+        } else {
+            let pending = select(conn.read(&mut small), immediate()).await;
+            require(matches!(pending, Either::Right(())))?;
+        }
+        let block = [i; 64];
+        peer.write_all(&block).await?;
+        conn.read_exact(&mut small).await?;
+        require(small == block)?;
+    }
+    require(large == vec![29u8; 65536])?;
+    peer.shutdown().await?;
+    require(conn.read(&mut large).await? == 0)?;
+    Ok(())
+}
+
+#[partial]
+async fn cancel_files() -> Result<()> {
+    let path = "pending.bin";
+    fs::write(path, b"ring").await?;
+    for _ in 0..128 {
+        let result = select(fs::File::open(path), immediate()).await;
+        require(matches!(result, Either::Right(())))?;
+        require(fs::read(path).await? == b"ring".to_vec())?;
+    }
+    fs::remove_file(path).await
 }

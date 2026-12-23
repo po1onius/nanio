@@ -1,50 +1,119 @@
 use crate::{Error, Result, ffi};
 use crate::driver::Driver;
-use dispatch::{Job, Step};
+use crate::job::Job;
+use dispatch::Step;
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use crate::task::{Active, Work};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
+const QUEUED: usize = 1;
+const CANCEL: usize = 2;
+const FINISHED: usize = 4;
+const LANE_SHIFT: usize = 3;
+const SLOT_SHIFT: usize = 11;
+const MAX_WORKERS: usize = 256;
+const MOVE_LIMIT: usize = 32;
+const EXTERNAL: usize = usize::MAX;
+const BUDGET: usize = 128;
+
+#[derive(Drop)]
+struct ParkState {
+    ready: bool,
+    sleeping: bool,
+}
+
 #[derive(Drop)]
 struct Parker {
-    ready: Mutex<bool>,
+    handle: Handle,
+    id: u64,
+    state: Mutex<ParkState>,
     changed: Condvar,
 }
 
 impl Parker {
     #[partial]
     fn wait(&self) {
-        let mut ready = self.changed.wait_while(self.ready.lock(), |flag| !*flag);
-        *ready = false;
+        let mut state = self.changed.wait_while(self.state.lock(), |s| {
+            s.sleeping = !s.ready;
+            s.sleeping
+        });
+        state.sleeping = false;
+        state.ready = false;
     }
 
     #[partial]
     fn wake(&self) {
-        *self.ready.lock() = true;
-        self.changed.notify_one();
+        let mut state = self.state.lock();
+        state.ready = true;
+        if state.sleeping {
+            state.sleeping = false;
+            drop(state);
+            self.changed.notify_one();
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Control {
+    handle: Handle,
+    id: u64,
+    state: AtomicUsize,
+}
+
+impl Control {
+    #[partial]
+    fn schedule(&self, reason: usize, local: bool) -> bool {
+        let before = self.state.fetch_or(QUEUED | reason, Ordering::AcqRel);
+        if before & FINISHED != 0 { return false; }
+        if before & QUEUED != 0 || before == 0 { return true; }
+        let index = (before >> LANE_SHIFT) & (MAX_WORKERS - 1);
+        let slot = (before >> SLOT_SHIFT).saturating_sub(1);
+        let here = if local { local_worker(&self.handle.core) } else { EXTERNAL };
+        if here == index && defer(slot, self.id) { return true; }
+        let Some(core) = self.handle.core.upgrade() else { return false; };
+        core.resume(index, slot, self.id, here)
     }
 }
 
 #[derive(Clone, Drop)]
-pub struct Signal {
-    local: Option<Arc<Parker>>,
-    core: Weak<Core>,
-    id: u64,
+enum Target {
+    Root(Arc<Parker>),
+    Task(Arc<Control>),
+}
+
+#[derive(Clone, Drop)]
+pub struct Signal(Target);
+
+#[derive(Drop)]
+struct Local {
+    signal: Cell<Option<Signal>>,
+    worker: Cell<usize>,
+    handoff: Cell<(usize, u64)>,
+    yielded: Cell<bool>,
+    budget: Cell<usize>,
+    issued: Cell<usize>,
+    driver: Cell<Weak<Driver>>,
 }
 
 std::thread_local! {
-    static CURRENT: Cell<Option<Signal>> = Cell::new(None);
+    static CURRENT: Local = const { Local {
+        signal: Cell::new(None), worker: Cell::new(EXTERNAL), handoff: Cell::new((EXTERNAL, 0)),
+        yielded: Cell::new(false),
+        budget: Cell::new(0), issued: Cell::new(EXTERNAL), driver: Cell::new(Weak::new()),
+    } };
 }
 
 #[partial]
 pub fn current() -> Result<Signal> {
-    let signal = CURRENT.try_with(|cell| {
-        let signal = cell.replace(None);
-        cell.set(signal.clone());
-        signal
+    let signal = CURRENT.try_with(|local| {
+        let signal = local.signal.replace(None);
+        let copy = signal.clone();
+        local.signal.set(signal);
+        copy
     });
     match signal {
         Ok(Some(signal)) => Ok(signal),
@@ -53,32 +122,149 @@ pub fn current() -> Result<Signal> {
 }
 
 #[partial]
-fn enter(signal: Option<Signal>) {
-    let _ = CURRENT.try_with(|cell| cell.set(signal));
+fn local_worker(core: &Weak<Core>) -> usize {
+    CURRENT.try_with(|local| {
+        let signal = local.signal.replace(None);
+        let index = match &signal {
+            Some(active) if core.ptr_eq(&active.handle_ref().core) => local.worker.get(),
+            _ => EXTERNAL,
+        };
+        local.signal.set(signal);
+        index
+    }).unwrap_or(EXTERNAL)
+}
+
+#[partial]
+fn defer(slot: usize, id: u64) -> bool {
+    CURRENT.try_with(|local| {
+        if local.handoff.get().0 != EXTERNAL { return false; }
+        local.handoff.set((slot, id));
+        true
+    }).unwrap_or(false)
+}
+
+#[partial]
+fn set_driver(value: Weak<Driver>) {
+    let _ = CURRENT.try_with(|local| local.driver.set(value));
+}
+
+#[partial]
+fn enter(signal: Option<Signal>, worker: usize) {
+    let _ = CURRENT.try_with(|local| {
+        local.worker.set(worker);
+        local.issued.set(if signal.is_some() { 0 } else { EXTERNAL });
+        local.budget.set(if signal.is_some() { BUDGET } else { 0 });
+        local.yielded.set(false);
+        local.signal.set(signal);
+    });
+}
+
+#[inline]
+#[partial]
+pub(crate) fn cooperate() -> bool {
+    CURRENT.try_with(|local| {
+        let left = local.budget.get();
+        if left != 0 {
+            local.budget.set(left.wrapping_sub(1));
+            return true;
+        }
+        let signal = local.signal.replace(None);
+        let active = signal.is_some();
+        local.signal.set(signal);
+        if active {
+            local.budget.set(BUDGET);
+            local.yielded.set(true);
+        }
+        !active
+    }).unwrap_or(true)
+}
+
+#[partial]
+fn replenish() -> bool {
+    CURRENT.try_with(|local| {
+        local.budget.set(BUDGET);
+        local.issued.set(0);
+        local.yielded.replace(false)
+    }).unwrap_or(false)
+}
+
+#[partial]
+fn placement(owner: &Weak<Core>, id: u64, lanes: usize) -> Result<usize> {
+    if lanes == 1 { return Ok(0); }
+    let issued = CURRENT.try_with(|local| {
+        let issued = local.issued.get();
+        local.issued.set(issued.saturating_add(1));
+        issued
+    }).unwrap_or(EXTERNAL);
+    if issued < lanes.saturating_mul(2) {
+        let here = local_worker(owner);
+        if here != EXTERNAL {
+            return here.wrapping_add(issued).checked_rem(lanes).ok_or(Error::Closed);
+        }
+    }
+    let stripe = if issued == EXTERNAL || issued < lanes.saturating_mul(2) {
+        id
+    } else if issued < lanes.saturating_mul(32) {
+        id >> 3
+    } else if issued < lanes.saturating_mul(128) {
+        id >> 5
+    } else {
+        id >> 7
+    };
+    (stripe as usize).checked_rem(lanes).ok_or(Error::Closed)
 }
 
 impl Signal {
+    fn handle_ref(&self) -> &Handle {
+        match &self.0 {
+            Target::Root(root) => &root.handle,
+            Target::Task(task) => &task.handle,
+        }
+    }
+
     pub fn id(&self) -> u64 {
-        self.id
+        match &self.0 {
+            Target::Root(root) => root.id,
+            Target::Task(task) => task.id,
+        }
     }
 
     #[partial]
     pub fn wake(&self) {
-        if let Some(parker) = &self.local {
-            parker.wake();
-        } else if let Some(core) = self.core.upgrade() {
-            core.schedule(self.id, false);
+        self.notify(true);
+    }
+
+    #[partial]
+    pub(crate) fn wake_home(&self) {
+        self.notify(false);
+    }
+
+    #[partial]
+    fn notify(&self, local: bool) {
+        match &self.0 {
+            Target::Root(root) => root.wake(),
+            Target::Task(task) => { task.schedule(0, local); }
         }
     }
 
     #[partial]
     pub(crate) fn driver(&self) -> Result<Arc<Driver>> {
-        let core = self.core.upgrade().ok_or(Error::Closed)?;
-        Ok(core.driver.clone())
+        let driver = CURRENT.try_with(|local| {
+            let driver = local.driver.replace(Weak::new());
+            let value = driver.upgrade();
+            local.driver.set(driver);
+            value
+        });
+        if let Ok(Some(driver)) = driver { return Ok(driver); }
+        let owner = &self.handle_ref().core;
+        let core = owner.upgrade().ok_or(Error::Closed)?;
+        let driver = core.io_driver(local_worker(owner))?;
+        set_driver(Arc::downgrade(&driver));
+        Ok(driver)
     }
 
     pub fn handle(&self) -> Handle {
-        Handle { core: self.core.clone() }
+        self.handle_ref().clone()
     }
 }
 
@@ -95,14 +281,19 @@ impl Future for Yield {
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
         if self.0 { return Poll::Ready(Ok(())); }
-        match current() {
-            Ok(signal) => {
-                self.0 = true;
-                signal.wake();
-                Poll::Pending
+        let local = CURRENT.try_with(|local| {
+            if local.worker.get() == EXTERNAL { return false; }
+            local.yielded.set(true);
+            true
+        }).unwrap_or(false);
+        if !local {
+            match current() {
+                Ok(signal) => signal.wake(),
+                Err(error) => return Poll::Ready(Err(error)),
             }
-            Err(error) => Poll::Ready(Err(error)),
         }
+        self.0 = true;
+        Poll::Pending
     }
 
     fn finish(pin self) {}
@@ -111,8 +302,17 @@ impl Future for Yield {
 #[derive(Drop)]
 struct Output<T> {
     done: bool,
-    value: Option<Result<T>>,
+    blocking: bool,
+    value: Option<Result<Box<T>>>,
     waiter: Option<Signal>,
+}
+
+impl<T: Drop> Output<T> {
+    #[partial]
+    fn take(&mut self) -> Result<T> {
+        let value = self.value.take().ok_or(Error::Consumed)??;
+        Ok(*value)
+    }
 }
 
 #[derive(Drop)]
@@ -124,42 +324,42 @@ struct Completion<T> {
 impl<T: Drop> Completion<T> {
     fn new() -> Completion<T> {
         Completion {
-            state: Mutex::new(Output { done: false, value: None, waiter: None }),
+            state: Mutex::new(Output { done: false, blocking: false, value: None, waiter: None }),
             changed: Condvar::new(),
         }
     }
 
     #[partial]
-    fn finish(&self, result: Result<T>) {
-        let wake = {
+    fn finish(&self, result: Result<Box<T>>) {
+        let (wake, blocking) = {
             let mut state = self.state.lock();
             if state.done { return; }
             state.done = true;
             state.value = Some(result);
-            state.waiter.take()
+            (state.waiter.take(), state.blocking)
         };
-        self.changed.notify_all();
+        if blocking { self.changed.notify_one(); }
         if let Some(signal) = wake { signal.wake(); }
     }
 }
 
 #[derive(Drop)]
 pub struct JoinHandle<T> {
-    signal: Signal,
+    control: Arc<Control>,
     completion: Arc<Completion<T>>,
 }
 
 impl<T> JoinHandle<T> {
     pub fn id(&self) -> u64 {
-        self.signal.id
+        self.control.id
     }
 
     #[partial]
     pub fn abort(&self) -> bool {
-        match self.signal.core.upgrade() {
-            Some(core) => core.schedule(self.signal.id, true),
-            None => false,
-        }
+        if self.is_finished() { return false; }
+        let Some(core) = self.control.handle.core.upgrade() else { return false; };
+        if core.closed.load(Ordering::Acquire) { return false; }
+        self.control.schedule(CANCEL, false)
     }
 
     #[partial]
@@ -172,8 +372,11 @@ impl<T: Drop> JoinHandle<T> {
     #[partial]
     pub fn join(self) -> Result<T> {
         if current().is_ok() { return Err(Error::WouldBlock); }
-        let mut state = self.completion.changed.wait_while(self.completion.state.lock(), |s| !s.done);
-        state.value.take().unwrap_or(Err(Error::Consumed))
+        let mut state = self.completion.changed.wait_while(self.completion.state.lock(), |s| {
+            s.blocking = !s.done;
+            s.blocking
+        });
+        state.take()
     }
 }
 
@@ -182,9 +385,10 @@ impl<T: Drop> Future for JoinHandle<T> {
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<T>> {
+        if !cooperate() { return Poll::Pending; }
         let mut state = self.completion.state.lock();
         if state.done {
-            return Poll::Ready(state.value.take().unwrap_or(Err(Error::Consumed)));
+            return Poll::Ready(state.take());
         }
         match current() {
             Ok(signal) => {
@@ -199,138 +403,452 @@ impl<T: Drop> Future for JoinHandle<T> {
 }
 
 #[keyed_by(Work)]
-struct Running<F: Work> {
-    future: Active<F>,
+struct Delivery<F: Work> {
     completion: Arc<Completion<F::Output>>,
-    ghost output_safe: { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ },
+    value: Option<Box<F::Output>>,
+    ghost safe: { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ },
 }
 
-impl<F: Work> Drop for Running<F> {
+impl<F: Work> Delivery<F> {
     #[partial]
-    fn drop(&mut self)
+    fn poll(&mut self, future: &pin mut F) -> bool
+        requires can_drop { (call : _) → F-Drop.drop-allows call future.old panic → ⊥ }
+        requires can_poll { self.old.value ≡ None → specs.Safe F-Future F-Drop future.old }
+        ensures drop_ok { (call : _) → F-Drop.drop-allows call future.new panic → ⊥ }
+        ensures next { self.new.value ≡ None → specs.Safe F-Future F-Drop future.new }
         panics_only_if { ⊥ }
     {
-        if self.future.cancel() {
-            self.completion.finish(Err(Error::Cancelled));
-        }
-    }
-}
-
-impl<F: Work> Step for Running<F> {
-    #[partial]
-    fn advance(&mut self) -> bool
-        panics_only_if { ⊥ }
-    {
+        if self.value.is_some() { return true; }
         let mut cx = Context::from_waker(Waker::noop());
-        match self.future.poll(&mut cx) {
+        match future.poll(&mut cx) {
             Poll::Pending => false,
             Poll::Ready(value) => {
-                self.completion.finish(Ok(value));
+                self.value = Some(Box::new(value));
                 true
             }
         }
     }
 }
 
-#[partial]
-#[derive(Drop)]
-struct Entry {
-    job: Option<Job>,
-    notified: bool,
-    cancelled: bool,
+impl<F: Work> Drop for Delivery<F> {
+    #[partial]
+    fn drop(&mut self)
+        panics_only_if { ⊥ }
+    {
+        self.completion.finish(self.value.take().ok_or(Error::Cancelled));
+    }
+}
+
+struct Running<F: Work> {
+    pin future: F,
+    delivery: Delivery<F>,
+}
+
+impl<F: Work> Drop for Running<F> {
+    #[partial]
+    fn drop(&pin mut self)
+        panics_only_if { F-Drop.drop-allows this-call self.future panic };
+}
+
+impl<F: Work> Step for Running<F> {
+    ghost valid = {
+        λ x.
+            ((call : _) → F-Drop.drop-allows call x.future panic → ⊥)
+            × (x.delivery.value ≡ None → specs.Safe F-Future F-Drop x.future)
+    };
+
+    #[partial]
+    fn advance(&pin mut self) -> bool
+        panics_only_if { ⊥ }
+    {
+        self.delivery.poll(&pin mut self.future)
+    }
 }
 
 #[partial]
 #[derive(Drop)]
-struct State {
-    next: u64,
-    closed: bool,
-    ready: VecDeque<u64>,
-    tasks: BTreeMap<u64, Entry>,
+struct Runnable {
+    control: Arc<Control>,
+    job: Job,
+}
+
+#[partial]
+#[derive(Drop)]
+enum Slot {
+    Free(usize),
+    Waiting(Runnable),
+}
+
+#[partial]
+#[derive(Drop)]
+struct Queue {
+    ready: VecDeque<Runnable>,
+    slots: Vec<Slot>,
+    free: usize,
+    waiting: usize,
+    running: bool,
+    sleeping: bool,
+    io_wait: bool,
+}
+
+impl Queue {
+    fn new() -> Queue {
+        Queue {
+            ready: VecDeque::new(), slots: Vec::new(), free: EXTERNAL,
+            waiting: 0, running: false, sleeping: false, io_wait: false,
+        }
+    }
+
+    #[partial]
+    fn restore(&mut self, run: Runnable, index: usize, yielded: bool) {
+        let pos = self.free.min(self.slots.len());
+        if yielded || pos >= (usize::MAX >> SLOT_SHIFT) {
+            self.ready.push_back(run);
+            return;
+        }
+        let key = (pos.saturating_add(1) << SLOT_SHIFT) | (index << LANE_SHIFT);
+        if run.control.state.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            self.ready.push_back(run);
+            return;
+        }
+        if let Some(slot) = self.slots.get_mut(pos) {
+            if let Slot::Free(next) = &*slot { self.free = *next; }
+            *slot = Slot::Waiting(run);
+        } else {
+            self.slots.push(Slot::Waiting(run));
+        }
+        self.waiting = self.waiting.saturating_add(1);
+    }
+
+    #[partial]
+    fn take(&mut self, pos: usize, id: u64) -> Option<Runnable> {
+        let slot = self.slots.get_mut(pos)?;
+        match &*slot {
+            Slot::Waiting(run) if run.control.id == id => {}
+            _ => return None,
+        }
+        let Slot::Waiting(run) = std::mem::replace(slot, Slot::Free(self.free)) else { return None; };
+        self.waiting = self.waiting.saturating_sub(1);
+        self.free = pos;
+        if self.waiting == 0 && self.slots.len() > 1024 {
+            self.slots = Vec::new();
+            self.free = EXTERNAL;
+        }
+        Some(run)
+    }
+
+    #[partial]
+    fn deliver(&mut self, signal: &Signal, owner: &Weak<Core>, index: usize) -> bool {
+        let Target::Task(task) = &signal.0 else { return false; };
+        if !owner.ptr_eq(&task.handle.core) { return false; }
+        let state = task.state.load(Ordering::Acquire);
+        if state >> SLOT_SHIFT == 0 || state & QUEUED != 0 { return false; }
+        if (state >> LANE_SHIFT) & (MAX_WORKERS - 1) != index { return false; }
+        if task.state.compare_exchange(state, state | QUEUED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        let pos = (state >> SLOT_SHIFT).saturating_sub(1);
+        if let Some(task) = self.take(pos, task.id) { self.ready.push_back(task); }
+        true
+    }
+
+    #[partial]
+    fn take_half(&mut self, from: &mut Queue) -> usize {
+        let count = (from.ready.len() >> 1).min(MOVE_LIMIT);
+        for _ in 0..count {
+            if let Some(run) = from.ready.pop_back() { self.ready.push_front(run); }
+        }
+        count
+    }
+
+    fn push(&mut self, task: Runnable) -> bool {
+        self.ready.push_back(task);
+        std::mem::replace(&mut self.sleeping, false)
+    }
+}
+
+#[partial]
+#[derive(Drop)]
+#[repr(align(128))]
+struct Worker {
+    driver: OnceLock<Option<Arc<Driver>>>,
+    incoming: AtomicBool,
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+
+#[derive(Drop)]
+struct Events {
+    owner: Weak<Core>,
+    index: usize,
+    wakes: VecDeque<Signal>,
+}
+
+impl Worker {
+    #[partial]
+    fn collect(&self, events: &mut Events, arrived: bool) {
+        let Some(driver) = self.io() else { return; };
+        if !arrived && !driver.active() { return; }
+        driver.collect(&mut events.wakes);
+        if !arrived && events.wakes.is_empty() { return; }
+        let mut queue = self.queue.lock();
+        if arrived {
+            queue.sleeping = false;
+            queue.io_wait = false;
+        }
+        while let Some(signal) = events.wakes.pop_front() {
+            if !queue.deliver(&signal, &events.owner, events.index) {
+                drop(queue);
+                signal.wake_home();
+                queue = self.queue.lock();
+            }
+        }
+        if !queue.ready.is_empty() { self.incoming.store(true, Ordering::Release); }
+    }
+
+    fn io(&self) -> Option<&Arc<Driver>> {
+        self.driver.get()?.as_ref()
+    }
+
+    fn pending(&self) -> bool {
+        match self.io() {
+            Some(driver) => driver.active(),
+            None => false,
+        }
+    }
+
+    #[partial]
+    fn notify(&self, io_wait: bool) {
+        if io_wait {
+            if let Some(driver) = self.io() { driver.interrupt(); }
+        } else {
+            self.changed.notify_one();
+        }
+    }
 }
 
 #[partial]
 #[derive(Drop)]
 struct Core {
     driver: Arc<Driver>,
-    state: Mutex<State>,
-    changed: Condvar,
+    depth: u32,
+    collector: Mutex<Option<thread::JoinHandle<()>>>,
+    lanes: Vec<Worker>,
+    closed: AtomicBool,
+    next: AtomicU64,
 }
 
 impl Core {
     #[partial]
-    fn schedule(&self, id: u64, cancel: bool) -> bool {
-        let mut state = self.state.lock();
-        if state.closed { return false; }
-        let Some(task) = state.tasks.get_mut(&id) else { return false; };
-        if cancel { task.cancelled = true; }
-        if !task.notified {
-            task.notified = true;
-            if task.job.is_some() {
-                state.ready.push_back(id);
-                self.changed.notify_one();
-            }
+    fn io_driver(&self, index: usize) -> Result<Arc<Driver>> {
+        if self.closed.load(Ordering::Acquire) { return Err(Error::Closed); }
+        if let Some(lane) = self.lanes.get(index) {
+            let driver = lane.driver.get_or_init(|| {
+                match Driver::new(self.depth, false) {
+                    Ok(driver) => {
+                        ffi::nio_log("工作线程启用独立 io_uring".as_bytes(), index as u64, 0);
+                        Some(Arc::new(driver))
+                    }
+                    Err(_) => {
+                        ffi::nio_log("工作线程改用共享 io_uring".as_bytes(), index as u64, 0);
+                        None
+                    }
+                }
+            });
+            if let Some(driver) = driver { return Ok(driver.clone()); }
         }
+        let mut collector = self.collector.lock();
+        if self.closed.load(Ordering::Acquire) { return Err(Error::Closed); }
+        if collector.is_none() {
+            let driver = self.driver.clone();
+            let thread = thread::Builder::new().spawn(move || driver.drive())
+                .map_err(|error| Error::Os(error.raw_os_error().unwrap_or(11)))?;
+            *collector = Some(thread);
+        }
+        Ok(self.driver.clone())
+    }
+
+    #[partial]
+    fn next_id(&self) -> Result<u64> {
+        if self.closed.load(Ordering::Acquire) { return Err(Error::Closed); }
+        self.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Exhausted)
+    }
+
+    #[partial]
+    fn enqueue(&self, index: usize, run: Runnable) -> bool {
+        let Some(worker) = self.lanes.get(index) else { return false; };
+        let mut queue = worker.queue.lock();
+        if self.closed.load(Ordering::Acquire) { return false; }
+        let wake = queue.push(run);
+        let crowded = self.lanes.len() > 1 && queue.ready.len() == MOVE_LIMIT;
+        let io_wait = queue.io_wait;
+        worker.incoming.store(true, Ordering::Release);
+        drop(queue);
+        if wake { worker.notify(io_wait); }
+        if crowded { self.distribute(worker, index); }
         true
     }
 
     #[partial]
-    fn pop(&self) -> Option<(u64, Job, bool)> {
-        loop {
-            let mut state = self.changed.wait_while(self.state.lock(), |s| !s.closed && s.ready.is_empty());
-            if state.closed { return None; }
-            if let Some(id) = state.ready.pop_front() {
-                if let Some(task) = state.tasks.get_mut(&id) {
-                    task.notified = false;
-                    if let Some(job) = task.job.take() {
-                        return Some((id, job, task.cancelled));
-                    }
-                }
-            }
+    fn resume(&self, index: usize, pos: usize, id: u64, local: usize) -> bool {
+        let Some(worker) = self.lanes.get(index) else { return false; };
+        let mut queue = worker.queue.lock();
+        if self.closed.load(Ordering::Acquire) { return false; }
+        let Some(run) = queue.take(pos, id) else { return false; };
+        if local != EXTERNAL && local != index {
+            drop(queue);
+            return self.enqueue(local, run);
+        }
+        let wake = queue.push(run);
+        let io_wait = queue.io_wait;
+        worker.incoming.store(true, Ordering::Release);
+        drop(queue);
+        if wake { worker.notify(io_wait); }
+        true
+    }
+
+    #[partial]
+    fn distribute(&self, source: &Worker, index: usize) {
+        for step in 1..self.lanes.len() {
+            let Some(other) = index.wrapping_add(step).checked_rem(self.lanes.len()) else { return; };
+            let Some(worker) = self.lanes.get(other) else { return; };
+            if worker.incoming.load(Ordering::Acquire) { continue; }
+            let Ok(mut target) = worker.queue.try_lock() else { continue; };
+            if target.running || !target.ready.is_empty() { continue; }
+            let Ok(mut from) = source.queue.try_lock() else { return; };
+            if self.closed.load(Ordering::Acquire) || from.ready.len() < 2 { return; }
+            let count = target.take_half(&mut from);
+            drop(from);
+            let wake = std::mem::replace(&mut target.sleeping, false);
+            let io_wait = target.io_wait;
+            worker.incoming.store(true, Ordering::Release);
+            drop(target);
+            if wake { worker.notify(io_wait); }
+            ffi::nio_log("分发积压任务".as_bytes(), other as u64, i32::try_from(count).unwrap_or(-1));
+            return;
         }
     }
 
     #[partial]
-    fn put_back(&self, id: u64, job: Job, done: bool) {
-        let mut state = self.state.lock();
-        if done || state.closed {
-            state.tasks.remove(&id);
-            drop(state);
-            drop(job);
-            return;
-        }
-        if let Some(entry) = state.tasks.get_mut(&id) {
-            entry.job = Some(job);
-            if entry.notified {
-                state.ready.push_back(id);
-                self.changed.notify_one();
+    fn steal(&self, worker: &Worker, index: usize) -> Option<Runnable> {
+        for step in 1..self.lanes.len() {
+            let other = index.wrapping_add(step).checked_rem(self.lanes.len())?;
+            let source = self.lanes.get(other)?;
+            if let Ok(mut from) = source.queue.try_lock() {
+                if from.ready.len() < 2 { continue; }
+                let Ok(mut own) = worker.queue.try_lock() else { return None; };
+                if !own.ready.is_empty() || self.closed.load(Ordering::Acquire) { return None; }
+                let count = own.take_half(&mut from);
+                own.running = true;
+                drop(from);
+                ffi::nio_log("窃取就绪任务".as_bytes(), index as u64, i32::try_from(count).unwrap_or(-1));
+                return own.ready.pop_front();
             }
+        }
+        None
+    }
+
+    #[partial]
+    fn next_run(&self, worker: &Worker, events: &mut Events, prev: Option<Runnable>, yielded: bool) -> Option<Runnable> {
+        let index = events.index;
+        let (slot, id) = CURRENT.try_with(|local| local.handoff.replace((EXTERNAL, 0))).unwrap_or((EXTERNAL, 0));
+        let mut queue = worker.queue.lock();
+        let active = queue.running && prev.is_none();
+        queue.running = false;
+        if self.closed.load(Ordering::Acquire) { return None; }
+        if slot != EXTERNAL {
+            if let Some(run) = queue.take(slot, id) { queue.ready.push_back(run); }
+        }
+        if let Some(prev) = prev { queue.restore(prev, index, yielded); }
+        if let Some(run) = queue.ready.pop_front() {
+            queue.running = true;
+            return Some(run);
+        }
+        worker.incoming.store(false, Ordering::Release);
+        drop(queue);
+        if worker.pending() {
+            worker.collect(events, false);
+        } else if active {
+            for _ in 0..64 {
+                if worker.incoming.load(Ordering::Acquire) { break; }
+                std::hint::spin_loop();
+            }
+        }
+        if !worker.pending() && !worker.incoming.load(Ordering::Acquire) {
+            if let Some(run) = self.steal(worker, index) { return Some(run); }
+        }
+        loop {
+            let mut queue = worker.changed.wait_while(worker.queue.lock(), |q| {
+                q.sleeping = q.ready.is_empty() && !self.closed.load(Ordering::Acquire);
+                q.io_wait = q.sleeping && worker.pending();
+                q.sleeping && !q.io_wait
+            });
+            if self.closed.load(Ordering::Acquire) { return None; }
+            if let Some(run) = queue.ready.pop_front() {
+                queue.running = true;
+                return Some(run);
+            }
+            drop(queue);
+            let driver = worker.io()?;
+            driver.wait();
+            worker.collect(events, true);
         }
     }
 
     #[partial]
     fn stop(&self) {
-        let drained = {
-            let mut state = self.state.lock();
-            state.closed = true;
-            state.ready.clear();
-            std::mem::replace(&mut state.tasks, BTreeMap::new())
-        };
-        self.changed.notify_all();
+        self.closed.store(true, Ordering::Release);
+        for worker in &self.lanes {
+            let drained = std::mem::replace(&mut *worker.queue.lock(), Queue::new());
+            worker.changed.notify_one();
+            if let Some(driver) = worker.io() {
+                if drained.io_wait { driver.interrupt(); }
+                driver.stop();
+            }
+            drop(drained);
+        }
         self.driver.stop();
-        drop(drained);
     }
 }
 
 #[partial]
 fn worker(core: Arc<Core>, index: usize) {
+    let Some(worker) = core.lanes.get(index) else { return; };
     ffi::nio_log("工作线程启动".as_bytes(), index as u64, 0);
-    while let Some((id, mut job, cancel)) = core.pop() {
-        enter(Some(Signal { local: None, core: Arc::downgrade(&core), id }));
+    let mut events = Events { owner: Arc::downgrade(&core), index, wakes: VecDeque::new() };
+    let mut prev = None;
+    let mut yielded = false;
+    let mut polls = 0usize;
+    loop {
+        polls = polls.wrapping_add(1);
+        if polls & 7 == 0 { worker.collect(&mut events, false); }
+        let Some(run) = core.next_run(worker, &mut events, prev.take(), yielded) else { break; };
+        let Runnable { control, mut job } = run;
+        let old = if control.state.load(Ordering::Acquire) == 0 { 0 }
+            else { control.state.swap(0, Ordering::AcqRel) };
+        let cancel = old & CANCEL != 0;
+        enter(Some(Signal(Target::Task(control))), index);
         let done = cancel || job.advance();
-        if done { ffi::nio_log("任务结束".as_bytes(), id, if cancel { 1 } else { 0 }); }
-        core.put_back(id, job, done);
-        enter(None);
+        let pending = if done { drop(job); None } else { Some(job) };
+        let Ok((Some(Signal(Target::Task(control))), again)) = CURRENT.try_with(|local| {
+            local.worker.set(EXTERNAL);
+            local.issued.set(EXTERNAL);
+            local.budget.set(0);
+            (local.signal.replace(None), local.yielded.get())
+        }) else { break; };
+        yielded = again;
+        if let Some(job) = pending {
+            prev = Some(Runnable { control, job });
+        } else {
+            control.state.store(FINISHED, Ordering::Release);
+            ffi::nio_log("任务结束".as_bytes(), control.id, if cancel { 1 } else { 0 });
+        }
+    }
+    set_driver(Weak::new());
+    if let Some(driver) = worker.io() {
+        driver.stop();
+        driver.drive();
     }
     ffi::nio_log("工作线程退出".as_bytes(), index as u64, 0);
 }
@@ -342,6 +860,18 @@ pub struct Handle {
 
 impl Handle {
     #[partial]
+    #[inline(never)]
+    fn schedule(self, job: Job) -> Result<Arc<Control>> {
+        let core = self.core.upgrade().ok_or(Error::Closed)?;
+        let id = core.next_id()?;
+        let index = placement(&self.core, id, core.lanes.len())?;
+        let control = Arc::new(Control { handle: self, id, state: AtomicUsize::new(0) });
+        if !core.enqueue(index, Runnable { control: control.clone(), job }) { return Err(Error::Closed); }
+        ffi::nio_log("任务入队".as_bytes(), id, i32::try_from(index).unwrap_or(-1));
+        Ok(control)
+    }
+
+    #[partial]
     pub fn spawn<F: Work + Send + 'static>(&self, future: F) -> Result<JoinHandle<F::Output>>
     where
         F::Output: Send + 'static,
@@ -349,22 +879,35 @@ impl Handle {
         requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
         panics_only_if { ⊥ }
     {
-        let completion = Arc::new(Completion::new());
-        let job = Job::new(Running { future: Active::new(future), completion: completion.clone() });
-        let core = self.core.upgrade().ok_or(Error::Closed)?;
-        let id = {
-            let mut state = core.state.lock();
-            if state.closed { return Err(Error::Closed); }
-            let id = state.next;
-            state.next = id.checked_add(1).ok_or(Error::Exhausted)?;
-            state.tasks.insert(id, Entry { job: Some(job), notified: true, cancelled: false });
-            state.ready.push_back(id);
-            id
-        };
-        ffi::nio_log("任务入队".as_bytes(), id, 0);
-        core.changed.notify_one();
-        Ok(JoinHandle { signal: Signal { local: None, id, core: self.core.clone() }, completion })
+        self.clone().submit(future)
     }
+
+    #[partial]
+    fn submit<F: Work + Send + 'static>(self, future: F) -> Result<JoinHandle<F::Output>>
+    where
+        F::Output: Send + 'static,
+        requires ready { specs.SafeAt F-Future F-Drop future future }
+        requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
+        panics_only_if { ⊥ }
+    {
+        let completion = Arc::new(Completion::new());
+        let delivery = Delivery::<F> { completion: completion.clone(), value: None };
+        let job = Job::new(Box::pin(Running { future, delivery }));
+        let control = self.schedule(job)?;
+        Ok(JoinHandle { control, completion })
+    }
+}
+
+#[partial]
+fn current_handle() -> Result<Handle> {
+    let handle = CURRENT.try_with(|local| {
+        let signal = local.signal.replace(None);
+        let handle = signal.as_ref().map(|active| active.handle());
+        local.signal.set(signal);
+        handle
+    });
+    let Ok(Some(handle)) = handle else { return Err(Error::OutsideRuntime); };
+    Ok(handle)
 }
 
 #[partial]
@@ -375,7 +918,7 @@ where
     requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
     panics_only_if { ⊥ }
 {
-    current()?.handle().spawn(future)
+    current_handle()?.submit(future)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -399,22 +942,22 @@ impl Runtime {
 
     #[partial]
     pub fn with_depth(workers: usize, depth: u32) -> Result<Runtime> {
-        if workers == 0 || workers > 256 || depth < 2 || depth > 32768 {
+        if workers == 0 || workers > MAX_WORKERS || depth < 2 || depth > 32768 {
             return Err(Error::InvalidInput);
         }
-        let driver = Arc::new(Driver::new(depth)?);
+        let driver = Arc::new(Driver::new(depth, true)?);
+        let mut lanes = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            lanes.push(Worker {
+                driver: OnceLock::new(),
+                incoming: AtomicBool::new(false), queue: Mutex::new(Queue::new()), changed: Condvar::new(),
+            });
+        }
         let core = Arc::new(Core {
-            driver: driver.clone(),
-            state: Mutex::new(State {
-                next: 1, closed: false, ready: VecDeque::new(), tasks: BTreeMap::new(),
-            }),
-            changed: Condvar::new(),
+            driver, depth, lanes, collector: Mutex::new(None),
+            closed: AtomicBool::new(false), next: AtomicU64::new(1),
         });
         let mut runtime = Runtime { core, workers: Vec::new() };
-        match thread::Builder::new().spawn(move || driver.drive()) {
-            Ok(thread) => runtime.workers.push(thread),
-            Err(error) => return Err(Error::Os(error.raw_os_error().unwrap_or(11))),
-        }
         for index in 0..workers {
             let pool = runtime.core.clone();
             match thread::Builder::new().spawn(move || worker(pool, index)) {
@@ -427,15 +970,23 @@ impl Runtime {
 
     #[partial]
     pub fn metrics(&self) -> Metrics {
-        let (tasks, ready) = {
-            let state = self.core.state.lock();
-            (state.tasks.len(), state.ready.len())
-        };
+        let mut tasks = 0usize;
+        let mut ready = 0usize;
+        let mut pending_io = self.core.driver.pending();
+        for worker in &self.core.lanes {
+            if let Some(driver) = worker.io() {
+                pending_io = pending_io.saturating_add(driver.pending());
+            }
+            let queue = worker.queue.lock();
+            ready = ready.saturating_add(queue.ready.len());
+            tasks = tasks.saturating_add(queue.ready.len()).saturating_add(queue.waiting);
+            if queue.running { tasks = tasks.saturating_add(1); }
+        }
         Metrics {
-            workers: self.workers.len().saturating_sub(1),
+            workers: self.core.lanes.len(),
             tasks,
             ready,
-            pending_io: self.core.driver.pending(),
+            pending_io,
         }
     }
 
@@ -451,7 +1002,7 @@ impl Runtime {
         requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
         panics_only_if { ⊥ }
     {
-        self.handle().spawn(future)
+        self.handle().submit(future)
     }
 
     #[partial]
@@ -461,23 +1012,23 @@ impl Runtime {
     {
         let mut task = Active::new(future);
         if current().is_ok() { return Err(Error::WouldBlock); }
-        let id = {
-            let mut state = self.core.state.lock();
-            if state.closed { return Err(Error::Closed); }
-            let id = state.next;
-            state.next = id.checked_add(1).ok_or(Error::Exhausted)?;
-            id
-        };
-        let parker = Arc::new(Parker { ready: Mutex::new(false), changed: Condvar::new() });
-        enter(Some(Signal { local: Some(parker.clone()), core: Arc::downgrade(&self.core), id }));
+        let id = self.core.next_id()?;
+        let parker = Arc::new(Parker {
+            id, handle: self.handle(),
+            state: Mutex::new(ParkState { ready: false, sleeping: false }), changed: Condvar::new(),
+        });
+        enter(Some(Signal(Target::Root(parker.clone()))), EXTERNAL);
         let mut cx = Context::from_waker(Waker::noop());
         loop {
             match task.poll(&mut cx) {
                 Poll::Ready(result) => {
-                    enter(None);
+                    enter(None, EXTERNAL);
+                    set_driver(Weak::new());
                     return Ok(result);
                 }
-                Poll::Pending => parker.wait(),
+                Poll::Pending => {
+                    if !replenish() { parker.wait(); }
+                }
             }
         }
     }
@@ -491,9 +1042,9 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         self.core.stop();
         if current().is_err() {
-            while let Some(worker) = self.workers.pop() {
-                worker.join();
-            }
+            while let Some(worker) = self.workers.pop() { worker.join(); }
+            let collector = self.core.collector.lock().take();
+            if let Some(thread) = collector { thread.join(); }
         }
     }
 }

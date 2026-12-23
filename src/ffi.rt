@@ -1,3 +1,5 @@
+pub const EAGAIN: i32 = -11;
+
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub enum Operation {
@@ -14,6 +16,7 @@ pub enum Operation {
     RECV = 11,
     SEND = 12,
     SHUTDOWN = 13,
+    READABLE = 14,
 }
 
 #[derive(Clone, Copy)]
@@ -33,13 +36,15 @@ unsafe extern "C" {
     #[never_panics]
     pub safe fn nio_exit(handle: usize);
     #[never_panics]
-    pub safe fn nio_wait(handle: usize) -> i32;
+    pub safe fn nio_wait(handle: usize, timeout: u64) -> i32;
+    #[never_panics]
+    pub safe fn nio_interrupt(handle: usize) -> i32;
     #[never_panics]
     pub safe fn nio_peek(handle: usize, id: &mut u64, result: &mut i32) -> bool;
     #[never_panics]
     pub safe fn nio_cancel(handle: usize, id: u64) -> i32;
     #[never_panics]
-    pub safe fn nio_submit(handle: usize, id: u64, request: &Request, data: &[u8], capacity: usize, out: &mut usize) -> i32;
+    pub safe fn nio_submit(handle: usize, id: u64, request: &Request, data: &[u8], capacity: usize, out: &mut usize, result: &mut i32) -> i32;
     #[never_panics]
     pub safe fn nio_copy(packet: usize, result: i32, dest: &mut [u8]) -> i32;
     #[never_panics]
@@ -50,6 +55,10 @@ unsafe extern "C" {
     pub safe fn nio_socket(ip: &[u8], port: u16, backlog: i32) -> i32;
     #[never_panics]
     pub safe fn nio_port(fd: i32, peer: bool) -> i32;
+    #[never_panics]
+    pub safe fn nio_try_recv(fd: i32, data: &mut [u8]) -> i32;
+    #[never_panics]
+    pub safe fn nio_try_send(fd: i32, data: &[u8]) -> i32;
     #[never_panics]
     pub safe fn nio_nodelay(fd: i32, on: bool) -> i32;
     #[never_panics]

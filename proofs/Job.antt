@@ -1,0 +1,380 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Job {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.nanio.crate.goals {𝓁} as goals
+use Rattle.nanio.crate.src
+use Rattle.nanio.contracts {𝓁} as contracts
+use Rattle.nanio.types {𝓁} as types
+use Rattle.nanio.specs.Job as specs
+use Rattle.core.contracts {𝓁} as core
+use Rattle.alloc.contracts {𝓁} as alloc
+from Prim.Native.Nat use ℕ
+from Rattle.alloc.types use pin-object-PinBoxDyn-name
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use asking_only, passing_in, rewriting_latest, scalar_owned, the_partial, with_plain
+from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered
+from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
+from Rattle.core.specs.Lemmas.Steps.Unlimited {𝓁} use covering, implementing_plain
+from Rattle.core.specs.Lemmas.Written use asked_possible, fact_of, from_asked, impossible, observed_possible
+from Rattle.core.types use object-PinDyn-name
+from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌⊢◌
+from RattleAssertions.Shares use whole
+from RattleContracts.Forms.Facts use by_fact
+from RattleContracts.Proofs.Dyn {𝓁} use open_object, pin_laws, table_in
+from RattleContracts.Proofs.Parts {𝓁} use known_part_is
+from RattleContracts.Steps {𝓁, 𝓁} use invoking_table, leaving
+from RattleDenotation.Expressions use method_of
+from RattleDescriptions.Callable {𝓁} use Callable
+from RattleDescriptions.Calls use Floor, listing, partial_calls
+from RattleDescriptions.DataType {𝓁} use fixed_in
+from RattleDescriptions.Derived {𝓁} use arguments_of
+from RattleDescriptions.Function {𝓁} use method_is, relaxed
+from RattleDescriptions.Linking.Refinement {𝓁} use has_consequence
+from RattleDescriptions.Mode {𝓁} use at_any_time
+from RattleDescriptions.Pointers {𝓁} use Method, concrete_model, for_hidden, has_dyns
+from RattleDescriptions.Prototype {𝓁} use callable_in, prototype_name
+from RattleDescriptions.Use {𝓁} use Basics, Use, mir_impl
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete, to_args, witness_of
+from RattleLanguage.Value use Value, aggregate, ptr, to_values, unit
+from RattleOwnership.Builtin {𝓁} use Mut, freferent
+from RattleOwnership.Meaning {𝓁} use mean, own, place
+from RattleOwnership.Model use Model, left_of, nil, pair, right_of
+from RattleOwnership.Name {𝓁} use Name, Subtype, a_predicate, concrete_of, datum, predicate_of, sub_args, sub_fixed, sub_nothing
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Proofs.Lifetime use ⊑_static, ⊑_trans
+from RattleOwnership.References use MutValue, mut, mut_name, mut_now
+from RattleOwnership.Setting {𝓁} use Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Source {𝓁} use SourceType
+from RattleOwnership.Tokens use halved
+from RattleOwnership.Values use field_pointer, first_value, pointer_of, unit_type
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Fields {𝓁} use fields_points, points_fields, rooms_room
+from RattleSep.Places.Laws {𝓁} use points_place
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSep.Statements.Copies {𝓁} use past_copies
+from RattleSep.Statements.Effects {𝓁} use addressing, known_variant, pointing_to_table
+from RattleSep.Statements.Known use known_parts
+from RattleSep.Statements.Steps {𝓁} use assigning, returning
+from RattleSep.Statements.Symbolic use Resolves
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Objects {𝓁} use by_pin
+from RattleSpecs.Proofs.SepAssertion {𝓁} use alone, along, choosing₁, first, itself, mono, same, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing
+from RattleSpecs.Proofs.SepScript {𝓁} use entailed, have, obtain₁, update, ◌>>=◌, ◌>>◌
+from RattleStatements.Goal {𝓁} use IsMet
+from RattleStatements.Pointers {𝓁} use has_dyn_rule
+from RattleStatements.Proofs.Calls {𝓁} use known_by, met_alive
+from RattleStatements.Proofs.Effects {𝓁} use only_panics
+from RattleStatements.Proofs.Goals {𝓁} use only_partial, partial_budget
+from RattleStatements.Proofs.Pointers {𝓁} use above_partial_calls, dyn_table_in, dyn_table_out, listed_in
+from RattleStatements.Proofs.Refinement {𝓁} use Finds, finds_method, finds_partial, finds_refined, found_row
+from RattleStatements.Use {𝓁} use calls_partially
+from RattleTypes.Alive {𝓁} use alive_join, alive_split
+from RattleTypes.Builtin.Mutable {𝓁} use lend_mut, mut_close, mut_open, mut_shape
+from RattleTypes.Lifetime use meet_left, ⊑_meet, ⊑_refl
+from RattleTypes.Observing use observed_both, observed_mono, observed_twice
+from RattleTypes.Pin {𝓁} use never_pinned, pin
+from RattleTypes.Rules.Borrows {𝓁} use begin_lifetime, end_lifetime, take_back, within
+from RattleTypes.Rules.Ownership {𝓁} use pack, unpack
+from RattleTypes.Tracking {𝓁} use tracks_ends
+from RattleTyping.Givens {𝓁} use use_among
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev modeled : Name → SourceType
+modeled n = record { name = n; Value = Model; decode = λ _ m. m }
+
+abbrev table_for : List Use → List Concrete → Concrete
+table_for (mir_impl id decl ∷ rest) args =
+    elim decl.methods [ [] ↦ witness_of id (to_args args) | _ ∷ _ ↦ table_for rest args ]
+table_for (_ ∷ rest) args = table_for rest args
+table_for [] _ = unit_type
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  callable :
+      {G : Basics} {floor : Floor} {w : Concrete} {id index : ℕ} {f : Callable}
+      → IsMet G false floor (relaxed at_any_time (method_is w id index f))
+      → Finds (method_of S.declarations w id index [])
+          (record { is_total = false; floor = record floor { during = [] } }) f
+  callable {G} {floor} {w} {id} {index} {f} it =
+      finds_method {G = G} {is_total = false} {floor = record floor { during = [] }}
+          {w = w} {trait = id} {index = index} {c = f} (record { satisfied = it.satisfied })
+
+  reveal : (m : Model) (v : Value) (b : Name)
+      → Subtype b (arguments_of types.job-Job-name)
+      → mean ((specs.job (fixed_in b).self).owned m v)
+        ⊢ mean ((specs.job (concrete_of types.job-Job-name)).owned m v)
+  reveal _ _ _ (sub_args sub_fixed sub_nothing) = itself
+
+  pub job-impl-Job-new-by_hand : goals.job-impl-Job-new
+  job-impl-Job-new-by_hand =
+    let all = goals.job-impl-Job-new-uses in
+    only_partial all src.job-impl-Job-new contracts.job-impl-Job-new-contract (λ _ _ _ _ h. h.lower)
+      λ G limit callees wanted g uses met _.
+        let known = known_by G callees all uses in
+        let has = use_among G callees all uses in
+        let B = partial_budget limit callees wanted in
+        implementing_plain src.job-impl-Job-new [ concrete_of g.T.name, g.T-Step-witness, g.T-Drop-witness ]
+          contracts.job-impl-Job-new-contract none B g known refl refl
+          λ no_limit (a, _) τ t lasts suits. do
+            let instance unlimited = no_limit
+            let instance calm = entered B t suits
+            let F = g.T.name
+            let w = table_for all [ concrete_of F, g.T-Drop-witness, g.T-Step-witness ]
+            let tag = pair nil (concrete_model w)
+            let n = datum (a_predicate λ π m. g.T-Step.valid (g.T.decode π m))
+            let K = specs.dyn_type n S.declarations
+            asked ← learn [ "pre" ] (second _ ⨾ asked_possible _)
+            past_copies refl
+            made ← pointing_to_table {witness = w} refl refl
+            let weakens = has has_consequence refl
+            let drop = specs.dispose n S.declarations
+            let step = specs.advance n S.declarations
+            let specialized = λ (m : Method). for_hidden F (callable_in (prototype_name m.contract) tag)
+            let drops =
+                finds_refined weakens (finds_partial (callable met.1.1.1.0))
+                  (specialized drop) (λ m. m) refl λ _ _ _ _. record {
+                    requires = tt;
+                    ensures = λ _ _. record { lower = tt };
+                    is_total = impossible;
+                    allowed = only_panics _ _ λ p h. asked.1.0.drop_safe _ _ h p;
+                  }
+            let steps =
+                finds_refined weakens (finds_partial (callable met.1.0))
+                  (specialized step) (λ m. m) refl λ _ _ _ h. record {
+                    requires = record { lower = record { entered = h.lower.entered } };
+                    ensures = λ _ v. record { lower = record { leaves = v.lower.leaves } };
+                    is_total = impossible;
+                    allowed = only_panics _ _ λ p. record { lower = asked.1.0.advance_safe _ _ p };
+                  }
+            update [] [ "table" ] (
+                dyn_table_in (has has_dyns refl) (listing true false) (partial_calls [])
+                  [ drop, step ] F tag (ptr made.0) (has has_dyn_rule refl) emp
+                  (record {
+                    witness = w;
+                    is_table = made.1;
+                    has_type = known_part_is known w 0 (concrete_of F) refl;
+                  })
+                  (listed_in G.laws (listing true false) F (fact_of met.1.1.1.1.1.0.satisfied, tt)) refl
+                  (record {
+                    witness = g.T-Drop-witness;
+                    is_part = known_parts known w 1 g.T-Drop-witness refl;
+                    is_sized = known_parts known w 0 (concrete_of F) refl;
+                    lifetime = ([], ⊑_static);
+                    finds = drops;
+                    ends = λ (p : false ≡ true). absurd (cc only p);
+                  }, (record {
+                    witness = g.T-Step-witness;
+                    is_part = known_parts known w 2 g.T-Step-witness refl;
+                    is_sized = tt;
+                    lifetime = ([], ⊑_static);
+                    finds = steps;
+                    ends = λ (p : false ≡ true). absurd (cc only p);
+                  }, tt))
+                ▸ entailed (table_in (has core.object-Table-ownership refl) F K.name tag (ptr made.0)))
+            let convert = alloc.pin-object-impl-FromSized-PinBox-T-for-PinBoxDyn-D-from_sized-contract
+            let lasts_task = fact_of met.1.1.1.1.1.1.0.satisfied
+            let task = left_of a.models
+            let value = first_value a.values
+            let call =
+                the_partial G B [] convert (record { T = modeled F; D = modeled K.name })
+                  (has (calls_partially convert) refl) (λ p. absurd (cc only p))
+                  (tt, (record { satisfied = by_fact lasts_task },
+                    (record { satisfied = by_fact ⊑_refl }, tt)))
+            have [ "pre" ] [ "pre", "valid" ] (mono itself (from_asked λ π h. h.0.ready))
+            object ← invoking τ t call
+                (passing_in [] [ task, tag ] [ value, ptr made.0 ]) [ "pre", "table" ] "object"
+                refl ⊑_static suits (λ _ x. x, tt)
+                (mono (first _) alone ⨾ with_plain λ _. asking_only B.wanted tt)
+            hidden ← obtain "object" itself
+            let c = concrete_of types.job-Job-name
+            let v = aggregate c 0 (to_values [ object ])
+            let fields = arguments_of types.job-Job-name
+            eq ← learn [ "object" ] (second _ ⨾ observed_possible _)
+            have [ "object", "valid" ] [ "job" ] (
+                choosing₁ _ (n, tt) (
+                  mono (first _ ⨾ choosing _ (object, refl) itself)
+                    (observed_mono λ π h.
+                      subst (predicate_of n π) (sym eq.1.2 ∙ ap right_of eq.1.3) h))
+                ⨾ pack hidden v (has contracts.job-Job-ownership refl) c fields)
+            assigning refl
+            returning refl
+            leaving [ "job" ] refl (choosing _ hidden (with_plain λ _. tt))
+
+  pub job-impl-Drop-for-Job-drop-by_hand : goals.job-impl-Drop-for-Job-drop
+  job-impl-Drop-for-Job-drop-by_hand =
+    let all = goals.job-impl-Drop-for-Job-drop-uses in
+    only_partial all src.job-impl-Drop-for-Job-drop contracts.job-impl-Drop-for-Job-drop-contract (λ _ _ _ _ h. h.lower)
+      λ G limit callees wanted g uses met _.
+        let known = known_by G callees all uses in
+        let has = use_among G callees all uses in
+        let B = partial_budget limit callees wanted in
+        implementing_plain src.job-impl-Drop-for-Job-drop []
+          contracts.job-impl-Drop-for-Job-drop-contract none B g known refl refl
+          λ no_limit (a, _) τ t lasts suits. do
+            let instance unlimited = no_limit
+            let instance calm = entered B t suits
+            let J = types.job-Job-name
+            let c = concrete_of J
+            let fields = arguments_of J
+            let defines = has contracts.job-Job-ownership refl
+            let m = left_of a.models
+            let p = pointer_of (first_value a.values)
+            let q = field_pointer c 0 0 p
+            have [ "pre" ] [ "self" ] (first _ ⨾ first _)
+            v ← obtain "self" ((never_pinned defines (λ _. refl) c fields).unpin m p)
+            have [ "self" ] [ "address", "job" ] itself
+            witness ← obtain₁ "job" (unpack c m v defines fields (reveal m v))
+            let n = witness.0
+            let K = specs.dyn_type n S.declarations
+            let T = pin-object-PinBoxDyn-name K.name
+            let variant = known_variant {types = [ concrete_of T ]} known c 0 refl
+            have [ "job" ] [ "job", "valid" ] itself
+            z ← obtain "job" itself
+            ok ← learn [ "address" ] (points_place _ _ _ _)
+            have [ "address" ] [ "box", "rest" ]
+                (along (points c whole p) (sym z.1) ⨾ points_fields whole p variant (z.0, tt))
+            have [ "box", "job" ] [ "owned" ] (choosing _ z.0 itself ⨾ pin T m q ⨾ alone)
+            addressing refl ok
+            let discard = alloc.pin-object-impl-Drop-for-PinBoxDyn-D-drop-contract {𝓁, 𝓁}
+            let args : discard.Generics = record {
+              D-Drop = specs.drop_members n;
+              D-dyn = specs.methods n S.declarations;
+            }
+            let call = the_partial G B [] discard args (has (calls_partially discard) refl)
+                (λ e. absurd (cc only e))
+                (tt, (record { satisfied = by_fact (above_partial_calls [] _ ⊑_static) },
+                  (met_alive tt, tt)))
+            _ ← invoking τ t call (passing_in [] [ m ] [ ptr q ]) [ "owned", "valid" ] "done"
+                refl (⊑_meet ⊑_static ⊑_static) suits (λ _ h. h, tt)
+                (mono itself (observed_mono λ π ready.
+                  (tt, λ e. absurd (cc only e), covering _ B.wanted (λ h. absurd (h.lower ready)), tt)))
+            _ ← obtain "done" itself
+            have [ "done" ] [ "box" ] (first _ ⨾ first _)
+            have [ "box", "rest" ] [ "job" ]
+                (rooms_room p variant ⨾ alone ⨾ mono itself (scalar_owned G Ty.unit unit))
+            returning refl
+            leaving [ "job" ] refl (choosing _ nil (with_plain λ _. record { lower = tt }))
+
+  pub job-impl-Job-advance-by_hand : goals.job-impl-Job-advance
+  job-impl-Job-advance-by_hand =
+    let all = goals.job-impl-Job-advance-uses in
+    only_partial all src.job-impl-Job-advance contracts.job-impl-Job-advance-contract (λ _ _ _ _ h. h.lower)
+      λ G limit callees wanted g uses met _.
+        let known = known_by G callees all uses in
+        let has = use_among G callees all uses in
+        let B = partial_budget limit callees wanted in
+        implementing_plain src.job-impl-Job-advance []
+          contracts.job-impl-Job-advance-contract none B g known refl refl
+          λ no_limit (a, _) τ t lasts suits. do
+            let instance unlimited = no_limit
+            let instance calm = entered B t suits
+            let instance builtin = G.runtime.builtins
+            let J = types.job-Job-name
+            let c = concrete_of J
+            let fields = arguments_of J
+            let defines = has contracts.job-Job-ownership refl
+            let κ = a.ghost.0 0
+            let live = ⊑_trans lasts (meet_left κ B.witnesses.during)
+            let receiver = left_of a.models
+            let m = mut_now receiver
+            let self = first_value a.values
+            let p = pointer_of self
+            let q = field_pointer c 0 0 p
+            have [ "pre" ] [ "self" ] (first _ ⨾ first _)
+            eq ← learn [ "self" ] (mut_shape κ J receiver self)
+            have [ "self" ] [ "self" ] (along (λ x. own (Mut κ J) x self) eq)
+            let half = halved τ
+            have [ "alive" ] [ "alive", "spare" ] (alive_split τ)
+            update [ "self", "spare" ] [ "loan", "job" ]
+                (mut_open emp half J (mut_name receiver) m self live)
+            v ← obtain "job" itself
+            have [ "job" ] [ "address", "value" ] itself
+            witness ← obtain₁ "value" (unpack c m v defines fields (reveal m v))
+            let n = witness.0
+            let K = specs.dyn_type n S.declarations
+            let T = pin-object-PinBoxDyn-name K.name
+            let variant = known_variant {types = [ concrete_of T ]} known c 0 refl
+            have [ "value" ] [ "value", "valid" ] itself
+            z ← obtain "value" itself
+            ok ← learn [ "address" ] (points_place _ _ _ _)
+            have [ "address" ] [ "box", "rest" ]
+                (along (points c whole p) (sym z.1) ⨾ points_fields whole p variant (z.0, tt))
+            have [ "box", "value" ] [ "inner" ] (choosing _ z.0 itself ⨾ same (place T m q))
+            update [ "alive" ] [ "alive" ] (begin_lifetime emp half)
+            key ← obtain "alive" itself
+            let σ = within key half
+            let β = σ.lifetime
+            update [ "inner" ] [ "inner" ] (lend_mut emp m q β T)
+            γ ← obtain "inner" itself
+            have [ "inner" ] [ "mut", "lent" ] itself
+            addressing refl ok
+            let borrow = alloc.pin-object-impl-PinBoxDyn-D-as_mut-contract
+            let call = the_partial G B [] borrow (record { D = modeled K.name; D-lives = [] })
+                (has (calls_partially borrow) refl) (λ e. absurd (cc only e))
+                (tt, (record { satisfied = by_fact ⊑_static }, (record { satisfied = by_fact ⊑_static }, tt)))
+            object ← invoking σ t call (passing_in β [ mut γ m ] [ ptr q ]) [ "mut" ] "object"
+                refl (⊑_meet ⊑_refl ⊑_static) suits (λ _ x. x, tt)
+                (alone ⨾ with_plain λ _. let pre = asking_only B.wanted tt in (pre.0, pre.1, pre.2, (⊑_static, tt)))
+            x ← obtain "object" itself
+            have [ "object" ] [ "object", "result" ] itself
+            have [ "result" ] [ "now", "later" ] (observed_twice _)
+            let wide = concrete_of (object-PinDyn-name β K.name)
+            pointers ← obtain "object" (open_object {kind = by_pin}
+                (record { defines = has core.object-PinDyn-ownership refl; laws = pin_laws })
+                wide β K.name x object)
+            rewriting_latest refl (sym pointers.are)
+            assigning refl
+            assigning refl
+            inner ← obtain₁ "object" itself
+            have [ "object" ] [ "methods", "task" ] itself
+            _ ← obtain "task" itself
+            let drop = specs.dispose n S.declarations
+            update [ "methods", "alive" ] [ "methods", "alive" ] (
+                dyn_table_out (has has_dyns refl) (listing true false) (partial_calls [])
+                  [ drop, specs.advance n S.declarations ] inner.0 inner.1.tag pointers.table σ)
+            table ← obtain₁ "methods" itself
+            let step = table.1.1.0
+            let floor = record B.witnesses { during = [] }
+            let row = found_row step.finds B.wanted floor (above_partial_calls [] floor ⊑_static) (λ e. e)
+            let old = λ (value : MutValue Model). right_of value.old
+            let final = λ (value : MutValue Model). right_of value.new
+            have [ "now", "valid" ] [ "valid" ] (
+                observed_both _ _
+                ⨾ observed_mono λ π h. subst (predicate_of n π)
+                    (sym (ap (λ z. mut_now (right_of z)) inner.1.is ∙ ap old h.0.lower)) h.1)
+            result ← invoking_table σ t 5 refl table.0.is_table
+                (Resolves.by_part {w = table.0.witness} {inner = step.witness} {part = 2}
+                  step.is_part row.found)
+                row.declared (passing_in β [ inner.1.inner ] [ ptr pointers.address ])
+                ⦃calm = suits.0⦄ [ "task", "valid" ] "done" refl (⊑_meet ⊑_refl ⊑_static) suits (λ _ x. x, tt)
+                (mono alone (observed_mono λ _ h.
+                  (record { lower = record { entered = h } }, λ e. absurd (cc only e),
+                   covering _ B.wanted (λ h. absurd h.lower), tt)))
+            y ← obtain "done" itself
+            have [ "done" ] [ "ret", "valid" ] itself
+            update [ "alive" ] [ "alive", "dead" ] (end_lifetime key half)
+            update [ "lent", "dead" ] [ "inner", "_" ] (take_back emp 0 β (freferent T γ q))
+            w ← obtain "inner" itself
+            have [ "inner" ] [ "owned", "end" ] (mono itself (tracks_ends γ w))
+            have [ "later", "valid", "end" ] [ "valid" ] (
+                mono itself (observed_both _ _)
+                ⨾ observed_both _ _
+                ⨾ observed_mono λ π h. subst (predicate_of n π)
+                    (ap (λ z. π (mut_name (right_of z))) inner.1.is
+                     ∙ ap final h.0.lower ∙ ap right_of h.1.1)
+                    h.1.0.lower.leaves)
+            u ← obtain "owned" itself
+            have [ "owned" ] [ "box", "value" ] itself
+            have [ "box", "rest" ] [ "address" ] (fields_points whole p variant (u, tt))
+            let outer = aggregate c 0 (to_values [ u ])
+            have [ "value", "valid" ] [ "job" ] (
+                choosing₁ _ (n, tt) (mono (choosing _ (u, refl) itself) itself)
+                ⨾ pack w outer defines c fields)
+            have [ "address", "job" ] [ "job" ] (choosing _ outer itself ⨾ same (place J w p))
+            update [ "loan", "job" ] [ "_", "spare" ] (mut_close emp κ half J (mut_name receiver) w self)
+            have [ "alive", "spare" ] [ "alive" ] (alive_join τ)
+            returning refl
+            leaving [ "ret" ] refl (choosing _ y (with_plain λ _. tt))

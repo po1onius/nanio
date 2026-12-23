@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,8 +18,12 @@
 #include <unistd.h>
 
 void nio_log(const char *message, size_t size, uint64_t id, int32_t status) {
-    const char *setting = getenv("NANIO_LOG");
-    if (setting && *setting == '1' && size <= INT_MAX)
+    static _Thread_local int enabled = -1;
+    if (enabled < 0) {
+        const char *setting = getenv("NANIO_LOG");
+        enabled = setting && *setting == '1';
+    }
+    if (enabled && size <= INT_MAX)
         fprintf(stderr, "[nanio] %.*s，编号=%" PRIu64 "，状态=%d\n", (int)size, message, id, status);
 }
 
@@ -36,6 +41,7 @@ enum operation {
     RECV = 11,
     SEND = 12,
     SHUTDOWN = 13,
+    READABLE = 14,
 };
 
 struct request {
@@ -48,6 +54,7 @@ struct request {
 struct packet {
     uint32_t kind;
     uint32_t size;
+    uint32_t capacity;
     union {
         struct __kernel_timespec delay;
         struct sockaddr_storage address;
@@ -55,30 +62,96 @@ struct packet {
     unsigned char data[];
 };
 
+enum { BATCH = 16 };
+
+struct failure {
+    uint64_t id;
+    int result;
+};
+
+struct engine {
+    struct io_uring ring;
+    unsigned staged;
+    unsigned failed;
+    struct failure errors[BATCH];
+};
+
+static void flush(struct engine *engine) {
+    if (!engine->staged) return;
+    struct io_uring *ring = &engine->ring;
+    struct io_uring_sq *sq = &ring->sq;
+    unsigned end = *sq->ktail + engine->staged;
+    unsigned left = engine->staged;
+    engine->staged = 0;
+    io_uring_smp_store_release(sq->ktail, end);
+    while (left) {
+        int rc = io_uring_enter((unsigned)ring->ring_fd, left, 0, 0, NULL);
+        unsigned head = io_uring_smp_load_acquire(sq->khead);
+        left = end - head;
+        if (rc > 0 || rc == -EINTR) continue;
+        io_uring_smp_store_release(sq->ktail, head);
+        for (unsigned i = 0; i < left; i++) {
+            const struct io_uring_sqe *entry = &sq->sqes[(head + i) & sq->ring_mask];
+            engine->errors[engine->failed++] = (struct failure){entry->user_data, rc < 0 ? rc : -EAGAIN};
+        }
+        return;
+    }
+}
+
+static bool stage(struct engine *engine, const struct io_uring_sqe *entry) {
+    struct io_uring_sq *sq = &engine->ring.sq;
+    if (engine->failed + engine->staged >= BATCH) return false;
+    unsigned tail = *sq->ktail + engine->staged;
+    if (tail - io_uring_smp_load_acquire(sq->khead) >= sq->ring_entries) return false;
+    unsigned index = tail & sq->ring_mask;
+    sq->sqes[index] = *entry;
+    if (sq->array) sq->array[index] = index;
+    engine->staged++;
+    if (engine->staged == BATCH || engine->staged == sq->ring_entries) flush(engine);
+    return true;
+}
+
+static bool unstage(struct engine *engine, uint64_t id) {
+    struct io_uring_sq *sq = &engine->ring.sq;
+    unsigned start = *sq->ktail;
+    for (unsigned i = 0; i < engine->staged; i++) {
+        if (sq->sqes[(start + i) & sq->ring_mask].user_data != id) continue;
+        engine->staged--;
+        for (; i < engine->staged; i++) {
+            sq->sqes[(start + i) & sq->ring_mask] = sq->sqes[(start + i + 1) & sq->ring_mask];
+        }
+        engine->errors[engine->failed++] = (struct failure){id, -ECANCELED};
+        return true;
+    }
+    return false;
+}
+
 int nio_ring(uint32_t depth, uintptr_t *out) {
-    struct io_uring *ring = calloc(1, sizeof(*ring));
-    if (!ring) return -ENOMEM;
+    struct engine *engine = calloc(1, sizeof(*engine));
+    if (!engine) return -ENOMEM;
+    struct io_uring *ring = &engine->ring;
     int rc = io_uring_queue_init(depth, ring, 0);
     if (rc < 0) {
-        free(ring);
+        free(engine);
         return rc;
     }
     if (!(ring->features & IORING_FEAT_NODROP)) {
         io_uring_queue_exit(ring);
-        free(ring);
+        free(engine);
         return -EOPNOTSUPP;
     }
-    *out = (uintptr_t)ring;
-    return 0;
+    *out = (uintptr_t)engine;
+    return (ring->features & IORING_FEAT_EXT_ARG) != 0;
 }
 
 void nio_exit(uintptr_t handle) {
-    struct io_uring *ring = (void *)handle;
-    io_uring_queue_exit(ring);
-    free(ring);
+    struct engine *engine = (void *)handle;
+    io_uring_queue_exit(&engine->ring);
+    free(engine);
 }
 
 static int publish(struct io_uring *ring, const struct io_uring_sqe *entry) {
+    flush((struct engine *)ring);
     struct io_uring_sq *sq = &ring->sq;
     unsigned tail = *sq->ktail;
     if (tail - io_uring_smp_load_acquire(sq->khead) >= sq->ring_entries)
@@ -96,9 +169,26 @@ static int publish(struct io_uring *ring, const struct io_uring_sqe *entry) {
     return rc < 0 ? rc : -EAGAIN;
 }
 
-int nio_wait(uintptr_t handle) {
+int nio_interrupt(uintptr_t handle) {
+    struct io_uring_sqe entry = {0};
+    io_uring_prep_nop(&entry);
+    return publish((void *)handle, &entry);
+}
+
+int nio_wait(uintptr_t handle, uint64_t timeout) {
     struct io_uring *ring = (void *)handle;
     int rc;
+    if (timeout && (ring->features & IORING_FEAT_EXT_ARG)) {
+        struct __kernel_timespec ts = {
+            .tv_sec = (int64_t)(timeout / 1000000000),
+            .tv_nsec = (int64_t)(timeout % 1000000000),
+        };
+        struct io_uring_getevents_arg arg = {.ts = (uintptr_t)&ts};
+        rc = io_uring_enter2((unsigned)ring->ring_fd, 0, 1,
+                             IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, sizeof(arg));
+        if (rc >= 0 || rc == -ETIME || rc == -EINTR) return 0;
+        return rc;
+    }
     do {
         rc = io_uring_enter((unsigned)ring->ring_fd, 0, 1, IORING_ENTER_GETEVENTS, NULL);
     } while (rc == -EINTR);
@@ -106,10 +196,17 @@ int nio_wait(uintptr_t handle) {
 }
 
 bool nio_peek(uintptr_t handle, uint64_t *id, int32_t *result) {
-    struct io_uring *ring = (void *)handle;
-    if (!io_uring_cq_ready(ring)) return false;
-    struct io_uring_cq *cq = &ring->cq;
-    const struct io_uring_cqe *entry = &cq->cqes[*cq->khead & cq->ring_mask];
+    struct engine *engine = (void *)handle;
+    flush(engine);
+    if (engine->failed) {
+        struct failure failed = engine->errors[--engine->failed];
+        *id = failed.id;
+        *result = failed.result;
+        return true;
+    }
+    struct io_uring *ring = &engine->ring;
+    struct io_uring_cqe *entry;
+    if (io_uring_peek_cqe(ring, &entry) < 0 || !entry) return false;
     *id = entry->user_data;
     *result = entry->res;
     io_uring_cq_advance(ring, 1);
@@ -117,6 +214,7 @@ bool nio_peek(uintptr_t handle, uint64_t *id, int32_t *result) {
 }
 
 int nio_cancel(uintptr_t handle, uint64_t id) {
+    if (unstage((void *)handle, id)) return 0;
     struct io_uring *ring = (void *)handle;
     struct io_uring_sqe entry = {0};
     io_uring_prep_cancel64(&entry, id, 0);
@@ -174,6 +272,24 @@ int nio_port(int32_t fd, bool peer) {
     if (rc < 0) return -errno;
     if (address.ss_family == AF_INET6) return ntohs(((struct sockaddr_in6 *)&address)->sin6_port);
     return ntohs(((struct sockaddr_in *)&address)->sin_port);
+}
+
+int nio_try_recv(int32_t fd, uint8_t *data, size_t len) {
+    if (len > INT_MAX) return -EOVERFLOW;
+    ssize_t n;
+    do {
+        n = recv(fd, data, len, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    return n < 0 ? -errno : (int)n;
+}
+
+int nio_try_send(int32_t fd, const uint8_t *data, size_t len) {
+    if (len > INT_MAX) return -EOVERFLOW;
+    ssize_t n;
+    do {
+        n = send(fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    return n < 0 ? -errno : (int)n;
 }
 
 int nio_nodelay(int32_t fd, bool on) {
@@ -234,6 +350,7 @@ static int prepare(struct io_uring_sqe *sqe, struct packet *p, const struct requ
         io_uring_prep_renameat(sqe, AT_FDCWD, data, AT_FDCWD, data + offset, 0);
         break;
     case CONNECT: {
+        memset(&p->address, 0, sizeof(p->address));
         int len = address_of(&p->address, p->data, p->size, flags);
         if (len < 0) return len;
         io_uring_prep_connect(sqe, fd, (struct sockaddr *)&p->address, (socklen_t)len);
@@ -241,6 +358,9 @@ static int prepare(struct io_uring_sqe *sqe, struct packet *p, const struct requ
     }
     case ACCEPT:
         io_uring_prep_accept(sqe, fd, NULL, NULL, SOCK_CLOEXEC);
+        break;
+    case READABLE:
+        io_uring_prep_poll_add(sqe, fd, POLLIN | POLLRDHUP);
         break;
     case RECV:
         io_uring_prep_recv(sqe, fd, data, p->size, 0);
@@ -259,24 +379,50 @@ static int prepare(struct io_uring_sqe *sqe, struct packet *p, const struct requ
 }
 
 int nio_submit(uintptr_t handle, uint64_t id, const struct request *req,
-               const uint8_t *data, size_t len, size_t capacity, uintptr_t *out) {
+               const uint8_t *data, size_t len, size_t capacity, uintptr_t *out, int32_t *result) {
     if (!id || (capacity && len)) return -EINVAL;
     size_t size = capacity ? capacity : len;
     if (size > INT_MAX) return -EOVERFLOW;
-    struct packet *p = malloc(sizeof(*p) + size + 1);
-    if (!p) return -ENOMEM;
-    *p = (struct packet){ .kind = req->kind, .size = (uint32_t)size };
+    struct packet *p = (void *)*out;
+    if (!p || p->capacity < size) {
+        free(p);
+        *out = 0;
+        p = malloc(sizeof(*p) + size + 1);
+        if (!p) return -ENOMEM;
+        p->capacity = (uint32_t)size;
+    }
+    p->kind = req->kind;
+    p->size = (uint32_t)size;
     if (len) memcpy(p->data, data, len);
     p->data[size] = 0;
     struct io_uring_sqe entry = {0};
     int rc = prepare(&entry, p, req);
     if (!rc) {
         entry.user_data = id;
+        if ((req->kind == RECV || req->kind == READABLE) && req->flags && stage((void *)handle, &entry)) {
+            *out = (uintptr_t)p;
+            return 0;
+        }
         rc = publish((void *)handle, &entry);
     }
-    if (rc < 0) free(p);
-    else *out = (uintptr_t)p;
-    return rc;
+    if (rc < 0) {
+        free(p);
+        *out = 0;
+        return rc;
+    }
+    *out = (uintptr_t)p;
+    struct io_uring *ring = (void *)handle;
+    if ((req->kind == READ || req->kind == WRITE || req->kind == RECV || req->kind == SEND)
+        && io_uring_cq_ready(ring)) {
+        const struct io_uring_cq *cq = &ring->cq;
+        const struct io_uring_cqe *first = &cq->cqes[*cq->khead & cq->ring_mask];
+        if (first->user_data == id) {
+            *result = first->res;
+            io_uring_cq_advance(ring, 1);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int nio_copy(uintptr_t packet, int32_t result, uint8_t *dest, size_t len) {

@@ -1,20 +1,17 @@
-use super::{Waiters, wake, wake_all};
+use super::{Waiters, wake};
 use crate::{Error, Result, Signal, current};
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 #[derive(Drop)]
 struct State {
     waiters: Waiters,
-    assigned: BTreeMap<u64, bool>,
     stored: bool,
 }
 
 impl State {
     fn give(&mut self) -> Option<Signal> {
-        if let Some((id, signal)) = self.waiters.queue.pop_first() {
-            self.assigned.insert(id, true);
+        if let Some(signal) = self.waiters.assign(true) {
             Some(signal)
         } else {
             self.stored = true;
@@ -30,14 +27,14 @@ pub struct Notify {
 
 pub struct Notified<'a> {
     owner: &'a Notify,
-    ticket: Option<u64>,
+    ticket: Option<usize>,
     done: bool,
 }
 
 impl Notify {
     pub fn new() -> Notify {
         Notify { state: Mutex::new(State {
-            waiters: Waiters::new(), assigned: BTreeMap::new(), stored: false,
+            waiters: Waiters::new(), stored: false,
         }) }
     }
 
@@ -55,11 +52,11 @@ impl Notify {
     pub fn notify_waiters(&self) {
         let queue = {
             let mut state = self.state.lock();
-            let queue = state.waiters.drain();
-            for id in queue.keys() { state.assigned.insert(*id, false); }
+            let mut queue = Vec::new();
+            while let Some(signal) = state.waiters.assign(false) { queue.push(signal); }
             queue
         };
-        wake_all(queue);
+        for signal in queue { signal.wake_home(); }
     }
 }
 
@@ -68,14 +65,13 @@ impl Future for Notified<'_> {
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
         if self.done { return Poll::Ready(Err(Error::Consumed)); }
         let mut state = self.owner.state.lock();
-        if let Some(id) = self.ticket {
-            if state.assigned.remove(&id).is_some() {
-                self.ticket = None;
-                self.done = true;
-                return Poll::Ready(Ok(()));
-            }
+        if state.waiters.assigned(self.ticket) {
+            state.waiters.unregister(&mut self.ticket);
+            self.done = true;
+            return Poll::Ready(Ok(()));
         }
         if state.stored {
             state.stored = false;
@@ -100,10 +96,9 @@ impl Future for Notified<'_> {
 impl Drop for Notified<'_> {
     #[partial]
     fn drop(&mut self) {
-        if let Some(id) = self.ticket {
+        if self.ticket.is_some() {
             let mut state = self.owner.state.lock();
-            state.waiters.unregister(&mut self.ticket);
-            if state.assigned.remove(&id) == Some(true) {
+            if state.waiters.unregister(&mut self.ticket) == Some(true) {
                 let next = state.give();
                 drop(state);
                 wake(next);

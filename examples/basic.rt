@@ -14,7 +14,12 @@ async fn work() -> Result<u8> {
 #[partial]
 #[unconfined]
 fn main() -> u8 {
-    let result = Runtime::new(2).and_then(|rt| rt.block_on(work()));
+    let result = Runtime::new(2).and_then(|rt| {
+        rt.block_on(async {
+            let job = nanio::spawn(work())?;
+            job.await?
+        })
+    });
     match result {
         Ok(Ok(42)) => 0,
         _ => {

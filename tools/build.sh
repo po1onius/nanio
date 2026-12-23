@@ -49,16 +49,7 @@ add_interface() {
 check_defaults() {
     local file=$1
     grep -Fxq '#![total]' "$file" || { echo "$file 缺少全局 total" >&2; exit 1; }
-    if [[ $file == "$project/dispatch/src/lib.rt" ]]; then
-        awk '
-            /all_but panics/ { specs++ }
-            /#\[partial\]/ { partial++ }
-            /#\[never_panics\]|panics_only_if \{ ⊥ \}/ { explicit++ }
-            END { if (specs != 2 || partial != specs + explicit) exit 1 }
-        ' "$file" || { echo "动态分派的无 panic 契约需要复核" >&2; exit 1; }
-    else
-        grep -Fxq '#![never_panics]' "$file" || { echo "$file 缺少全局 never_panics" >&2; exit 1; }
-    fi
+    grep -Fxq '#![never_panics]' "$file" || { echo "$file 缺少全局 never_panics" >&2; exit 1; }
 }
 
 compile_crate() {

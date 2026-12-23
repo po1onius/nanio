@@ -24,7 +24,7 @@ pub struct Permit<'a> {
 pub struct Acquire<'a> {
     owner: &'a Semaphore,
     count: usize,
-    ticket: Option<u64>,
+    ticket: Option<usize>,
     done: bool,
 }
 
@@ -97,6 +97,7 @@ impl<'a> Future for Acquire<'a> {
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
         if self.done { return Poll::Ready(Err(Error::Consumed)); }
         if self.count == 0 { return Poll::Ready(Err(Error::InvalidInput)); }
         let mut state = self.owner.state.lock();

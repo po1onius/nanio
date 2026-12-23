@@ -6,6 +6,7 @@ mod driver;
 mod ffi;
 pub mod fs;
 mod io;
+mod job;
 pub mod net;
 mod runtime;
 pub mod sync;

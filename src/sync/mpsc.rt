@@ -9,6 +9,7 @@ struct State<T> {
     values: VecDeque<T>,
     capacity: usize,
     senders: usize,
+    reserved: usize,
     closed: bool,
     writers: Waiters,
     reader: Option<Signal>,
@@ -32,6 +33,7 @@ pub(super) fn bounded<T: Drop>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         values: VecDeque::new(),
         capacity,
         senders: 1,
+        reserved: 0,
         closed: false,
         writers: Waiters::new(),
         reader: None,
@@ -62,8 +64,21 @@ impl<T: Drop> Drop for Sender<T> {
 }
 
 impl<T: Drop> State<T> {
-    fn next_writer(&self) -> Option<Signal> {
-        if self.values.len() < self.capacity { self.writers.head() } else { None }
+    fn available(&self) -> bool {
+        self.values.len() < self.capacity.saturating_sub(self.reserved)
+    }
+
+    fn next_writer(&mut self) -> Option<Signal> {
+        if !self.available() { return None; }
+        let signal = self.writers.assign(true)?;
+        self.reserved = self.reserved.saturating_add(1);
+        Some(signal)
+    }
+
+    fn release(&mut self, ticket: &mut Option<usize>) {
+        if self.writers.unregister(ticket).is_some() {
+            self.reserved = self.reserved.saturating_sub(1);
+        }
     }
 
     fn ended(&self) -> bool {
@@ -80,7 +95,7 @@ impl<T: Drop> Sender<T> {
     pub fn try_send(&self, value: T) -> std::result::Result<(), (Error, T)> {
         let mut state = self.state.lock();
         if state.closed { return Err((Error::Closed, value)); }
-        if state.values.len() >= state.capacity || !state.writers.turn(None) {
+        if !state.available() {
             return Err((Error::WouldBlock, value));
         }
         state.values.push_back(value);
@@ -99,7 +114,7 @@ impl<T: Drop> Sender<T> {
 pub struct Sending<'a, T: Drop> {
     sender: &'a Sender<T>,
     value: Option<T>,
-    ticket: Option<u64>,
+    ticket: Option<usize>,
 }
 
 impl<T: Drop> Future for Sending<'_, T> {
@@ -107,18 +122,17 @@ impl<T: Drop> Future for Sending<'_, T> {
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
         if self.value.is_none() { return Poll::Ready(Err(Error::Consumed)); }
         let mut state = self.sender.state.lock();
         if state.closed { return Poll::Ready(Err(Error::Closed)); }
-        if state.writers.turn(self.ticket) && state.values.len() < state.capacity {
+        if state.available() || state.writers.assigned(self.ticket) {
             let Some(value) = self.value.take() else { return Poll::Ready(Err(Error::Consumed)); };
-            state.writers.unregister(&mut self.ticket);
+            state.release(&mut self.ticket);
             state.values.push_back(value);
             let reader = state.reader.take();
-            let writer = state.next_writer();
             drop(state);
             wake(reader);
-            wake(writer);
             return Poll::Ready(Ok(()));
         }
         let signal = match current() {
@@ -140,7 +154,7 @@ impl<T: Drop> Drop for Sending<'_, T> {
     fn drop(&mut self) {
         if self.ticket.is_some() {
             let mut state = self.sender.state.lock();
-            state.writers.unregister(&mut self.ticket);
+            state.release(&mut self.ticket);
             let next = state.next_writer();
             drop(state);
             wake(next);
@@ -153,6 +167,7 @@ impl<T: Drop> Receiver<T> {
     pub fn close(&mut self) {
         let mut state = self.state.lock();
         state.closed = true;
+        state.reserved = 0;
         let writers = state.writers.drain();
         drop(state);
         wake_all(writers);
@@ -175,6 +190,7 @@ impl<T: Drop> Receiver<T> {
 
     #[partial]
     pub(super) fn poll_recv(&mut self) -> Poll<Result<Option<T>>> {
+        if !crate::runtime::cooperate() { return Poll::Pending; }
         let mut state = self.state.lock();
         if let Some(value) = state.values.pop_front() {
             state.reader = None;

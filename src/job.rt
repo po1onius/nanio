@@ -1,0 +1,35 @@
+use dispatch::Step;
+use std::pin::PinBox;
+use std::marker::Owns;
+
+pub struct Job(PinBox<dyn Step + Drop + Send>);
+
+unsafe impl<level l> Owns for Job logic l {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.job Self-mir };
+}
+
+unsafe impl Send for Job {}
+
+impl Job {
+    #[partial]
+    pub fn new<T: Step + Drop + Send + 'static>(value: PinBox<T>) -> Job
+        requires ready { T-Step.valid value }
+        requires advance_safe { (call : _) (it : _) → T-Step.advance-allows call it panic → ⊥ }
+        requires drop_safe { (call : _) (it : _) → T-Step.valid it → T-Drop.drop-allows call it panic → ⊥ }
+        panics_only_if { ⊥ }
+    {
+        Job(value)
+    }
+
+    #[partial]
+    pub fn advance(&mut self) -> bool {
+        self.0.as_mut().advance()
+    }
+}
+
+impl Drop for Job {
+    #[partial]
+    fn drop(&mut self) panics_only_if { ⊥ };
+}

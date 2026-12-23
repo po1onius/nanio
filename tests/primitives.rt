@@ -3,6 +3,7 @@ use nanio::{Error, Result, Runtime, spawn, yield_now};
 use nanio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, oneshot};
 use nanio::time::{Duration, timeout};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[partial]
 async fn increment(lock: Arc<Mutex<u32>>) -> Result<()> {
@@ -174,9 +175,139 @@ pub fn run() -> Result<()> {
     let many = Runtime::new(4)?;
     many.block_on(exclusion())??;
     many.block_on(messages())??;
+    many.spawn(broadcasts())?.join()??;
     let single = Runtime::new(1)?;
     single.spawn(notices())?.join()??;
     single.spawn(readers())?.join()??;
     single.spawn(disconnect())?.join()??;
+    single.spawn(reservations())?.join()??;
+    single.spawn(lock_queue())?.join()??;
+    single.spawn(cooperation())?.join()??;
+    Ok(())
+}
+
+#[partial]
+async fn send_one(tx: mpsc::Sender<u32>, number: u32) -> Result<()> {
+    tx.send(number).await
+}
+
+#[partial]
+async fn reservations() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel::<u32>(2)?;
+    for _ in 0..24 {
+        tx.send(7).await?;
+        tx.send(8).await?;
+        let first = spawn(send_one(tx.clone(), 1))?;
+        let second = spawn(send_one(tx.clone(), 2))?;
+        let third = spawn(send_one(tx.clone(), 3))?;
+        yield_now().await?;
+        require(rx.try_recv()? == Some(7))?;
+        require(rx.try_recv()? == Some(8))?;
+        require(matches!(tx.try_send(9), Err((Error::WouldBlock, 9))))?;
+        require(first.abort())?;
+        require(matches!(first.await, Err(Error::Cancelled)))?;
+        second.await??;
+        third.await??;
+        require(rx.try_recv()? == Some(2))?;
+        require(rx.try_recv()? == Some(3))?;
+        require(matches!(rx.try_recv(), Err(Error::WouldBlock)))?;
+    }
+    tx.send(7).await?;
+    tx.send(8).await?;
+    let assigned = spawn(send_one(tx.clone(), 1))?;
+    let queued = spawn(send_one(tx.clone(), 2))?;
+    yield_now().await?;
+    require(rx.try_recv()? == Some(7))?;
+    rx.close();
+    require(matches!(assigned.await?, Err(Error::Closed)))?;
+    require(matches!(queued.await?, Err(Error::Closed)))?;
+    require(rx.recv().await? == Some(8) && rx.recv().await?.is_none())?;
+    Ok(())
+}
+
+#[partial]
+async fn set_value(lock: Arc<Mutex<u32>>, n: u32) -> Result<()> {
+    let mut guard = lock.lock().await?;
+    *guard = guard.saturating_mul(10).saturating_add(n);
+    Ok(())
+}
+
+#[partial]
+async fn lock_queue() -> Result<()> {
+    let lock = Arc::new(Mutex::new(0u32));
+    let held = lock.lock().await?;
+    let first = spawn(set_value(lock.clone(), 1))?;
+    let second = spawn(set_value(lock.clone(), 2))?;
+    let middle = spawn(set_value(lock.clone(), 3))?;
+    let fourth = spawn(set_value(lock.clone(), 4))?;
+    yield_now().await?;
+    require(middle.abort())?;
+    require(matches!(middle.await, Err(Error::Cancelled)))?;
+    drop(held);
+    require(matches!(lock.try_lock(), Err(Error::WouldBlock)))?;
+    require(first.abort())?;
+    require(matches!(first.await, Err(Error::Cancelled)))?;
+    second.await??;
+    fourth.await??;
+    require(*lock.try_lock()? == 24)?;
+    Ok(())
+}
+
+#[partial]
+async fn always_ready(lock: Arc<Mutex<u32>>) -> Result<()> {
+    for _ in 0..8192 {
+        let mut value = lock.lock().await?;
+        *value = value.saturating_add(1);
+    }
+    Ok(())
+}
+
+#[partial]
+async fn cooperation() -> Result<()> {
+    let lock = Arc::new(Mutex::new(0u32));
+    let busy = spawn(always_ready(lock.clone()))?;
+    yield_now().await?;
+    let progress = *lock.lock().await?;
+    require(progress > 0 && progress < 8192)?;
+    busy.await??;
+    require(*lock.lock().await? == 8192)?;
+    Ok(())
+}
+
+#[partial]
+async fn announce(count: Arc<AtomicUsize>) {
+    count.fetch_add(1, Ordering::Release);
+}
+
+#[partial]
+async fn attend(note: Arc<Notify>, ready: Arc<AtomicUsize>) -> Result<std::thread::ThreadId> {
+    let (notified, ()) = nanio::join(note.notified(), announce(ready)).await;
+    notified?;
+    Ok(std::thread::current().id())
+}
+
+#[partial]
+async fn broadcasts() -> Result<()> {
+    let note = Arc::new(Notify::new());
+    for _ in 0..3 {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut jobs = Vec::new();
+        for _ in 0..512 {
+            jobs.push(spawn(attend(note.clone(), count.clone()))?);
+        }
+        while count.load(Ordering::Acquire) < 512 { yield_now().await?; }
+        note.notify_waiters();
+        let mut first = None;
+        let mut parallel = false;
+        for job in jobs {
+            let thread = job.await??;
+            if let Some(previous) = first {
+                if thread != previous { parallel = true; }
+            } else {
+                first = Some(thread);
+            }
+        }
+        require(parallel)?;
+    }
     Ok(())
 }

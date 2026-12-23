@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 849" role="img">
+<title>nanio 与常规 Tokio 的吞吐比，按工作线程数分组</title>
+<rect width="100%" height="100%" fill="#f8fafc" rx="14"/>
+<g font-family="Inter, Noto Sans CJK SC, sans-serif" fill="#162843">
+<text x="26" y="36" font-size="23" fill="#162843" text-anchor="start" font-weight="700">nanio / Tokio   吞吐量</text>
+<text x="26" y="63" font-size="14" fill="#43536b" text-anchor="start" font-weight="400">每轮配对比值的中位数与四分位区间，横轴为对数刻度。</text>
+<text x="837" y="63" font-size="14" fill="#087873" text-anchor="middle" font-weight="700">1 线程</text>
+<text x="915" y="63" font-size="14" fill="#b74d1f" text-anchor="middle" font-weight="700">4 线程</text>
+<path d="M230.0 100 V805" stroke="#d5dde6" stroke-width="1"/>
+<text x="230.0" y="91" font-size="13" fill="#52647b" text-anchor="middle" font-weight="400">0.5×</text>
+<path d="M346.0 100 V805" stroke="#43536b" stroke-width="2"/>
+<text x="346.0" y="91" font-size="13" fill="#43536b" text-anchor="middle" font-weight="400">1×</text>
+<path d="M462.0 100 V805" stroke="#d5dde6" stroke-width="1"/>
+<text x="462.0" y="91" font-size="13" fill="#52647b" text-anchor="middle" font-weight="400">2×</text>
+<path d="M578.0 100 V805" stroke="#d5dde6" stroke-width="1"/>
+<text x="578.0" y="91" font-size="13" fill="#52647b" text-anchor="middle" font-weight="400">4×</text>
+<path d="M694.0 100 V805" stroke="#d5dde6" stroke-width="1"/>
+<text x="694.0" y="91" font-size="13" fill="#52647b" text-anchor="middle" font-weight="400">8×</text>
+<path d="M810.0 100 V805" stroke="#d5dde6" stroke-width="1"/>
+<text x="810.0" y="91" font-size="13" fill="#52647b" text-anchor="middle" font-weight="400">16×</text>
+<text x="26" y="130" font-size="15" fill="#162843" text-anchor="start" font-weight="500">创建并等待任务</text>
+<path d="M434.46 118 H456.27" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="448.43" cy="118" r="5" fill="#087873"/>
+<text x="837" y="130" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">1.84×</text>
+<path d="M383.6 132 H391.6" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="386.86" cy="132" r="5" fill="#b74d1f"/>
+<text x="915" y="130" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">1.28×</text>
+<path d="M26 151 H954" stroke="#d5dde6"/>
+<text x="26" y="183" font-size="15" fill="#162843" text-anchor="start" font-weight="500">逐个创建并等待子任务</text>
+<path d="M321.0 171 H327.36" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="323.82" cy="171" r="5" fill="#087873"/>
+<text x="837" y="183" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">0.88×</text>
+<path d="M402.46 185 H407.41" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="406.13" cy="185" r="5" fill="#b74d1f"/>
+<text x="915" y="183" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">1.43×</text>
+<path d="M26 204 H954" stroke="#d5dde6"/>
+<text x="26" y="236" font-size="15" fill="#162843" text-anchor="start" font-weight="500">主动让出</text>
+<path d="M499.85 224 H503.56" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="500.95" cy="224" r="5" fill="#087873"/>
+<text x="837" y="236" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">2.52×</text>
+<path d="M616.27 238 H621.54" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="619.31" cy="238" r="5" fill="#b74d1f"/>
+<text x="915" y="236" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">5.12×</text>
+<path d="M26 257 H954" stroke="#d5dde6"/>
+<text x="26" y="289" font-size="15" fill="#162843" text-anchor="start" font-weight="500">共享互斥锁</text>
+<path d="M387.42 277 H390.64" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="388.44" cy="277" r="5" fill="#087873"/>
+<text x="837" y="289" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">1.29×</text>
+<path d="M446.03 291 H448.56" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="447.22" cy="291" r="5" fill="#b74d1f"/>
+<text x="915" y="289" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">1.83×</text>
+<path d="M26 310 H954" stroke="#d5dde6"/>
+<text x="26" y="342" font-size="15" fill="#162843" text-anchor="start" font-weight="500">有界 MPSC</text>
+<path d="M474.74 330 H477.13" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="475.99" cy="330" r="5" fill="#087873"/>
+<text x="837" y="342" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">2.17×</text>
+<path d="M626.07 344 H633.21" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="630.25" cy="344" r="5" fill="#b74d1f"/>
+<text x="915" y="342" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">5.47×</text>
+<path d="M26 363 H954" stroke="#d5dde6"/>
+<text x="26" y="395" font-size="15" fill="#162843" text-anchor="start" font-weight="500">双向通道往返</text>
+<path d="M375.89 383 H382.65" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="380.11" cy="383" r="5" fill="#087873"/>
+<text x="837" y="395" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">1.23×</text>
+<path d="M451.18 397 H458.93" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="454.22" cy="397" r="5" fill="#b74d1f"/>
+<text x="915" y="395" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">1.91×</text>
+<path d="M26 416 H954" stroke="#d5dde6"/>
+<text x="26" y="448" font-size="15" fill="#162843" text-anchor="start" font-weight="500">4 KiB 顺序读</text>
+<path d="M666.69 436 H676.26" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="673.01" cy="436" r="5" fill="#087873"/>
+<text x="837" y="448" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">7.06×</text>
+<path d="M689.52 450 H695.04" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="691.7" cy="450" r="5" fill="#b74d1f"/>
+<text x="915" y="448" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">7.89×</text>
+<path d="M26 469 H954" stroke="#d5dde6"/>
+<text x="26" y="501" font-size="15" fill="#162843" text-anchor="start" font-weight="500">64 KiB 顺序读</text>
+<path d="M505.98 489 H509.89" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="507.74" cy="489" r="5" fill="#087873"/>
+<text x="837" y="501" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">2.63×</text>
+<path d="M514.01 503 H519.43" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="516.04" cy="503" r="5" fill="#b74d1f"/>
+<text x="915" y="501" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">2.76×</text>
+<path d="M26 522 H954" stroke="#d5dde6"/>
+<text x="26" y="554" font-size="15" fill="#162843" text-anchor="start" font-weight="500">64 KiB 并发读 × 8</text>
+<path d="M366.73 542 H371.83" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="368.72" cy="542" r="5" fill="#087873"/>
+<text x="837" y="554" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">1.15×</text>
+<path d="M515.79 556 H523.96" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="520.11" cy="556" r="5" fill="#b74d1f"/>
+<text x="915" y="554" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">2.83×</text>
+<path d="M26 575 H954" stroke="#d5dde6"/>
+<text x="26" y="607" font-size="15" fill="#162843" text-anchor="start" font-weight="500">64 KiB 写入并同步</text>
+<path d="M327.29 595 H360.63" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="339.63" cy="595" r="5" fill="#087873"/>
+<text x="837" y="607" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">0.96×</text>
+<path d="M343.41 609 H363.71" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="352.08" cy="609" r="5" fill="#b74d1f"/>
+<text x="915" y="607" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">1.04×</text>
+<path d="M26 628 H954" stroke="#d5dde6"/>
+<text x="26" y="660" font-size="15" fill="#162843" text-anchor="start" font-weight="500">64 B TCP × 1</text>
+<path d="M340.31 648 H347.41" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="344.12" cy="648" r="5" fill="#087873"/>
+<text x="837" y="660" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">0.99×</text>
+<path d="M337.71 662 H348.58" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="342.24" cy="662" r="5" fill="#b74d1f"/>
+<text x="915" y="660" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">0.98×</text>
+<path d="M26 681 H954" stroke="#d5dde6"/>
+<text x="26" y="713" font-size="15" fill="#162843" text-anchor="start" font-weight="500">64 B TCP × 16</text>
+<path d="M343.05 701 H348.27" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="346.61" cy="701" r="5" fill="#087873"/>
+<text x="837" y="713" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">1.00×</text>
+<path d="M360.83 715 H366.49" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="363.02" cy="715" r="5" fill="#b74d1f"/>
+<text x="915" y="713" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">1.11×</text>
+<path d="M26 734 H954" stroke="#d5dde6"/>
+<text x="26" y="766" font-size="15" fill="#162843" text-anchor="start" font-weight="500">64 KiB TCP × 8</text>
+<path d="M341.46 754 H350.01" stroke="#087873" stroke-width="4" stroke-linecap="round"/>
+<circle cx="346.9" cy="754" r="5" fill="#087873"/>
+<text x="837" y="766" font-size="15" fill="#087873" text-anchor="middle" font-weight="600">1.01×</text>
+<path d="M364.76 768 H375.29" stroke="#b74d1f" stroke-width="4" stroke-linecap="round"/>
+<circle cx="368.33" cy="768" r="5" fill="#b74d1f"/>
+<text x="915" y="766" font-size="15" fill="#b74d1f" text-anchor="middle" font-weight="600">1.14×</text>
+<path d="M26 787 H954" stroke="#d5dde6"/>
+<text x="230" y="829" font-size="13" fill="#52647b" text-anchor="start" font-weight="400">← Tokio 更快</text>
+<text x="810" y="829" font-size="13" fill="#52647b" text-anchor="end" font-weight="400">nanio 更快 →</text>
+</g></svg>

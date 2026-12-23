@@ -1,0 +1,352 @@
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use nanio::{Error, Result, Runtime, spawn, yield_now};
+use nanio::fs::File;
+use nanio::net::{TcpListener, TcpStream};
+use nanio::sync::{Mutex, Semaphore, mpsc};
+use nanio::time::{now, sleep_ms};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Clone, Copy)]
+struct Size {
+    lanes: usize,
+    iters: usize,
+    bytes: usize,
+}
+
+fn number(name: &str) -> Result<usize> {
+    let text = std::env::var(name).map_err(|_| Error::InvalidInput)?;
+    let n = text.parse::<usize>().map_err(|_| Error::InvalidInput)?;
+    if n == 0 { return Err(Error::InvalidInput); }
+    Ok(n)
+}
+
+#[partial]
+fn clock() -> Result<u64> {
+    u64::try_from(now()?.as_nanos()).map_err(|_| Error::Exhausted)
+}
+
+async fn value(id: u64) -> u64 {
+    id
+}
+
+#[partial]
+async fn spawning(size: Size) -> Result<u64> {
+    let mut total = 0u64;
+    for _ in 0..size.iters {
+        let mut jobs = Vec::with_capacity(size.lanes);
+        for i in 0..size.lanes {
+            jobs.push(spawn(value((i as u64).wrapping_add(1)))?);
+        }
+        for job in jobs { total = total.wrapping_add(job.await?); }
+    }
+    Ok(total)
+}
+
+#[partial]
+async fn chain(iters: usize) -> Result<u64> {
+    let mut sum = 0u64;
+    for i in 0..iters {
+        let job = spawn(value((i as u64).wrapping_add(1)))?;
+        sum = sum.wrapping_add(job.await?);
+    }
+    Ok(sum)
+}
+
+#[partial]
+async fn yielding(iters: usize) -> Result<u64> {
+    let mut count = 0u64;
+    for _ in 0..iters {
+        yield_now().await?;
+        count = count.wrapping_add(1);
+    }
+    Ok(count)
+}
+
+#[partial]
+async fn yields(size: Size) -> Result<u64> {
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for _ in 0..size.lanes { jobs.push(spawn(yielding(size.iters))?); }
+    let mut total = 0u64;
+    for job in jobs { total = total.wrapping_add(job.await??); }
+    Ok(total)
+}
+
+#[partial]
+async fn increment(lock: Arc<Mutex<u64>>, iters: usize) -> Result<()> {
+    for i in 0..iters {
+        {
+            let mut guard = lock.lock().await?;
+            *guard = guard.wrapping_add(1);
+        }
+        if (i & 63) == 63 { yield_now().await?; }
+    }
+    Ok(())
+}
+
+#[partial]
+async fn mutex(size: Size) -> Result<u64> {
+    let lock = Arc::new(Mutex::new(0u64));
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for _ in 0..size.lanes { jobs.push(spawn(increment(lock.clone(), size.iters))?); }
+    for job in jobs { job.await??; }
+    let count = *lock.lock().await?;
+    Ok(count)
+}
+
+#[partial]
+async fn produce(tx: mpsc::Sender<u64>, base: u64, iters: usize) -> Result<()> {
+    for i in 0..iters {
+        tx.send(base.wrapping_add(i as u64)).await?;
+    }
+    Ok(())
+}
+
+#[partial]
+async fn consume(mut rx: mpsc::Receiver<u64>, expected: usize) -> Result<u64> {
+    let mut sum = 0u64;
+    let mut count = 0usize;
+    while let Some(value) = rx.recv().await? {
+        sum = sum.wrapping_add(value);
+        count = count.wrapping_add(1);
+    }
+    if count != expected { return Err(Error::InvalidData); }
+    Ok(sum)
+}
+
+#[partial]
+async fn channel(size: Size) -> Result<u64> {
+    let (tx, rx) = mpsc::channel(64)?;
+    let reader = spawn(consume(rx, size.lanes.wrapping_mul(size.iters)))?;
+    let mut writers = Vec::with_capacity(size.lanes);
+    for id in 0..size.lanes {
+        let base = (id as u64).wrapping_mul(size.iters as u64).wrapping_add(1);
+        writers.push(spawn(produce(tx.clone(), base, size.iters))?);
+    }
+    drop(tx);
+    for job in writers { job.await??; }
+    reader.await?
+}
+
+#[partial]
+async fn reply(mut rx: mpsc::Receiver<u64>, tx: mpsc::Sender<u64>) -> Result<()> {
+    while let Some(value) = rx.recv().await? { tx.send(value).await?; }
+    Ok(())
+}
+
+#[partial]
+async fn requests(tx: mpsc::Sender<u64>, mut rx: mpsc::Receiver<u64>, iters: usize) -> Result<u64> {
+    let mut sum = 0u64;
+    for i in 0..iters {
+        let seq = (i as u64).wrapping_add(1);
+        tx.send(seq).await?;
+        let reply = rx.recv().await?.ok_or(Error::Closed)?;
+        if reply != seq { return Err(Error::InvalidData); }
+        sum = sum.wrapping_add(reply);
+    }
+    Ok(sum)
+}
+
+#[partial]
+async fn pingpong(iters: usize) -> Result<u64> {
+    let (outbound, requests_rx) = mpsc::channel(1)?;
+    let (inbound, replies_rx) = mpsc::channel(1)?;
+    let server = spawn(reply(requests_rx, inbound))?;
+    let sum = spawn(requests(outbound, replies_rx, iters))?.await??;
+    server.await??;
+    Ok(sum)
+}
+
+#[partial]
+async fn sleeping(iters: usize) -> Result<Vec<u64>> {
+    let mut latencies = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let start = clock()?;
+        sleep_ms(1).await?;
+        latencies.push(clock()?.saturating_sub(start));
+    }
+    Ok(latencies)
+}
+
+#[partial]
+async fn timers(size: Size) -> Result<Vec<u64>> {
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for _ in 0..size.lanes { jobs.push(spawn(sleeping(size.iters))?); }
+    let mut times = Vec::with_capacity(size.iters.saturating_mul(size.lanes));
+    for job in jobs {
+        let samples = job.await??;
+        times.extend_from_slice(&samples);
+    }
+    Ok(times)
+}
+
+#[partial]
+async fn read_blocks(size: Size) -> Result<u64> {
+    let file = File::open("input.bin").await?;
+    let mut buf = vec![0u8; size.bytes];
+    let mut sum = 0u64;
+    for i in 0..size.iters {
+        let at = i.wrapping_mul(size.bytes) as u64;
+        file.read_exact_at(at, &mut buf).await?;
+        sum = sum.wrapping_add(*buf.first().ok_or(Error::InvalidData)? as u64);
+        sum = sum.wrapping_add(*buf.last().ok_or(Error::InvalidData)? as u64);
+    }
+    Ok(sum)
+}
+
+#[partial]
+async fn read_files(size: Size) -> Result<u64> {
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for _ in 0..size.lanes { jobs.push(spawn(read_blocks(size))?); }
+    let mut sum = 0u64;
+    for job in jobs { sum = sum.wrapping_add(job.await??); }
+    Ok(sum)
+}
+
+#[partial]
+async fn write_blocks(size: Size, block: Arc<Vec<u8>>) -> Result<u64> {
+    let file = File::create("output.bin").await?;
+    for i in 0..size.iters {
+        file.write_all_at(i.wrapping_mul(size.bytes) as u64, block.as_slice()).await?;
+    }
+    file.sync_data().await?;
+    Ok(size.iters.wrapping_mul(size.bytes) as u64)
+}
+
+#[partial]
+async fn write_file(size: Size, block: Arc<Vec<u8>>) -> Result<u64> {
+    spawn(write_blocks(size, block))?.await?
+}
+
+#[partial]
+async fn echo(stream: TcpStream, size: Size) -> Result<()> {
+    stream.set_nodelay(true)?;
+    let mut data = vec![0u8; size.bytes];
+    for _ in 0..size.iters {
+        stream.read_exact(&mut data).await?;
+        stream.write_all(&data).await?;
+    }
+    stream.shutdown().await
+}
+
+#[partial]
+async fn serve(listener: TcpListener, size: Size) -> Result<()> {
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for _ in 0..size.lanes {
+        let peer = listener.accept().await?;
+        jobs.push(spawn(echo(peer, size))?);
+    }
+    for job in jobs { job.await??; }
+    Ok(())
+}
+
+#[partial]
+async fn park<const N: usize>(gate: Arc<Semaphore>, count: Arc<AtomicUsize>) -> Result<[u8; N]> {
+    count.fetch_add(1, Ordering::Release);
+    if matches!(gate.acquire().await, Err(Error::Closed)) { Ok([7u8; N]) } else { Err(Error::InvalidData) }
+}
+
+#[partial]
+#[unconfined]
+fn checkpoint(name: &str) -> Result<()> {
+    writeln!(std::io::stdout(), "{name}").map_err(|_| Error::Closed)?;
+    let mut line = String::new();
+    let n = std::io::stdin().read_line(&mut line).map_err(|_| Error::Closed)?;
+    if n == 0 { return Err(Error::Closed); }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn memory<const N: usize>(rt: &Runtime, tasks: usize) -> Result<()> {
+    let gate = Arc::new(Semaphore::new(0));
+    let count = Arc::new(AtomicUsize::new(0));
+    checkpoint("idle")?;
+    let mut jobs = Vec::with_capacity(tasks);
+    for _ in 0..tasks {
+        jobs.push(rt.spawn(park::<N>(gate.clone(), count.clone()))?);
+    }
+    while count.load(Ordering::Acquire) < tasks { std::thread::yield_now(); }
+    checkpoint("parked")?;
+    gate.close();
+    for job in jobs {
+        let bytes = job.join()??;
+        if bytes != [7u8; N] { return Err(Error::InvalidData); }
+    }
+    Ok(())
+}
+
+#[partial]
+fn measure(rt: &Runtime, case: &str, size: Size, block: &Arc<Vec<u8>>) -> Result<(u64, u64, Vec<u64>)> {
+    let start = clock()?;
+    let mut samples = Vec::new();
+    let check = match case {
+        "spawn" => rt.block_on(spawning(size))??,
+        "chain" => rt.spawn(chain(size.iters))?.join()??,
+        "pingpong" => rt.block_on(pingpong(size.iters))??,
+        "yield" => rt.block_on(yields(size))??,
+        "mutex" => rt.block_on(mutex(size))??,
+        "mpsc" => rt.block_on(channel(size))??,
+        "read" => rt.block_on(read_files(size))??,
+        "write" => rt.block_on(write_file(size, block.clone()))??,
+        "timer" => {
+            samples = rt.block_on(timers(size))??;
+            samples.len() as u64
+        }
+        _ => return Err(Error::InvalidInput),
+    };
+    Ok((clock()?.saturating_sub(start), check, samples))
+}
+
+#[partial]
+#[unconfined]
+fn run() -> Result<()> {
+    let case = std::env::var("CASE").map_err(|_| Error::InvalidInput)?;
+    let mut size = Size { lanes: number("LANES")?, iters: number("ITERS")?, bytes: number("BYTES")? };
+    let warm = number("WARMUP")?;
+    let rt = Runtime::new(number("WORKERS")?)?;
+    if case == "parked" {
+        return match size.bytes {
+            1 => memory::<0>(&rt, size.lanes),
+            4096 => memory::<4096>(&rt, size.lanes),
+            _ => Err(Error::InvalidInput),
+        };
+    }
+    if case == "tcp" {
+        let listener = TcpListener::bind("127.0.0.1", 0)?;
+        let port = listener.local_port()?;
+        writeln!(std::io::stdout(), "{port}").map_err(|_| Error::Closed)?;
+        size.iters = size.iters.checked_add(warm).ok_or(Error::Exhausted)?;
+        return rt.block_on(serve(listener, size))?;
+    }
+    let block = if case == "write" {
+        let bytes = rt.block_on(nanio::fs::read("seed.bin"))??;
+        if bytes.len() != size.bytes { return Err(Error::InvalidData); }
+        Arc::new(bytes)
+    } else {
+        Arc::new(Vec::new())
+    };
+    let warmup = Size { iters: warm, ..size };
+    let (_, warm_check, _) = measure(&rt, case.as_str(), warmup, &block)?;
+    let (elapsed, check, times) = measure(&rt, case.as_str(), size, &block)?;
+    writeln!(std::io::stdout(), "{elapsed} {check} {warm_check}").map_err(|_| Error::Closed)?;
+    for time in times {
+        writeln!(std::io::stdout(), "{time}").map_err(|_| Error::Closed)?;
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "nanio 性能测试失败，{error}");
+            1
+        }
+    }
+}

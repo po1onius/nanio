@@ -1,8 +1,9 @@
-use crate::driver::{Descriptor, Io, READ, RECV, SEND, WRITE};
-use crate::{Error, Result};
+use crate::driver::{Descriptor, Io, READ, READABLE, RECV, SEND, WRITE};
+use crate::{Error, Result, checked, ffi};
 use std::sync::Arc;
 
 const CHUNK: usize = 262144;
+const READINESS_THRESHOLD: usize = 16384;
 
 fn count(code: i32, limit: usize) -> Result<usize> {
     let size = usize::try_from(code).map_err(|_| Error::InvalidData)?;
@@ -23,8 +24,15 @@ pub(crate) async fn read(fd: &Arc<Descriptor>, offset: u64, buf: &mut [u8], netw
         let end = buf.len().min(done.saturating_add(CHUNK));
         let part = buf.get_mut(done..end).ok_or(Error::InvalidInput)?;
         let len = part.len();
-        let op = if network { RECV } else { READ };
-        let rc = Io::new(op, at, 0, &[]).on(fd).into_buffer(part).await?;
+        let rc = if network && len >= READINESS_THRESHOLD {
+            Io::new(READABLE, 0, 0, &[]).on(fd).await?;
+            let value = ffi::nio_try_recv(fd.0, part);
+            if value == ffi::EAGAIN { continue; }
+            checked(value)?
+        } else {
+            let op = if network { RECV } else { READ };
+            Io::new(op, at, 0, &[]).on(fd).into_buffer(part).await?
+        };
         let size = count(rc, len)?;
         done = done.saturating_add(size);
         if !exact { break; }

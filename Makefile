@@ -36,3 +36,35 @@ echo:
 
 clean:
 	rm -rf -- build
+
+BENCH_ROUNDS ?= 18
+BENCH_CPU_ROUNDS ?= 6
+BENCH_REV ?= 14df003b7157a983aebfb18a269ae7220f2a3ca6
+BENCH_ARGS ?=
+BENCH_OUT ?= $(BUILD_DIR)/bench/results
+PYTHON ?= python3
+
+.PHONY: bench bench-compare bench-build bench-run bench-report bench-check
+
+bench: bench-build
+	$(MAKE) bench-run
+
+bench-compare: BENCH_ROUNDS = 24
+bench-compare: BENCH_OUT = $(BUILD_DIR)/bench/compare
+bench-compare: bench-build
+	BENCH_REV="$(BENCH_REV)" bash bench/baseline.sh
+	$(MAKE) bench-run BENCH_OUT="$(BENCH_OUT)" BENCH_ROUNDS="$(BENCH_ROUNDS)" BENCH_ARGS="--before $(BENCH_ARGS)"
+
+bench-build:
+	PYTHON="$(PYTHON)" bash bench/build.sh
+
+bench-run:
+	$(PYTHON) -B bench/run.py --rounds "$(BENCH_ROUNDS)" --out "$(BENCH_OUT)" $(BENCH_ARGS)
+	$(PYTHON) -B bench/costs.py "$(BENCH_OUT)" --rounds "$(BENCH_CPU_ROUNDS)"
+	$(PYTHON) -B bench/report.py "$(BENCH_OUT)"
+
+bench-report:
+	$(PYTHON) -B bench/report.py "$(BENCH_OUT)"
+
+bench-check:
+	$(PYTHON) -B -m unittest discover -s bench -p 'test_*.py'

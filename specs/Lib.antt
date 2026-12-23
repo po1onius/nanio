@@ -7,6 +7,9 @@ from RattleGenerated.Prelude use Poll
 from RattleOwnership.References use MutValue
 from RattleDescriptions.Futures use Future, Drop, AsyncClauses, Promises, Cancels
 from std.Bool use false≢true
+pub from Rattle.nanio.specs.Job use job
+
+pub mod Job
 
 mod _ {𝓁} {F T : Type 0} (f : future-Future-Members {𝓁, 𝓁} F T)
     (d : ops-Drop-Members {𝓁, 𝓁} F) where

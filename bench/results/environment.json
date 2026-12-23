@@ -1,0 +1,202 @@
+{
+  "revision": "14df003b7157a983aebfb18a269ae7220f2a3ca6",
+  "source_sha256": "2bb19cea1ff09593374f6f144385b0abddae9e23eb2a9ccafe6619c471a1258d",
+  "started": "2026-12-23T16:05:16+00:00",
+  "kernel": "7.3.9",
+  "cpu": "Intel(R) Core(TM) Ultra 7 265",
+  "governor": "powersave",
+  "server_cpus": [
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "client_cpus": [
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+  ],
+  "workers": [
+    1,
+    4
+  ],
+  "rounds": 18,
+  "seed": 20261224,
+  "fs": "btrfs",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (built from a source tarball)",
+  "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05) (built from a source tarball)",
+  "tokio": "1.55.0",
+  "binaries": {
+    "nanio": {
+      "bytes": 617328,
+      "sha256": "68b8779cb31d6027f9a7ad70b0ce5efcd9aca510b219a23b42873d17a44deaa7"
+    },
+    "tokio": {
+      "bytes": 717736,
+      "sha256": "e48358f6675fe547317c5eb7c3e935d440d6f08793fc049b474f473b2421996d"
+    },
+    "tokio-ring": {
+      "bytes": 828328,
+      "sha256": "7d7a8eaadc5707846ea29e06bac4968408118a2acf94d409f99f84aaa3d6e7f9"
+    },
+    "client": {
+      "bytes": 369480,
+      "sha256": "d951e6ea33f4b0a72d0c09a6fefe8bbc6a6f57b424762ee52d481aa67861b4f9"
+    }
+  },
+  "cases": [
+    {
+      "name": "spawn",
+      "kind": "spawn",
+      "lanes": 4096,
+      "iters": 64,
+      "warmup": 8,
+      "size": 1
+    },
+    {
+      "name": "yield",
+      "kind": "yield",
+      "lanes": 128,
+      "iters": 4096,
+      "warmup": 512,
+      "size": 1
+    },
+    {
+      "name": "mutex",
+      "kind": "mutex",
+      "lanes": 32,
+      "iters": 16384,
+      "warmup": 2048,
+      "size": 1
+    },
+    {
+      "name": "mpsc",
+      "kind": "mpsc",
+      "lanes": 4,
+      "iters": 65536,
+      "warmup": 8192,
+      "size": 8
+    },
+    {
+      "name": "read4k",
+      "kind": "read",
+      "lanes": 1,
+      "iters": 32768,
+      "warmup": 2048,
+      "size": 4096
+    },
+    {
+      "name": "read64k",
+      "kind": "read",
+      "lanes": 1,
+      "iters": 4096,
+      "warmup": 512,
+      "size": 65536
+    },
+    {
+      "name": "read64k_x8",
+      "kind": "read",
+      "lanes": 8,
+      "iters": 2048,
+      "warmup": 256,
+      "size": 65536
+    },
+    {
+      "name": "write64k",
+      "kind": "write",
+      "lanes": 1,
+      "iters": 512,
+      "warmup": 64,
+      "size": 65536
+    },
+    {
+      "name": "sleep1",
+      "kind": "timer",
+      "lanes": 1,
+      "iters": 256,
+      "warmup": 16,
+      "size": 1
+    },
+    {
+      "name": "sleep64",
+      "kind": "timer",
+      "lanes": 64,
+      "iters": 128,
+      "warmup": 16,
+      "size": 1
+    },
+    {
+      "name": "tcp64",
+      "kind": "tcp",
+      "lanes": 1,
+      "iters": 16384,
+      "warmup": 1024,
+      "size": 64
+    },
+    {
+      "name": "tcp64_x16",
+      "kind": "tcp",
+      "lanes": 16,
+      "iters": 4096,
+      "warmup": 256,
+      "size": 64
+    },
+    {
+      "name": "tcp64k_x8",
+      "kind": "tcp",
+      "lanes": 8,
+      "iters": 2048,
+      "warmup": 128,
+      "size": 65536
+    },
+    {
+      "name": "parked",
+      "kind": "parked",
+      "lanes": 50000,
+      "iters": 1,
+      "warmup": 1,
+      "size": 1
+    }
+  ],
+  "load_start": [
+    1.13916015625,
+    1.79931640625,
+    2.23486328125
+  ],
+  "toolchain": [
+    "/gnu/store/h8q0v3aw64c3wxbff309n0lhq9jpi7wi-rattle-0.0-0.3237c14/bin/rattle",
+    "/gnu/store/m7czyp7011zkgs03grzf1py1misplln0-liburing-2.15",
+    "cc (GCC) 14.3.0"
+  ],
+  "probe": {
+    "nanio": {
+      "input_reads": 0,
+      "io_uring_enter": 38
+    },
+    "tokio": {
+      "input_reads": 36,
+      "io_uring_enter": 0
+    },
+    "tokio-ring": {
+      "input_reads": 0,
+      "io_uring_enter": 38
+    }
+  },
+  "finished": "2026-12-23T16:08:17+00:00",
+  "load_end": [
+    3.0546875,
+    2.36279296875,
+    2.376953125
+  ]
+}

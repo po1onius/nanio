@@ -1,0 +1,62 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Job ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.contracts use ops-Drop-Members, ops-Drop-drop-dyn, ops-Drop-dyn_members
+from Rattle.core.specs.Unsafe.Cell use definition
+from Rattle.core.types use ops-Drop-id
+from Rattle.alloc.types use pin-object-PinBoxDyn-name
+from Rattle.dispatch.contracts use Step-advance-dyn, Step-dyn_members
+from Rattle.dispatch.types use Step-id
+from RattleDescriptions.Calls use listing, partial_calls
+from RattleDescriptions.Mode use panics_only_if
+from RattleDescriptions.Pointers use AnyDyn, Method, droppable_dyn
+from RattleGenerated.Logic.Types.Code use any_dyn, dyn_method
+from RattleGenerated.Logic.Types.Values use DynValue
+from RattleLanguage.Types use Concrete, Declarations
+from RattleOwnership.Formula use Definition
+from RattleOwnership.Name use Name, nothing, predicate_of
+from RattleOwnership.Model use right_of
+from RattleOwnership.Formula use fsome_name, ◌⋆◌
+from RattleOwnership.Formula.Binders use fobservation
+from RattleOwnership.Source use SourceType
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Logic use Lift
+
+mod _ {𝓁} (n : Name {𝓁}) where
+  abbrev pub valid : DynValue → Type 𝓁
+  valid x = predicate_of n x.0 (right_of x.1)
+
+  abbrev pub drop_members : ops-Drop-Members {𝓁, 𝓁} DynValue
+  drop_members = record ops-Drop-dyn_members {
+    drop-allows = λ _ x. panics_only_if (valid x → ⊥);
+  }
+
+  abbrev pub advance : Declarations → Method {𝓁}
+  advance D = dyn_method 2 Step-id 0 0 λ _.
+    Step-advance-dyn {𝓁, 𝓁} D
+      (record (Step-dyn_members {𝓁, 𝓁}) {
+        valid = valid;
+        advance-allows = λ _ _. panics_only_if (Lift {0, 𝓁} ⊥);
+      })
+
+  abbrev pub dispose : Declarations → Method {𝓁}
+  dispose D = record {
+    part = 1;
+    trait = ops-Drop-id;
+    index = 0;
+    contract = ops-Drop-drop-dyn D drop_members;
+  }
+
+  abbrev pub methods : Declarations → AnyDyn {𝓁}
+  methods D = any_dyn nothing (listing true false) (partial_calls []) [ advance D ]
+
+  abbrev pub dyn_type : Declarations → SourceType {𝓁}
+  dyn_type D = droppable_dyn (methods D) ops-Drop-id (dispose D).contract
+
+abbrev pub job {𝓁} : ⦃D : Declarations⦄ → Concrete → Definition {𝓁}
+job ⦃D⦄ Self = record (definition Self nothing) {
+  owned = λ m v. fsome_name (λ _. Unit) λ z.
+    (definition Self (pin-object-PinBoxDyn-name (dyn_type z.0 D).name)).owned m v
+    ⋆ fobservation λ π. predicate_of z.0 π (right_of m);
+}

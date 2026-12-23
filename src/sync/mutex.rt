@@ -1,18 +1,28 @@
-use super::{Permit, Semaphore};
-use crate::{Error, Result};
+use super::{Waiters, wake};
+use crate::{Error, Result, current};
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex as Lock;
+use std::task::{Context, Poll};
+
+#[derive(Drop)]
+struct State<T> {
+    value: Option<T>,
+    waiters: Waiters,
+}
 
 #[derive(Drop)]
 pub struct Mutex<T> {
-    gate: Semaphore,
-    value: Lock<Option<T>>,
+    state: Lock<State<T>>,
+}
+
+struct Locking<'a, T: Drop> {
+    owner: &'a Mutex<T>,
+    ticket: Option<usize>,
 }
 
 struct Lease<'a, T: Drop> {
     value: Option<T>,
     owner: &'a Mutex<T>,
-    _permit: Permit<'a>,
 }
 
 #[partial]
@@ -24,23 +34,64 @@ pub struct MutexGuard<'a, T: Drop> {
 
 impl<T: Drop> Mutex<T> {
     pub fn new(value: T) -> Mutex<T> {
-        Mutex { gate: Semaphore::new(1), value: Lock::new(Some(value)) }
-    }
-
-    #[partial]
-    fn claim<'a>(&'a self, permit: Permit<'a>) -> Result<MutexGuard<'a, T>> {
-        let value = self.value.lock().take().ok_or(Error::InvalidData)?;
-        Ok(MutexGuard { lease: Lease { value: Some(value), owner: self, _permit: permit } })
+        Mutex { state: Lock::new(State { value: Some(value), waiters: Waiters::new() }) }
     }
 
     #[partial]
     pub async fn lock(&self) -> Result<MutexGuard<'_, T>> {
-        self.claim(self.gate.acquire().await?)
+        Locking { owner: self, ticket: None }.await
     }
 
     #[partial]
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>> {
-        self.claim(self.gate.try_acquire()?)
+        let mut state = self.state.lock();
+        if !state.waiters.turn(None) { return Err(Error::WouldBlock); }
+        let value = state.value.take().ok_or(Error::WouldBlock)?;
+        Ok(MutexGuard { lease: Lease { value: Some(value), owner: self } })
+    }
+}
+
+impl<'a, T: Drop> Future for Locking<'a, T> {
+    type Output = Result<MutexGuard<'a, T>>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
+        let mut state = self.owner.state.lock();
+        if state.waiters.turn(self.ticket) {
+            if let Some(value) = state.value.take() {
+                state.waiters.unregister(&mut self.ticket);
+                let lease = Lease { value: Some(value), owner: self.owner };
+                return Poll::Ready(Ok(MutexGuard { lease }));
+            }
+        }
+        let signal = match current() {
+            Ok(signal) => signal,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        match state.waiters.register(&mut self.ticket, signal) {
+            Ok(()) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}
+
+impl<T: Drop> Drop for Locking<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        if self.ticket.is_some() {
+            let mut state = self.owner.state.lock();
+            let pass = state.value.is_some() && state.waiters.turn(self.ticket);
+            state.waiters.unregister(&mut self.ticket);
+            if pass {
+                let next = state.waiters.head();
+                drop(state);
+                wake(next);
+            }
+        }
     }
 }
 
@@ -61,7 +112,11 @@ impl<T: Drop> DerefMut for MutexGuard<'_, T> {
 impl<T: Drop> Drop for Lease<'_, T> {
     #[partial]
     fn drop(&mut self) {
-        *self.owner.value.lock() = self.value.take();
+        let mut state = self.owner.state.lock();
+        state.value = self.value.take();
+        let next = state.waiters.head();
+        drop(state);
+        wake(next);
     }
 }
 
