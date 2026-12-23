@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod specs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.contracts use future-Future-Members, ops-Drop-Members
+from RattleDescriptions.Calls use ThisCall, panic
+from RattleGenerated.Prelude use Poll
+from RattleOwnership.References use MutValue
+from RattleDescriptions.Futures use Future, Drop, AsyncClauses, Promises, Cancels
+from std.Bool use false≢true
+
+mod _ {𝓁} {F T : Type 0} (f : future-Future-Members {𝓁, 𝓁} F T)
+    (d : ops-Drop-Members {𝓁, 𝓁} F) where
+  abbrev pub SafeAt : F → F → Type 𝓁
+  SafeAt start now =
+    f.reaches start now Poll.Pending
+    × ((call : _) (it : MutValue F) (cx : _) → f.reaches start it.old Poll.Pending → f.poll-allows call it cx panic → ⊥)
+    × ((call : _) (it : F) (state : Poll T) → f.reaches start it state → d.drop-allows call it panic → ⊥)
+
+  abbrev pub Safe : F → Type 𝓁
+  Safe now = (start : F) × SafeAt start now
+
+pub ready {𝓁} : {F T C : Type 0}
+    {f : Future {𝓁} F C (Poll T)} {d : Drop {𝓁} F} {clauses : AsyncClauses {𝓁} T} {start : F}
+    → Promises Poll.Pending f clauses (λ x. Poll.Ready x) start
+    → Cancels Poll.Pending f clauses d start
+    → ((call : ThisCall) → clauses.allows call panic → ⊥)
+    → f.reaches start start Poll.Pending
+      × ((call : _) (it : MutValue F) (cx : _) → f.reaches start it.old Poll.Pending → f.poll-allows call it cx panic → ⊥)
+      × ((call : _) (it : F) (state : Poll T) → f.reaches start it state → d.drop-allows call it panic → ⊥)
+ready promises cancels calm =
+    (promises.can_poll,
+      (λ call it cx r cause. calm call ((promises.polls call it cx r).1 panic false≢true cause)),
+      λ call it state r cause. calm call ((cancels.drops call it state r).1 panic false≢true cause))

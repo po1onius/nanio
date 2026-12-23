@@ -1,0 +1,66 @@
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+mod driver;
+mod ffi;
+pub mod fs;
+mod io;
+pub mod net;
+mod runtime;
+pub mod sync;
+mod task;
+pub mod time;
+
+pub use runtime::{Handle, JoinHandle, Metrics, Runtime, Signal, Yield, current, spawn, yield_now};
+pub use task::{Either, Join, Select, Work, join, select};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Os(i32),
+    InvalidInput,
+    InvalidData,
+    OutsideRuntime,
+    WouldBlock,
+    Closed,
+    Cancelled,
+    Consumed,
+    Exhausted,
+    TimedOut,
+    UnexpectedEof,
+    WriteZero,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn checked(code: i32) -> Result<i32> {
+    if code < 0 { Err(Error::Os(code.saturating_neg())) } else { Ok(code) }
+}
+
+ghost { from Rattle.std.specs.Fmt use message };
+
+impl std::fmt::Display for Error {
+    ghost shows = { λ _. Some message };
+
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let os;
+        let text = match self {
+            Error::Os(code) => {
+                os = format!("系统调用失败，错误码 {code}");
+                os.as_str()
+            }
+            Error::InvalidInput => "参数无效",
+            Error::InvalidData => "数据不符合预期",
+            Error::OutsideRuntime => "当前线程没有活动的异步任务",
+            Error::WouldBlock => "当前操作需要等待",
+            Error::Closed => "资源已关闭",
+            Error::Cancelled => "任务已取消",
+            Error::Consumed => "结果已被取走",
+            Error::Exhausted => "容量或编号已耗尽",
+            Error::TimedOut => "操作超时",
+            Error::UnexpectedEof => "读取完成前已到达末尾",
+            Error::WriteZero => "写入没有取得进展",
+        };
+        out.pad(text)
+    }
+}

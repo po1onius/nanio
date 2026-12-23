@@ -1,0 +1,499 @@
+use crate::{Error, Result, ffi};
+use crate::driver::Driver;
+use dispatch::{Job, Step};
+use std::cell::Cell;
+use std::collections::{BTreeMap, VecDeque};
+use crate::task::{Active, Work};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+
+#[derive(Drop)]
+struct Parker {
+    ready: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Parker {
+    #[partial]
+    fn wait(&self) {
+        let mut ready = self.changed.wait_while(self.ready.lock(), |flag| !*flag);
+        *ready = false;
+    }
+
+    #[partial]
+    fn wake(&self) {
+        *self.ready.lock() = true;
+        self.changed.notify_one();
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Signal {
+    local: Option<Arc<Parker>>,
+    core: Weak<Core>,
+    id: u64,
+}
+
+std::thread_local! {
+    static CURRENT: Cell<Option<Signal>> = Cell::new(None);
+}
+
+#[partial]
+pub fn current() -> Result<Signal> {
+    let signal = CURRENT.try_with(|cell| {
+        let signal = cell.replace(None);
+        cell.set(signal.clone());
+        signal
+    });
+    match signal {
+        Ok(Some(signal)) => Ok(signal),
+        _ => Err(Error::OutsideRuntime),
+    }
+}
+
+#[partial]
+fn enter(signal: Option<Signal>) {
+    let _ = CURRENT.try_with(|cell| cell.set(signal));
+}
+
+impl Signal {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[partial]
+    pub fn wake(&self) {
+        if let Some(parker) = &self.local {
+            parker.wake();
+        } else if let Some(core) = self.core.upgrade() {
+            core.schedule(self.id, false);
+        }
+    }
+
+    #[partial]
+    pub(crate) fn driver(&self) -> Result<Arc<Driver>> {
+        let core = self.core.upgrade().ok_or(Error::Closed)?;
+        Ok(core.driver.clone())
+    }
+
+    pub fn handle(&self) -> Handle {
+        Handle { core: self.core.clone() }
+    }
+}
+
+#[derive(Drop)]
+pub struct Yield(bool);
+
+pub fn yield_now() -> Yield {
+    Yield(false)
+}
+
+impl Future for Yield {
+    type Output = Result<()>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if self.0 { return Poll::Ready(Ok(())); }
+        match current() {
+            Ok(signal) => {
+                self.0 = true;
+                signal.wake();
+                Poll::Pending
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+struct Output<T> {
+    done: bool,
+    value: Option<Result<T>>,
+    waiter: Option<Signal>,
+}
+
+#[derive(Drop)]
+struct Completion<T> {
+    state: Mutex<Output<T>>,
+    changed: Condvar,
+}
+
+impl<T: Drop> Completion<T> {
+    fn new() -> Completion<T> {
+        Completion {
+            state: Mutex::new(Output { done: false, value: None, waiter: None }),
+            changed: Condvar::new(),
+        }
+    }
+
+    #[partial]
+    fn finish(&self, result: Result<T>) {
+        let wake = {
+            let mut state = self.state.lock();
+            if state.done { return; }
+            state.done = true;
+            state.value = Some(result);
+            state.waiter.take()
+        };
+        self.changed.notify_all();
+        if let Some(signal) = wake { signal.wake(); }
+    }
+}
+
+#[derive(Drop)]
+pub struct JoinHandle<T> {
+    signal: Signal,
+    completion: Arc<Completion<T>>,
+}
+
+impl<T> JoinHandle<T> {
+    pub fn id(&self) -> u64 {
+        self.signal.id
+    }
+
+    #[partial]
+    pub fn abort(&self) -> bool {
+        match self.signal.core.upgrade() {
+            Some(core) => core.schedule(self.signal.id, true),
+            None => false,
+        }
+    }
+
+    #[partial]
+    pub fn is_finished(&self) -> bool {
+        self.completion.state.lock().done
+    }
+}
+
+impl<T: Drop> JoinHandle<T> {
+    #[partial]
+    pub fn join(self) -> Result<T> {
+        if current().is_ok() { return Err(Error::WouldBlock); }
+        let mut state = self.completion.changed.wait_while(self.completion.state.lock(), |s| !s.done);
+        state.value.take().unwrap_or(Err(Error::Consumed))
+    }
+}
+
+impl<T: Drop> Future for JoinHandle<T> {
+    type Output = Result<T>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<T>> {
+        let mut state = self.completion.state.lock();
+        if state.done {
+            return Poll::Ready(state.value.take().unwrap_or(Err(Error::Consumed)));
+        }
+        match current() {
+            Ok(signal) => {
+                state.waiter = Some(signal);
+                Poll::Pending
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    fn finish(pin self) {}
+}
+
+#[keyed_by(Work)]
+struct Running<F: Work> {
+    future: Active<F>,
+    completion: Arc<Completion<F::Output>>,
+    ghost output_safe: { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ },
+}
+
+impl<F: Work> Drop for Running<F> {
+    #[partial]
+    fn drop(&mut self)
+        panics_only_if { ⊥ }
+    {
+        if self.future.cancel() {
+            self.completion.finish(Err(Error::Cancelled));
+        }
+    }
+}
+
+impl<F: Work> Step for Running<F> {
+    #[partial]
+    fn advance(&mut self) -> bool
+        panics_only_if { ⊥ }
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        match self.future.poll(&mut cx) {
+            Poll::Pending => false,
+            Poll::Ready(value) => {
+                self.completion.finish(Ok(value));
+                true
+            }
+        }
+    }
+}
+
+#[partial]
+#[derive(Drop)]
+struct Entry {
+    job: Option<Job>,
+    notified: bool,
+    cancelled: bool,
+}
+
+#[partial]
+#[derive(Drop)]
+struct State {
+    next: u64,
+    closed: bool,
+    ready: VecDeque<u64>,
+    tasks: BTreeMap<u64, Entry>,
+}
+
+#[partial]
+#[derive(Drop)]
+struct Core {
+    driver: Arc<Driver>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Core {
+    #[partial]
+    fn schedule(&self, id: u64, cancel: bool) -> bool {
+        let mut state = self.state.lock();
+        if state.closed { return false; }
+        let Some(task) = state.tasks.get_mut(&id) else { return false; };
+        if cancel { task.cancelled = true; }
+        if !task.notified {
+            task.notified = true;
+            if task.job.is_some() {
+                state.ready.push_back(id);
+                self.changed.notify_one();
+            }
+        }
+        true
+    }
+
+    #[partial]
+    fn pop(&self) -> Option<(u64, Job, bool)> {
+        loop {
+            let mut state = self.changed.wait_while(self.state.lock(), |s| !s.closed && s.ready.is_empty());
+            if state.closed { return None; }
+            if let Some(id) = state.ready.pop_front() {
+                if let Some(task) = state.tasks.get_mut(&id) {
+                    task.notified = false;
+                    if let Some(job) = task.job.take() {
+                        return Some((id, job, task.cancelled));
+                    }
+                }
+            }
+        }
+    }
+
+    #[partial]
+    fn put_back(&self, id: u64, job: Job, done: bool) {
+        let mut state = self.state.lock();
+        if done || state.closed {
+            state.tasks.remove(&id);
+            drop(state);
+            drop(job);
+            return;
+        }
+        if let Some(entry) = state.tasks.get_mut(&id) {
+            entry.job = Some(job);
+            if entry.notified {
+                state.ready.push_back(id);
+                self.changed.notify_one();
+            }
+        }
+    }
+
+    #[partial]
+    fn stop(&self) {
+        let drained = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.ready.clear();
+            std::mem::replace(&mut state.tasks, BTreeMap::new())
+        };
+        self.changed.notify_all();
+        self.driver.stop();
+        drop(drained);
+    }
+}
+
+#[partial]
+fn worker(core: Arc<Core>, index: usize) {
+    ffi::nio_log("工作线程启动".as_bytes(), index as u64, 0);
+    while let Some((id, mut job, cancel)) = core.pop() {
+        enter(Some(Signal { local: None, core: Arc::downgrade(&core), id }));
+        let done = cancel || job.advance();
+        if done { ffi::nio_log("任务结束".as_bytes(), id, if cancel { 1 } else { 0 }); }
+        core.put_back(id, job, done);
+        enter(None);
+    }
+    ffi::nio_log("工作线程退出".as_bytes(), index as u64, 0);
+}
+
+#[derive(Clone, Drop)]
+pub struct Handle {
+    core: Weak<Core>,
+}
+
+impl Handle {
+    #[partial]
+    pub fn spawn<F: Work + Send + 'static>(&self, future: F) -> Result<JoinHandle<F::Output>>
+    where
+        F::Output: Send + 'static,
+        requires ready { specs.SafeAt F-Future F-Drop future future }
+        requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
+        panics_only_if { ⊥ }
+    {
+        let completion = Arc::new(Completion::new());
+        let job = Job::new(Running { future: Active::new(future), completion: completion.clone() });
+        let core = self.core.upgrade().ok_or(Error::Closed)?;
+        let id = {
+            let mut state = core.state.lock();
+            if state.closed { return Err(Error::Closed); }
+            let id = state.next;
+            state.next = id.checked_add(1).ok_or(Error::Exhausted)?;
+            state.tasks.insert(id, Entry { job: Some(job), notified: true, cancelled: false });
+            state.ready.push_back(id);
+            id
+        };
+        ffi::nio_log("任务入队".as_bytes(), id, 0);
+        core.changed.notify_one();
+        Ok(JoinHandle { signal: Signal { local: None, id, core: self.core.clone() }, completion })
+    }
+}
+
+#[partial]
+pub fn spawn<F: Work + Send + 'static>(future: F) -> Result<JoinHandle<F::Output>>
+where
+    F::Output: Send + 'static,
+    requires ready { specs.SafeAt F-Future F-Drop future future }
+    requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
+    panics_only_if { ⊥ }
+{
+    current()?.handle().spawn(future)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub workers: usize,
+    pub tasks: usize,
+    pub ready: usize,
+    pub pending_io: usize,
+}
+
+pub struct Runtime {
+    core: Arc<Core>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl Runtime {
+    #[partial]
+    pub fn new(workers: usize) -> Result<Runtime> {
+        Self::with_depth(workers, 256)
+    }
+
+    #[partial]
+    pub fn with_depth(workers: usize, depth: u32) -> Result<Runtime> {
+        if workers == 0 || workers > 256 || depth < 2 || depth > 32768 {
+            return Err(Error::InvalidInput);
+        }
+        let driver = Arc::new(Driver::new(depth)?);
+        let core = Arc::new(Core {
+            driver: driver.clone(),
+            state: Mutex::new(State {
+                next: 1, closed: false, ready: VecDeque::new(), tasks: BTreeMap::new(),
+            }),
+            changed: Condvar::new(),
+        });
+        let mut runtime = Runtime { core, workers: Vec::new() };
+        match thread::Builder::new().spawn(move || driver.drive()) {
+            Ok(thread) => runtime.workers.push(thread),
+            Err(error) => return Err(Error::Os(error.raw_os_error().unwrap_or(11))),
+        }
+        for index in 0..workers {
+            let pool = runtime.core.clone();
+            match thread::Builder::new().spawn(move || worker(pool, index)) {
+                Ok(thread) => runtime.workers.push(thread),
+                Err(error) => return Err(Error::Os(error.raw_os_error().unwrap_or(11))),
+            }
+        }
+        Ok(runtime)
+    }
+
+    #[partial]
+    pub fn metrics(&self) -> Metrics {
+        let (tasks, ready) = {
+            let state = self.core.state.lock();
+            (state.tasks.len(), state.ready.len())
+        };
+        Metrics {
+            workers: self.workers.len().saturating_sub(1),
+            tasks,
+            ready,
+            pending_io: self.core.driver.pending(),
+        }
+    }
+
+    pub fn handle(&self) -> Handle {
+        Handle { core: Arc::downgrade(&self.core) }
+    }
+
+    #[partial]
+    pub fn spawn<F: Work + Send + 'static>(&self, future: F) -> Result<JoinHandle<F::Output>>
+    where
+        F::Output: Send + 'static,
+        requires ready { specs.SafeAt F-Future F-Drop future future }
+        requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
+        panics_only_if { ⊥ }
+    {
+        self.handle().spawn(future)
+    }
+
+    #[partial]
+    pub fn block_on<F: Work>(&self, future: F) -> Result<F::Output>
+        requires ready { specs.SafeAt F-Future F-Drop future future }
+        panics_only_if { ⊥ }
+    {
+        let mut task = Active::new(future);
+        if current().is_ok() { return Err(Error::WouldBlock); }
+        let id = {
+            let mut state = self.core.state.lock();
+            if state.closed { return Err(Error::Closed); }
+            let id = state.next;
+            state.next = id.checked_add(1).ok_or(Error::Exhausted)?;
+            id
+        };
+        let parker = Arc::new(Parker { ready: Mutex::new(false), changed: Condvar::new() });
+        enter(Some(Signal { local: Some(parker.clone()), core: Arc::downgrade(&self.core), id }));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            match task.poll(&mut cx) {
+                Poll::Ready(result) => {
+                    enter(None);
+                    return Ok(result);
+                }
+                Poll::Pending => parker.wait(),
+            }
+        }
+    }
+
+    #[partial]
+    pub fn shutdown(self) { drop(self); }
+}
+
+impl Drop for Runtime {
+    #[partial]
+    fn drop(&mut self) {
+        self.core.stop();
+        if current().is_err() {
+            while let Some(worker) = self.workers.pop() {
+                worker.join();
+            }
+        }
+    }
+}

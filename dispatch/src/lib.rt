@@ -1,0 +1,69 @@
+#![total]
+#![targets("x86_64-linux")]
+
+use std::mem::ManuallyDrop;
+
+pub trait Step: Drop {
+    fn advance(&mut self) -> bool;
+}
+
+#[keyed_by(Step)]
+struct Checked<T: Step> {
+    value: T,
+    ghost advance_safe: { (call : _) (it : _) → T-Step.advance-allows call it panic → ⊥ },
+    ghost drop_safe: { (call : _) (it : _) → T-Drop.drop-allows call it panic → ⊥ },
+}
+
+impl<T: Step> Drop for Checked<T> {
+    #[partial]
+    fn drop(&mut self) panics_only_if { ⊥ };
+}
+
+trait Erased {
+    fn advance(&mut self) -> bool
+        spec { λ run. partial (λ _ _. all_but panics) (λ _ _. ⊤) run (λ _ _ _. ⊤) };
+
+    fn dispose(self: Box<Self>)
+        spec { λ run. partial (λ _ _. all_but panics) (λ _ _. ⊤) run (λ _ _ _. ⊤) };
+}
+
+impl<T: Step> Erased for Checked<T> {
+    #[partial]
+    fn advance(&mut self) -> bool {
+        self.value.advance()
+    }
+
+    #[partial]
+    fn dispose(self: Box<Self>) {}
+}
+
+pub struct Job(Option<ManuallyDrop<Box<dyn Erased + Send + Drop>>>);
+
+impl Job {
+    pub fn new<T: Step + Send + 'static>(value: T) -> Job
+        requires advance_safe { (call : _) (it : _) → T-Step.advance-allows call it panic → ⊥ }
+        requires drop_safe { (call : _) (it : _) → T-Drop.drop-allows call it panic → ⊥ }
+    {
+        let task: Box<dyn Erased + Send + Drop> = Box::new(Checked { value });
+        Job(Some(ManuallyDrop::new(task)))
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn advance(&mut self) -> bool {
+        match &mut self.0 {
+            Some(task) => task.advance(),
+            None => true,
+        }
+    }
+}
+
+impl Drop for Job {
+    #[partial]
+    #[never_panics]
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            ManuallyDrop::into_inner(task).dispose();
+        }
+    }
+}

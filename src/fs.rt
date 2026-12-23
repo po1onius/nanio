@@ -1,0 +1,123 @@
+use crate::driver::{Descriptor, Io, MKDIR, OPEN, RENAME, SYNC, UNLINK};
+use crate::{Error, Result, io};
+use std::sync::Arc;
+
+#[partial]
+#[derive(Clone, Drop)]
+pub struct File {
+    fd: Arc<Descriptor>,
+}
+
+fn path_bytes(path: &str) -> Result<&[u8]> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) { return Err(Error::InvalidInput); }
+    Ok(bytes)
+}
+
+impl File {
+    #[partial]
+    async fn open_with(path: &str, mode: u32) -> Result<File> {
+        let fd = Io::new(OPEN, 0, mode, path_bytes(path)?).await?;
+        Ok(File { fd: Arc::new(Descriptor(fd)) })
+    }
+
+    #[partial]
+    pub async fn open(path: &str) -> Result<File> {
+        Self::open_with(path, 0).await
+    }
+
+    #[partial]
+    pub async fn create(path: &str) -> Result<File> {
+        Self::open_with(path, 1).await
+    }
+
+    #[partial]
+    pub async fn open_read_write(path: &str) -> Result<File> {
+        Self::open_with(path, 2).await
+    }
+
+    #[partial]
+    pub async fn create_new(path: &str) -> Result<File> {
+        Self::open_with(path, 3).await
+    }
+
+    #[partial]
+    pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        io::read(&self.fd, offset, buf, false, false).await
+    }
+
+    #[partial]
+    pub async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        io::read(&self.fd, offset, buf, false, true).await?;
+        Ok(())
+    }
+
+    #[partial]
+    pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        io::write(&self.fd, offset, data, false, false).await
+    }
+
+    #[partial]
+    pub async fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        io::write(&self.fd, offset, data, false, true).await?;
+        Ok(())
+    }
+
+    #[partial]
+    pub async fn sync_all(&self) -> Result<()> {
+        Io::new(SYNC, 0, 0, &[]).on(&self.fd).await?;
+        Ok(())
+    }
+
+    #[partial]
+    pub async fn sync_data(&self) -> Result<()> {
+        Io::new(SYNC, 0, 1, &[]).on(&self.fd).await?;
+        Ok(())
+    }
+}
+
+#[partial]
+pub async fn read(path: &str) -> Result<Vec<u8>> {
+    let file = File::open(path).await?;
+    let mut bytes = Vec::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = file.read_at(bytes.len() as u64, &mut buf).await?;
+        if n == 0 { return Ok(bytes); }
+        bytes.extend_from_slice(buf.get(..n).ok_or(Error::InvalidData)?);
+    }
+}
+
+#[partial]
+pub async fn write(path: &str, data: &[u8]) -> Result<()> {
+    let file = File::create(path).await?;
+    file.write_all_at(0, data).await
+}
+
+#[partial]
+pub async fn remove_file(path: &str) -> Result<()> {
+    Io::new(UNLINK, 0, 0, path_bytes(path)?).await?;
+    Ok(())
+}
+
+#[partial]
+pub async fn create_dir(path: &str) -> Result<()> {
+    Io::new(MKDIR, 0, 0, path_bytes(path)?).await?;
+    Ok(())
+}
+
+#[partial]
+pub async fn remove_dir(path: &str) -> Result<()> {
+    Io::new(UNLINK, 0, 1, path_bytes(path)?).await?;
+    Ok(())
+}
+
+#[partial]
+pub async fn rename(from: &str, to: &str) -> Result<()> {
+    let mut names = path_bytes(from)?.to_vec();
+    names.push(0);
+    let split = names.len() as u64;
+    names.extend_from_slice(path_bytes(to)?);
+    Io::new(RENAME, split, 0, &names).await?;
+    Ok(())
+}

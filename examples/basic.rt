@@ -1,0 +1,25 @@
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use nanio::{Runtime, Result, yield_now};
+
+#[partial]
+async fn work() -> Result<u8> {
+    yield_now().await?;
+    nanio::time::sleep_ms(10).await?;
+    Ok(42)
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let result = Runtime::new(2).and_then(|rt| rt.block_on(work()));
+    match result {
+        Ok(Ok(42)) => 0,
+        _ => {
+            let _ = writeln!(std::io::stderr(), "调度验证失败 {result:?}");
+            1
+        }
+    }
+}

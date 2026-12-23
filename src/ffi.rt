@@ -1,0 +1,57 @@
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum Operation {
+    SLEEP = 1,
+    OPEN = 2,
+    READ = 3,
+    WRITE = 4,
+    SYNC = 5,
+    UNLINK = 6,
+    MKDIR = 7,
+    RENAME = 8,
+    CONNECT = 9,
+    ACCEPT = 10,
+    RECV = 11,
+    SEND = 12,
+    SHUTDOWN = 13,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Request {
+    pub kind: Operation,
+    pub fd: i32,
+    pub offset: u64,
+    pub flags: u32,
+}
+
+unsafe extern "C" {
+    #[never_panics]
+    pub safe fn nio_log(message: &[u8], id: u64, status: i32);
+    #[never_panics]
+    pub safe fn nio_ring(depth: u32, out: &mut usize) -> i32;
+    #[never_panics]
+    pub safe fn nio_exit(handle: usize);
+    #[never_panics]
+    pub safe fn nio_wait(handle: usize) -> i32;
+    #[never_panics]
+    pub safe fn nio_peek(handle: usize, id: &mut u64, result: &mut i32) -> bool;
+    #[never_panics]
+    pub safe fn nio_cancel(handle: usize, id: u64) -> i32;
+    #[never_panics]
+    pub safe fn nio_submit(handle: usize, id: u64, request: &Request, data: &[u8], capacity: usize, out: &mut usize) -> i32;
+    #[never_panics]
+    pub safe fn nio_copy(packet: usize, result: i32, dest: &mut [u8]) -> i32;
+    #[never_panics]
+    pub safe fn nio_release(packet: usize, unclaimed: i32);
+    #[never_panics]
+    pub safe fn nio_close(fd: i32);
+    #[never_panics]
+    pub safe fn nio_socket(ip: &[u8], port: u16, backlog: i32) -> i32;
+    #[never_panics]
+    pub safe fn nio_port(fd: i32, peer: bool) -> i32;
+    #[never_panics]
+    pub safe fn nio_nodelay(fd: i32, on: bool) -> i32;
+    #[never_panics]
+    pub safe fn nio_clock(ns: &mut u64) -> i32;
+}

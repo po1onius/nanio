@@ -1,0 +1,93 @@
+use crate::require;
+use nanio::{Either, Error, Result, Runtime, fs, select, spawn};
+use nanio::net::{TcpListener, TcpStream};
+
+#[partial]
+async fn files() -> Result<()> {
+    let path = "work/blob";
+    fs::create_dir("work").await?;
+    let data = vec![91u8; 800003];
+    fs::write(path, &data).await?;
+    require(fs::read(path).await? == data)?;
+    let file = fs::File::open_read_write(path).await?;
+    let mut tail = [0u8; 4];
+    file.write_all_at(800000, b"abc").await?;
+    file.sync_data().await?;
+    file.read_exact_at(799999, &mut tail).await?;
+    require(tail == [91, 97, 98, 99])?;
+    require(matches!(file.read_exact_at(800000, &mut tail).await, Err(Error::UnexpectedEof)))?;
+    require(matches!(file.write_at(u64::MAX, b"bad").await, Err(Error::InvalidInput)))?;
+    require(file.write_at(0, b"").await? == 0)?;
+    file.sync_all().await?;
+    require(matches!(fs::File::create_new(path).await, Err(Error::Os(17))))?;
+    fs::rename(path, "work/new").await?;
+    require(matches!(fs::read(path).await, Err(Error::Os(2))))?;
+    require(matches!(fs::read("work/new\0bad").await, Err(Error::InvalidInput)))?;
+    fs::remove_file("work/new").await?;
+    fs::remove_dir("work").await?;
+    Ok(())
+}
+
+#[partial]
+async fn echo(listener: TcpListener) -> Result<()> {
+    let conn = listener.accept().await?;
+    conn.set_nodelay(true)?;
+    require(conn.peer_port()? > 0)?;
+    let mut block = vec![0u8; 600011];
+    conn.read_exact(&mut block).await?;
+    let mut eof = [0u8; 4];
+    require(conn.read(&mut eof).await? == 0)?;
+    conn.write_all(&block).await?;
+    conn.shutdown().await
+}
+
+#[partial]
+async fn tcp(ip: &'static str) -> Result<()> {
+    let listener = TcpListener::bind(ip, 0)?;
+    let port = listener.local_port()?;
+    let task = spawn(echo(listener))?;
+    let conn = TcpStream::connect(ip, port).await?;
+    require(conn.peer_port()? == port)?;
+    let mut data = vec![100u8; 600010];
+    data.push(101);
+    conn.write_all(&data).await?;
+    conn.shutdown().await?;
+    let mut back = vec![0u8; 600011];
+    conn.read_exact(&mut back).await?;
+    require(back == data)?;
+    task.await??;
+    Ok(())
+}
+
+async fn immediate() {}
+
+#[partial]
+async fn cancel_io() -> Result<()> {
+    require(matches!(TcpListener::bind("invalid", 0), Err(Error::Os(22))))?;
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let port = listener.local_port()?;
+    for _ in 0..96 {
+        let peer = TcpStream::connect("127.0.0.1", port).await?;
+        let result = select(listener.accept(), immediate()).await;
+        require(matches!(result, Either::Right(())))?;
+        drop(peer);
+    }
+    let client = TcpStream::connect("127.0.0.1", port).await?;
+    let conn = listener.accept().await?;
+    let mut buf = [11u8; 32];
+    let pending = select(conn.read(&mut buf), immediate()).await;
+    require(matches!(pending, Either::Right(())))?;
+    client.write_all(b"late data").await?;
+    require(buf == [11u8; 32])?;
+    Ok(())
+}
+
+#[partial]
+pub fn run() -> Result<()> {
+    let rt = Runtime::new(1)?;
+    rt.block_on(files())??;
+    rt.block_on(cancel_io())??;
+    rt.block_on(tcp("127.0.0.1"))??;
+    rt.block_on(tcp("::1"))??;
+    Ok(())
+}

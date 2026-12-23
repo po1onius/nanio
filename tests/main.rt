@@ -1,0 +1,39 @@
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+mod io;
+mod scheduling;
+mod primitives;
+
+use nanio::{Error, Result};
+
+fn require(ok: bool) -> Result<()> {
+    if ok { Ok(()) } else { Err(Error::InvalidData) }
+}
+
+#[partial]
+#[unconfined]
+fn run() -> Result<()> {
+    let _ = writeln!(std::io::stderr(), "正在验证多线程调度、定时与取消");
+    scheduling::run()?;
+    let _ = writeln!(std::io::stderr(), "正在验证同步原语和通道背压");
+    primitives::run()?;
+    let _ = writeln!(std::io::stderr(), "正在验证文件系统和双栈 TCP");
+    io::run()
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => {
+            let _ = writeln!(std::io::stderr(), "全部运行时检查通过");
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "运行时验证失败 {error}");
+            1
+        }
+    }
+}

@@ -1,0 +1,113 @@
+use crate::task::{Active, Work};
+use std::task::{Context, Poll};
+use crate::driver::{Io, SLEEP};
+use crate::{Error, Result, checked, ffi};
+pub use std::time::Duration;
+
+fn nanos(duration: Duration) -> Result<u64> {
+    let value = u64::try_from(duration.as_nanos()).map_err(|_| Error::InvalidInput)?;
+    if value > i64::MAX as u64 { Err(Error::InvalidInput) } else { Ok(value) }
+}
+
+#[partial]
+pub async fn sleep(duration: Duration) -> Result<()> {
+    let nanos = nanos(duration)?;
+    Io::new(SLEEP, nanos, 0, &[]).await?;
+    Ok(())
+}
+
+#[partial]
+pub async fn sleep_ms(ms: u64) -> Result<()> {
+    sleep(Duration::from_millis(ms)).await
+}
+
+#[partial]
+pub fn now() -> Result<Duration> {
+    let mut ns = 0;
+    checked(ffi::nio_clock(&mut ns))?;
+    Ok(Duration::from_nanos(ns))
+}
+
+#[partial]
+pub async fn sleep_until(deadline: Duration) -> Result<()> {
+    let nanos = nanos(deadline)?;
+    Io::new(SLEEP, nanos, 1, &[]).await?;
+    Ok(())
+}
+
+#[derive(Drop)]
+pub struct Interval {
+    next: Duration,
+    period: Duration,
+}
+
+#[partial]
+pub fn interval(period: Duration) -> Result<Interval> {
+    if period.is_zero() { return Err(Error::InvalidInput); }
+    Ok(Interval { next: now()?, period })
+}
+
+impl Interval {
+    #[partial]
+    pub async fn tick(&mut self) -> Result<Duration> {
+        let deadline = self.next;
+        sleep_until(deadline).await?;
+        self.next = deadline.checked_add(self.period).ok_or(Error::Exhausted)?;
+        Ok(deadline)
+    }
+}
+
+#[keyed_by(Work)]
+pub struct Timeout<F: Work> {
+    future: Active<F>,
+    delay: Option<Io<'static>>,
+}
+
+pub fn timeout<F: Work>(duration: Duration, future: F) -> Timeout<F>
+    requires ready { specs.SafeAt F-Future F-Drop future future }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    let delay = match nanos(duration) {
+        Ok(nanos) => Some(Io::new(SLEEP, nanos, 0, &[])),
+        Err(_) => None,
+    };
+    Timeout { future: Active::new(future), delay }
+}
+
+impl<F: Work> Drop for Timeout<F> {
+    #[partial]
+    fn drop(&mut self) panics_only_if { ⊥ };
+}
+
+impl<F: Work> Future for Timeout<F> {
+    type Output = Result<F::Output>;
+
+    #[partial]
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<F::Output>>
+        panics_only_if { ⊥ }
+    {
+        if !self.future.pending() { return Poll::Ready(Err(Error::Consumed)); }
+        if self.delay.is_none() {
+            self.future.cancel();
+            return Poll::Ready(Err(Error::InvalidInput));
+        }
+        if let Poll::Ready(value) = self.future.poll(cx) {
+            self.delay.take();
+            return Poll::Ready(Ok(value));
+        }
+        let error = match self.delay.as_mut() {
+            None => Error::InvalidInput,
+            Some(delay) => match Io::poll(&pin mut *delay, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(_)) => Error::TimedOut,
+                Poll::Ready(Err(error)) => error,
+            },
+        };
+        self.future.cancel();
+        Poll::Ready(Err(error))
+    }
+
+    #[partial]
+    fn finish(pin self) panics_only_if { ⊥ } {}
+}

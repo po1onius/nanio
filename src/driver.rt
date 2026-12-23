@@ -1,0 +1,283 @@
+use crate::{Error, Result, Signal, checked, current, ffi};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll};
+
+pub(crate) use crate::ffi::Operation::*;
+
+pub(crate) struct Descriptor(pub i32);
+
+impl Drop for Descriptor {
+    #[partial]
+    fn drop(&mut self) {
+        ffi::nio_close(self.0);
+    }
+}
+
+#[derive(Drop)]
+enum Status {
+    Waiting(Signal),
+    Ready(i32),
+    Taken,
+}
+
+struct Pending {
+    packet: usize,
+    _keep: Option<Arc<Descriptor>>,
+    status: Mutex<Status>,
+}
+
+impl Drop for Pending {
+    #[partial]
+    fn drop(&mut self) {
+        let fd = match self.status.get_mut() {
+            Status::Ready(result) => *result,
+            _ => -1,
+        };
+        ffi::nio_release(self.packet, fd);
+    }
+}
+
+#[partial]
+#[derive(Drop)]
+struct Registry {
+    next: u64,
+    closed: bool,
+    pending: BTreeMap<u64, Arc<Pending>>,
+}
+
+pub(crate) struct Driver {
+    ring: usize,
+    registry: Mutex<Registry>,
+    changed: Condvar,
+}
+
+impl Drop for Driver {
+    #[partial]
+    fn drop(&mut self) {
+        ffi::nio_exit(self.ring);
+    }
+}
+
+impl Driver {
+    #[partial]
+    pub fn new(depth: u32) -> Result<Driver> {
+        let mut ring = 0;
+        let code = ffi::nio_ring(depth, &mut ring);
+        ffi::nio_log("初始化 io_uring".as_bytes(), depth as u64, code);
+        checked(code)?;
+        Ok(Driver {
+            ring,
+            registry: Mutex::new(Registry { next: 1, closed: false, pending: BTreeMap::new() }),
+            changed: Condvar::new(),
+        })
+    }
+
+    #[partial]
+    fn start(&self, signal: Signal, io: &Io<'_>) -> Result<(u64, Arc<Pending>)> {
+        let mut registry = self.registry.lock();
+        if registry.closed { return Err(Error::Closed); }
+        let id = registry.next;
+        registry.next = id.checked_add(1).ok_or(Error::Exhausted)?;
+        let mut packet = 0;
+        let capacity = match &io.output {
+            Some(slice) => slice.len(),
+            None => 0,
+        };
+        let code = ffi::nio_submit(self.ring, id, &io.request, io.input, capacity, &mut packet);
+        if code < 0 {
+            ffi::nio_log("异步操作提交失败".as_bytes(), id, code);
+            return Err(Error::Os(code.saturating_neg()));
+        }
+        let pending = Arc::new(Pending {
+            packet,
+            _keep: io.file.clone(),
+            status: Mutex::new(Status::Waiting(signal)),
+        });
+        let first = registry.pending.is_empty();
+        registry.pending.insert(id, pending.clone());
+        ffi::nio_log(io.operation().as_bytes(), id, io.request.fd);
+        drop(registry);
+        if first { self.changed.notify_one(); }
+        Ok((id, pending))
+    }
+
+    #[partial]
+    pub fn pending(&self) -> usize {
+        self.registry.lock().pending.len()
+    }
+
+    #[partial]
+    fn cancel(&self, id: u64) {
+        let registry = self.registry.lock();
+        if !registry.closed && registry.pending.contains_key(&id) {
+            let status = ffi::nio_cancel(self.ring, id);
+            ffi::nio_log("请求取消异步操作".as_bytes(), id, status);
+        }
+    }
+
+    #[partial]
+    pub fn stop(&self) {
+        let mut registry = self.registry.lock();
+        if registry.closed { return; }
+        registry.closed = true;
+        for id in registry.pending.keys() {
+            let code = ffi::nio_cancel(self.ring, *id);
+            ffi::nio_log("关闭时取消异步操作".as_bytes(), *id, code);
+        }
+        self.changed.notify_one();
+    }
+
+    #[partial]
+    pub fn drive(&self) {
+        ffi::nio_log("完成队列线程启动".as_bytes(), 0, 0);
+        loop {
+            let mut registry = self.changed.wait_while(self.registry.lock(), |s| !s.closed && s.pending.is_empty());
+            if registry.closed && registry.pending.is_empty() { break; }
+            let mut id = 0;
+            let mut result = 0;
+            if !ffi::nio_peek(self.ring, &mut id, &mut result) {
+                drop(registry);
+                let code = ffi::nio_wait(self.ring);
+                if code < 0 {
+                    ffi::nio_log("等待完成事件失败".as_bytes(), 0, code);
+                    self.stop();
+                }
+                continue;
+            }
+            if id == 0 { continue; }
+            let pending = registry.pending.remove(&id);
+            drop(registry);
+            if let Some(pending) = pending {
+                ffi::nio_log("异步操作完成".as_bytes(), id, result);
+                let status = std::mem::replace(&mut *pending.status.lock(), Status::Ready(result));
+                if let Status::Waiting(signal) = status { signal.wake(); }
+            }
+        }
+        ffi::nio_log("完成队列线程退出".as_bytes(), 0, 0);
+    }
+}
+
+#[partial]
+#[derive(Drop)]
+struct Ticket {
+    driver: Arc<Driver>,
+    pending: Arc<Pending>,
+    id: u64,
+}
+
+pub(crate) struct Io<'a> {
+    request: ffi::Request,
+    file: Option<Arc<Descriptor>>,
+    input: &'a [u8],
+    output: Option<&'a mut [u8]>,
+    ticket: Option<Ticket>,
+    done: bool,
+}
+
+impl<'a> Io<'a> {
+    pub fn new(kind: ffi::Operation, offset: u64, flags: u32, input: &'a [u8]) -> Io<'a> {
+        Io {
+            request: ffi::Request { kind, fd: -1, offset, flags },
+            file: None,
+            input,
+            output: None,
+            ticket: None,
+            done: false,
+        }
+    }
+
+    fn operation(&self) -> &'static str {
+        match self.request.kind {
+            SLEEP => "设置定时器",
+            OPEN => "打开文件",
+            READ => "读取文件",
+            WRITE => "写入文件",
+            SYNC => "同步文件",
+            UNLINK => "删除路径",
+            MKDIR => "创建目录",
+            RENAME => "重命名路径",
+            CONNECT => "发起连接",
+            ACCEPT => "等待连接",
+            RECV => "接收数据",
+            SEND => "发送数据",
+            SHUTDOWN => "关闭写端",
+        }
+    }
+
+    #[partial]
+    pub fn on(mut self, file: &Arc<Descriptor>) -> Io<'a> {
+        self.request.fd = file.0;
+        self.file = Some(file.clone());
+        self
+    }
+
+    pub fn into_buffer(mut self, output: &'a mut [u8]) -> Io<'a> {
+        self.output = Some(output);
+        self
+    }
+
+    #[partial]
+    fn register(&mut self, signal: Signal) -> Result<()> {
+        let driver = signal.driver()?;
+        let (id, pending) = driver.start(signal, self)?;
+        self.ticket = Some(Ticket { driver, pending, id });
+        Ok(())
+    }
+
+    #[partial]
+    fn check(&mut self, signal: Signal) -> Result<Option<i32>> {
+        let Some(ticket) = &self.ticket else {
+            self.register(signal)?;
+            return Ok(None);
+        };
+        let mut status = ticket.pending.status.lock();
+        match &*status {
+            Status::Waiting(_) => {
+                *status = Status::Waiting(signal);
+                Ok(None)
+            }
+            Status::Taken => Err(Error::Consumed),
+            Status::Ready(result) => {
+                let code = match &mut self.output {
+                    Some(buf) => ffi::nio_copy(ticket.pending.packet, *result, buf),
+                    None => ffi::nio_copy(ticket.pending.packet, *result, &mut []),
+                };
+                *status = Status::Taken;
+                Ok(Some(checked(code)?))
+            }
+        }
+    }
+}
+
+impl Drop for Io<'_> {
+    #[partial]
+    fn drop(&mut self) {
+        if !self.done {
+            if let Some(ticket) = &self.ticket { ticket.driver.cancel(ticket.id); }
+        }
+    }
+}
+
+impl Future for Io<'_> {
+    type Output = Result<i32>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<i32>> {
+        if self.done { return Poll::Ready(Err(Error::Consumed)); }
+        let next = match current() {
+            Ok(signal) => self.check(signal),
+            Err(error) => Err(error),
+        };
+        let result = match next {
+            Ok(None) => return Poll::Pending,
+            Ok(Some(code)) => Ok(code),
+            Err(error) => Err(error),
+        };
+        self.done = true;
+        Poll::Ready(result)
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}

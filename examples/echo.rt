@@ -1,0 +1,55 @@
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use nanio::{Error, Result, Runtime, spawn};
+use nanio::net::{TcpListener, TcpStream};
+use nanio::time::{Duration, timeout};
+
+#[partial]
+async fn echo(stream: TcpStream) -> Result<()> {
+    let mut buf = vec![0u8; 16384];
+    loop {
+        let n = timeout(Duration::from_secs(30), stream.read(&mut buf)).await??;
+        if n == 0 { return stream.shutdown().await; }
+        stream.write_all(buf.get(..n).ok_or(Error::InvalidData)?).await?;
+    }
+}
+
+#[partial]
+async fn serve(listener: TcpListener, clients: usize) -> Result<()> {
+    let mut jobs = Vec::new();
+    for _ in 0..clients {
+        let connection = listener.accept().await?;
+        jobs.push(spawn(echo(connection))?);
+    }
+    for job in jobs { job.await??; }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn run() -> Result<()> {
+    let clients = match std::env::var("NANIO_CLIENTS") {
+        Ok(text) => text.parse::<usize>().map_err(|_| Error::InvalidInput)?,
+        Err(_) => 1,
+    };
+    if clients == 0 || clients > 4096 { return Err(Error::InvalidInput); }
+    let runtime = Runtime::new(2)?;
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let port = listener.local_port()?;
+    writeln!(std::io::stdout(), "127.0.0.1:{port}").map_err(|_| Error::Closed)?;
+    runtime.block_on(serve(listener, clients))?
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "回显服务失败 {error}");
+            1
+        }
+    }
+}

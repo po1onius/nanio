@@ -1,0 +1,52 @@
+use super::mpsc;
+use crate::{Error, Result};
+use std::task::{Context, Poll};
+
+#[partial]
+#[derive(Drop)]
+pub struct Sender<T: Drop>(mpsc::Sender<T>);
+
+#[partial]
+#[derive(Drop)]
+pub struct Receiver<T: Drop>(mpsc::Receiver<T>);
+
+pub fn channel<T: Drop>() -> (Sender<T>, Receiver<T>) {
+    let (tx, rx) = mpsc::bounded(1);
+    (Sender(tx), Receiver(rx))
+}
+
+impl<T: Drop> Sender<T> {
+    #[partial]
+    pub fn send(self, value: T) -> std::result::Result<(), T> {
+        self.0.try_send(value).map_err(|(_, value)| value)
+    }
+
+    #[partial]
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+impl<T: Drop> Receiver<T> {
+    #[partial]
+    pub fn try_recv(&mut self) -> Result<T> {
+        self.0.try_recv()?.ok_or(Error::Closed)
+    }
+}
+
+impl<T: Drop> Future for Receiver<T> {
+    type Output = Result<T>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<T>> {
+        match self.0.poll_recv() {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some(value))) => Poll::Ready(Ok(value)),
+            Poll::Ready(Ok(None)) => Poll::Ready(Err(Error::Closed)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}

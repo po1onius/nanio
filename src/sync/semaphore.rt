@@ -1,0 +1,153 @@
+use super::{Waiters, wake, wake_all};
+use crate::{Error, Result, Signal, current};
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+
+#[derive(Drop)]
+struct State {
+    capacity: usize,
+    available: usize,
+    waiters: Waiters,
+    closed: bool,
+}
+
+#[derive(Drop)]
+pub struct Semaphore {
+    state: Mutex<State>,
+}
+
+pub struct Permit<'a> {
+    owner: &'a Semaphore,
+    count: usize,
+}
+
+pub struct Acquire<'a> {
+    owner: &'a Semaphore,
+    count: usize,
+    ticket: Option<u64>,
+    done: bool,
+}
+
+impl State {
+    fn next(&self) -> Option<Signal> {
+        if self.available == 0 { None } else { self.waiters.head() }
+    }
+}
+
+impl Semaphore {
+    pub fn new(permits: usize) -> Semaphore {
+        Semaphore {
+            state: Mutex::new(State { capacity: permits, available: permits, waiters: Waiters::new(), closed: false }),
+        }
+    }
+
+    pub fn acquire(&self) -> Acquire<'_> {
+        self.acquire_many(1)
+    }
+
+    pub fn acquire_many(&self, count: usize) -> Acquire<'_> {
+        Acquire { owner: self, count, ticket: None, done: false }
+    }
+
+    #[partial]
+    pub fn try_acquire(&self) -> Result<Permit<'_>> {
+        self.try_acquire_many(1)
+    }
+
+    #[partial]
+    pub fn try_acquire_many(&self, count: usize) -> Result<Permit<'_>> {
+        if count == 0 { return Err(Error::InvalidInput); }
+        let mut state = self.state.lock();
+        if state.closed { return Err(Error::Closed); }
+        if !state.waiters.turn(None) || count > state.available { return Err(Error::WouldBlock); }
+        state.available = state.available.saturating_sub(count);
+        Ok(Permit { owner: self, count })
+    }
+
+    #[partial]
+    pub fn available_permits(&self) -> usize {
+        self.state.lock().available
+    }
+
+    #[partial]
+    pub fn add_permits(&self, count: usize) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.closed { return Err(Error::Closed); }
+        state.capacity = state.capacity.checked_add(count).ok_or(Error::Exhausted)?;
+        state.available = state.available.saturating_add(count);
+        let next = state.next();
+        drop(state);
+        wake(next);
+        Ok(())
+    }
+
+    #[partial]
+    pub fn close(&self) {
+        let queue = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.waiters.drain()
+        };
+        wake_all(queue);
+    }
+}
+
+impl<'a> Future for Acquire<'a> {
+    type Output = Result<Permit<'a>>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.done { return Poll::Ready(Err(Error::Consumed)); }
+        if self.count == 0 { return Poll::Ready(Err(Error::InvalidInput)); }
+        let mut state = self.owner.state.lock();
+        if state.closed {
+            self.ticket = None;
+            self.done = true;
+            return Poll::Ready(Err(Error::Closed));
+        }
+        if state.waiters.turn(self.ticket) && state.available >= self.count {
+            state.waiters.unregister(&mut self.ticket);
+            state.available = state.available.saturating_sub(self.count);
+            let next = state.next();
+            drop(state);
+            wake(next);
+            self.done = true;
+            return Poll::Ready(Ok(Permit { owner: self.owner, count: self.count }));
+        }
+        let signal = match current() {
+            Ok(signal) => signal,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        match state.waiters.register(&mut self.ticket, signal) {
+            Ok(()) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}
+
+impl Drop for Acquire<'_> {
+    #[partial]
+    fn drop(&mut self) {
+        if self.ticket.is_some() {
+            let mut state = self.owner.state.lock();
+            state.waiters.unregister(&mut self.ticket);
+            let next = state.next();
+            drop(state);
+            wake(next);
+        }
+    }
+}
+
+impl Drop for Permit<'_> {
+    #[partial]
+    fn drop(&mut self) {
+        let mut state = self.owner.state.lock();
+        state.available = state.available.saturating_add(self.count);
+        let next = state.next();
+        drop(state);
+        wake(next);
+    }
+}

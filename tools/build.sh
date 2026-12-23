@@ -1,0 +1,151 @@
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+project=$PWD
+out=$(realpath -m "${BUILD_DIR:-build}")
+mode=${1:-verify}
+threads=${RATTLE_THREADS:-8}
+mkdir -p "$out"
+case $mode in
+    verify|release|std|dev) ;;
+    *) echo "构建模式无效 $mode" >&2; exit 2 ;;
+esac
+if ! command -v rattle >/dev/null; then
+    prefix=$(guix build rattle@0.0-0.3237c14)
+    export PATH="$prefix/bin:$PATH"
+fi
+export RATTLE_LIB=${RATTLE_LIB:-$(dirname "$(realpath "$(command -v rattle)")")/../lib/rattle}
+uring=${LIBURING:-$(guix build liburing)}
+read -r -a cflags <<< "${CFLAGS:-}"
+read -r -a ldflags <<< "${LDFLAGS:-}"
+std=$out/std
+args=(--threads "$threads")
+contracts=()
+objects=()
+theorems=()
+exports=()
+interfaces=()
+common=()
+if [[ $mode != dev ]]; then
+    if [[ ! -f "$std/std.ok" ]]; then bash tools/verify-std.sh; fi
+    if [[ $mode == std ]]; then exit 0; fi
+    cd "$std/source/rattle"
+    common=(--logic-hashes "$std/logic.hashes" --checked-logic "$std/logic")
+    while read -r key dir; do
+        common+=(--logic "$key=$std/source/rattle/$dir")
+    done < "$std/libraries"
+fi
+for key in core os access global alloc heap std; do
+    contracts+=(--contracts "$std/$key.contracts")
+    theorems+=("$std/$key.theorem")
+    objects+=("$RATTLE_LIB/$key.rto")
+    exports+=("$RATTLE_LIB/$key.rtg")
+done
+
+add_interface() {
+    interfaces+=(--interface "$1.rti" --codegen-interface "$1.rtc")
+}
+
+check_defaults() {
+    local file=$1
+    grep -Fxq '#![total]' "$file" || { echo "$file 缺少全局 total" >&2; exit 1; }
+    if [[ $file == "$project/dispatch/src/lib.rt" ]]; then
+        awk '
+            /all_but panics/ { specs++ }
+            /#\[partial\]/ { partial++ }
+            /#\[never_panics\]|panics_only_if \{ ⊥ \}/ { explicit++ }
+            END { if (specs != 2 || partial != specs + explicit) exit 1 }
+        ' "$file" || { echo "动态分派的无 panic 契约需要复核" >&2; exit 1; }
+    else
+        grep -Fxq '#![never_panics]' "$file" || { echo "$file 缺少全局 never_panics" >&2; exit 1; }
+    fi
+}
+
+compile_crate() {
+    local key=$1 dir=$2 file=$3 base=$out/$1 path
+    local flags=(--crate-name "$key" "${args[@]}")
+    local sources=("${flags[@]}" "${interfaces[@]}")
+    local specs=() proofs=()
+    printf '正在编译 %s\n' "$file"
+    check_defaults "$file"
+    if [[ $key != app ]]; then
+        rattle interface "${sources[@]}" --output "$base.rti" --codegen-output "$base.rtc" "$file"
+    fi
+    rattle bodies "${sources[@]}" --output "$base.rtb" --export-output "$base.rtg" "$file"
+    if [[ $mode != dev ]]; then
+        for path in "$dir"/specs/*.antt; do
+            if [[ -e $path ]]; then specs+=(--antt "${path##*/}=$path"); fi
+        done
+        for path in "$dir"/proofs/*.antt; do
+            if [[ -e $path ]]; then proofs+=(--antt "${path##*/}=$path"); fi
+        done
+        if [[ $key == app && ${#proofs[@]} == 0 ]]; then
+            proofs+=(--antt "Lib.antt=$project/examples/proofs/Lib.antt")
+        fi
+        printf '正在检查 %s 的契约、证明和类型\n' "$key"
+        rattle contracts "${sources[@]}" "${common[@]}" "${contracts[@]}" "${specs[@]}" --output "$base.contracts" "$file"
+        rattle theorem "${sources[@]}" "${common[@]}" "${contracts[@]}" --contracts "$base.contracts" "${proofs[@]}" --output "$base.theorem" "$file"
+        rattle typing "${flags[@]}" "${common[@]}" "${contracts[@]}" --output "$base.typing" "$base.theorem"
+    fi
+    rattle object "${flags[@]}" --output "$base.rto" "$base.rtb" "${exports[@]}"
+    add_interface "$base"
+    contracts+=(--contracts "$base.contracts")
+    theorems+=("$base.theorem")
+    objects+=("$base.rto")
+    exports+=("$base.rtg")
+}
+
+link_app() (
+    local file=$1 name=$2
+    if [[ $file != /* ]]; then file=$project/$file; fi
+    compile_crate app "$(dirname "$file")" "$file"
+    local target=$out/$name
+    rattle imports --crate-name app --output "$target.imports.o" "${objects[@]}"
+    "${CC:-cc}" "$target.imports.o" "$out/uring.o" -L"$uring/lib" -Wl,-rpath,"$uring/lib" -luring -pthread "${ldflags[@]}" -o "$target.image"
+    local link=(--crate-name app --image "$target.image" --output "$target" "${args[@]}")
+    if [[ $mode == dev ]]; then
+        rattle link --unproved "${link[@]}" "${objects[@]}"
+        exit 0
+    fi
+    local axioms=() symbol
+    while read -r symbol; do
+        axioms+=(--axiom "nanio::ffi::$symbol")
+    done < <(sed -En 's/.*safe fn (nio_[a-z_0-9]+)\(.*/\1/p' "$project/src/ffi.rt")
+    if [[ $mode == release ]]; then link+=(-O3 --whole-program); fi
+    if ! rattle verdict "${link[@]}" "${common[@]}" "${axioms[@]}" "${theorems[@]}" >"$target.verdict" 2>&1; then
+        cat "$target.verdict" >&2
+        exit 1
+    fi
+    awk -v RS='' '/^axiom / {
+        if ($2 !~ /^nanio::ffi::nio_[a-z_0-9]+,$/ || !index($0, "\n    #[never_panics]\n")) {
+            print "意外的外部假设", $2 > "/dev/stderr"
+            exit 1
+        }
+        n++
+    } END { if (!n) exit 1; printf "已核对 %d 条外部无 panic 假设\n", n }' "$target.axioms"
+    printf '已生成 %s\n' "$target"
+)
+
+opcodes() {
+    sed -En '/^    [A-Z_]+ = [0-9]+,$/p' "$1"
+}
+
+if ! cmp <(opcodes "$project/src/ffi.rt") <(opcodes "$project/ffi/uring.c"); then
+    echo "Rattle 和 C 的 I/O 操作编号不一致" >&2
+    exit 1
+fi
+
+add_interface "$RATTLE_LIB/core"
+add_interface "$RATTLE_LIB/std"
+compile_crate dispatch "$project/dispatch" "$project/dispatch/src/lib.rt"
+compile_crate nanio "$project" "$project/src/lib.rt"
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -isystem "$uring/include" "${cflags[@]}" -c "$project/ffi/uring.c" -o "$out/uring.o"
+case ${2:-} in
+    '') ;;
+    suite)
+        link_app tests/main.rt test
+        link_app examples/basic.rt basic
+        link_app examples/echo.rt echo
+        ;;
+    *) link_app "$2" "${3:-app}" ;;
+esac

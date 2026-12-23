@@ -1,0 +1,237 @@
+use super::{Waiters, wake, wake_all};
+use crate::{Error, Result, Signal, current};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+#[derive(Drop)]
+struct State<T> {
+    values: VecDeque<T>,
+    capacity: usize,
+    senders: usize,
+    closed: bool,
+    writers: Waiters,
+    reader: Option<Signal>,
+}
+
+pub struct Sender<T: Drop> {
+    state: Arc<Mutex<State<T>>>,
+}
+
+pub struct Receiver<T: Drop> {
+    state: Arc<Mutex<State<T>>>,
+}
+
+pub fn channel<T: Drop>(capacity: usize) -> Result<(Sender<T>, Receiver<T>)> {
+    if capacity == 0 { return Err(Error::InvalidInput); }
+    Ok(bounded(capacity))
+}
+
+pub(super) fn bounded<T: Drop>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+    let state = Arc::new(Mutex::new(State {
+        values: VecDeque::new(),
+        capacity,
+        senders: 1,
+        closed: false,
+        writers: Waiters::new(),
+        reader: None,
+    }));
+    (Sender { state: state.clone() }, Receiver { state })
+}
+
+impl<T: Drop> Clone for Sender<T> {
+    #[partial]
+    fn clone(&self) -> Sender<T> {
+        let mut state = self.state.lock();
+        state.senders = state.senders.saturating_add(1);
+        Sender { state: self.state.clone() }
+    }
+}
+
+impl<T: Drop> Drop for Sender<T> {
+    #[partial]
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        state.senders = state.senders.saturating_sub(1);
+        if state.senders == 0 {
+            let reader = state.reader.take();
+            drop(state);
+            wake(reader);
+        }
+    }
+}
+
+impl<T: Drop> State<T> {
+    fn next_writer(&self) -> Option<Signal> {
+        if self.values.len() < self.capacity { self.writers.head() } else { None }
+    }
+
+    fn ended(&self) -> bool {
+        self.closed || self.senders == 0
+    }
+}
+
+impl<T: Drop> Sender<T> {
+    pub fn send(&self, value: T) -> Sending<'_, T> {
+        Sending { sender: self, value: Some(value), ticket: None }
+    }
+
+    #[partial]
+    pub fn try_send(&self, value: T) -> std::result::Result<(), (Error, T)> {
+        let mut state = self.state.lock();
+        if state.closed { return Err((Error::Closed, value)); }
+        if state.values.len() >= state.capacity || !state.writers.turn(None) {
+            return Err((Error::WouldBlock, value));
+        }
+        state.values.push_back(value);
+        let reader = state.reader.take();
+        drop(state);
+        wake(reader);
+        Ok(())
+    }
+
+    #[partial]
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+}
+
+pub struct Sending<'a, T: Drop> {
+    sender: &'a Sender<T>,
+    value: Option<T>,
+    ticket: Option<u64>,
+}
+
+impl<T: Drop> Future for Sending<'_, T> {
+    type Output = Result<()>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if self.value.is_none() { return Poll::Ready(Err(Error::Consumed)); }
+        let mut state = self.sender.state.lock();
+        if state.closed { return Poll::Ready(Err(Error::Closed)); }
+        if state.writers.turn(self.ticket) && state.values.len() < state.capacity {
+            let Some(value) = self.value.take() else { return Poll::Ready(Err(Error::Consumed)); };
+            state.writers.unregister(&mut self.ticket);
+            state.values.push_back(value);
+            let reader = state.reader.take();
+            let writer = state.next_writer();
+            drop(state);
+            wake(reader);
+            wake(writer);
+            return Poll::Ready(Ok(()));
+        }
+        let signal = match current() {
+            Ok(signal) => signal,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        match state.writers.register(&mut self.ticket, signal) {
+            Ok(()) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}
+
+impl<T: Drop> Drop for Sending<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        if self.ticket.is_some() {
+            let mut state = self.sender.state.lock();
+            state.writers.unregister(&mut self.ticket);
+            let next = state.next_writer();
+            drop(state);
+            wake(next);
+        }
+    }
+}
+
+impl<T: Drop> Receiver<T> {
+    #[partial]
+    pub fn close(&mut self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        let writers = state.writers.drain();
+        drop(state);
+        wake_all(writers);
+    }
+
+    #[partial]
+    pub fn try_recv(&mut self) -> Result<Option<T>> {
+        let mut state = self.state.lock();
+        if let Some(value) = state.values.pop_front() {
+            let writer = state.next_writer();
+            drop(state);
+            wake(writer);
+            Ok(Some(value))
+        } else if state.ended() {
+            Ok(None)
+        } else {
+            Err(Error::WouldBlock)
+        }
+    }
+
+    #[partial]
+    pub(super) fn poll_recv(&mut self) -> Poll<Result<Option<T>>> {
+        let mut state = self.state.lock();
+        if let Some(value) = state.values.pop_front() {
+            state.reader = None;
+            let writer = state.next_writer();
+            drop(state);
+            wake(writer);
+            return Poll::Ready(Ok(Some(value)));
+        }
+        if state.ended() {
+            state.reader = None;
+            return Poll::Ready(Ok(None));
+        }
+        match current() {
+            Ok(signal) => {
+                state.reader = Some(signal);
+                Poll::Pending
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
+    pub fn recv(&mut self) -> Receiving<'_, T> {
+        Receiving { receiver: self, waiting: false }
+    }
+}
+
+impl<T: Drop> Drop for Receiver<T> {
+    #[partial]
+    fn drop(&mut self) {
+        self.close();
+        let discarded = std::mem::replace(&mut self.state.lock().values, VecDeque::new());
+        drop(discarded);
+    }
+}
+
+pub struct Receiving<'a, T: Drop> {
+    receiver: &'a mut Receiver<T>,
+    waiting: bool,
+}
+
+impl<T: Drop> Future for Receiving<'_, T> {
+    type Output = Result<Option<T>>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = self.receiver.poll_recv();
+        self.waiting = result.is_pending();
+        result
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}
+
+impl<T: Drop> Drop for Receiving<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        if self.waiting { self.receiver.state.lock().reader = None; }
+    }
+}

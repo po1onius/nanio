@@ -1,0 +1,51 @@
+use crate::driver::{Descriptor, Io, READ, RECV, SEND, WRITE};
+use crate::{Error, Result};
+use std::sync::Arc;
+
+const CHUNK: usize = 262144;
+
+fn count(code: i32, limit: usize) -> Result<usize> {
+    let size = usize::try_from(code).map_err(|_| Error::InvalidData)?;
+    if size > limit { Err(Error::InvalidData) } else { Ok(size) }
+}
+
+fn position(offset: u64, done: usize) -> Result<u64> {
+    let at = offset.checked_add(done as u64).ok_or(Error::InvalidInput)?;
+    if at > i64::MAX as u64 { return Err(Error::InvalidInput); }
+    Ok(at)
+}
+
+#[partial]
+pub(crate) async fn read(fd: &Arc<Descriptor>, offset: u64, buf: &mut [u8], network: bool, exact: bool) -> Result<usize> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = position(offset, done)?;
+        let end = buf.len().min(done.saturating_add(CHUNK));
+        let part = buf.get_mut(done..end).ok_or(Error::InvalidInput)?;
+        let len = part.len();
+        let op = if network { RECV } else { READ };
+        let rc = Io::new(op, at, 0, &[]).on(fd).into_buffer(part).await?;
+        let size = count(rc, len)?;
+        done = done.saturating_add(size);
+        if !exact { break; }
+        if size == 0 { return Err(Error::UnexpectedEof); }
+    }
+    Ok(done)
+}
+
+#[partial]
+pub(crate) async fn write(fd: &Arc<Descriptor>, offset: u64, buf: &[u8], network: bool, all: bool) -> Result<usize> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = position(offset, done)?;
+        let end = buf.len().min(done.saturating_add(CHUNK));
+        let part = buf.get(done..end).ok_or(Error::InvalidInput)?;
+        let op = if network { SEND } else { WRITE };
+        let rc = Io::new(op, at, 0, part).on(fd).await?;
+        let size = count(rc, part.len())?;
+        done = done.saturating_add(size);
+        if !all { break; }
+        if size == 0 { return Err(Error::WriteZero); }
+    }
+    Ok(done)
+}

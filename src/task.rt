@@ -1,0 +1,174 @@
+use std::pin::PinBox;
+use std::task::{Context, Poll};
+
+pub trait Work: Future + Drop where Self::Output: Drop {}
+impl<F: Future + Drop> Work for F where F::Output: Drop {}
+
+#[keyed_by(Work)]
+pub(crate) struct Active<F: Work> {
+    future: Option<PinBox<F>>,
+    ghost safe: { (f : F) → future ≡ Some f → specs.Safe F-Future F-Drop f },
+}
+
+impl<F: Work> Active<F> {
+    pub fn new(future: F) -> Active<F>
+        requires ready { specs.SafeAt F-Future F-Drop future future }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Active { future: Some(Box::pin(future)) }
+    }
+
+    pub fn pending(&self) -> bool
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        self.future.is_some()
+    }
+
+    #[partial]
+    pub fn cancel(&mut self) -> bool
+        panics_only_if { ⊥ }
+    {
+        self.future.take().is_some()
+    }
+
+    #[partial]
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<F::Output>
+        panics_only_if { ⊥ }
+    {
+        let Some(mut future) = self.future.take() else { return Poll::Pending; };
+        match future.as_mut().poll(cx) {
+            Poll::Pending => {
+                self.future = Some(future);
+                Poll::Pending
+            }
+            Poll::Ready(value) => Poll::Ready(value),
+        }
+    }
+}
+
+impl<F: Work> Drop for Active<F> {
+    #[partial]
+    fn drop(&mut self) panics_only_if { ⊥ };
+}
+
+#[derive(Drop, Debug)]
+pub enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+#[keyed_by(Work)]
+pub struct Select<A: Work, B: Work> {
+    left: Active<A>,
+    right: Active<B>,
+}
+
+pub fn select<A: Work, B: Work>(left: A, right: B) -> Select<A, B>
+    requires left_ready { specs.SafeAt A-Future A-Drop left left }
+    requires right_ready { specs.SafeAt B-Future B-Drop right right }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    Select { left: Active::new(left), right: Active::new(right) }
+}
+
+impl<A: Work, B: Work> Drop for Select<A, B> {
+    #[partial]
+    fn drop(&mut self) panics_only_if { ⊥ };
+}
+
+impl<A: Work, B: Work> Future for Select<A, B> {
+    type Output = Either<A::Output, B::Output>;
+
+    #[partial]
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output>
+        panics_only_if { ⊥ }
+    {
+        if let Poll::Ready(value) = self.left.poll(cx) {
+            self.right.cancel();
+            return Poll::Ready(Either::Left(value));
+        }
+        if let Poll::Ready(value) = self.right.poll(cx) {
+            self.left.cancel();
+            return Poll::Ready(Either::Right(value));
+        }
+        Poll::Pending
+    }
+
+    #[partial]
+    fn finish(pin self) panics_only_if { ⊥ } {}
+}
+
+#[keyed_by(Work)]
+struct Branch<F: Work> {
+    task: Active<F>,
+    output: Option<F::Output>,
+    ghost safe: { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ },
+}
+
+impl<F: Work> Branch<F> {
+    #[partial]
+    fn ready(&mut self, cx: &mut Context<'_>) -> bool
+        panics_only_if { ⊥ }
+    {
+        if self.output.is_some() { return true; }
+        if let Poll::Ready(value) = self.task.poll(cx) {
+            self.output = Some(value);
+            return true;
+        }
+        false
+    }
+}
+
+impl<F: Work> Drop for Branch<F> {
+    #[partial]
+    fn drop(&mut self) panics_only_if { ⊥ };
+}
+
+#[keyed_by(Work)]
+pub struct Join<A: Work, B: Work> {
+    left: Branch<A>,
+    right: Branch<B>,
+}
+
+pub fn join<A: Work, B: Work>(left: A, right: B) -> Join<A, B>
+    requires left_ready { specs.SafeAt A-Future A-Drop left left }
+    requires right_ready { specs.SafeAt B-Future B-Drop right right }
+    requires left_safe { (call : _) (it : _) → A-Output-Drop.drop-allows call it panic → ⊥ }
+    requires right_safe { (call : _) (it : _) → B-Output-Drop.drop-allows call it panic → ⊥ }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    Join {
+        left: Branch { task: Active::new(left), output: None },
+        right: Branch { task: Active::new(right), output: None },
+    }
+}
+
+impl<A: Work, B: Work> Drop for Join<A, B> {
+    #[partial]
+    fn drop(&mut self) panics_only_if { ⊥ };
+}
+
+impl<A: Work, B: Work> Future for Join<A, B> {
+    type Output = (A::Output, B::Output);
+
+    #[partial]
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output>
+        panics_only_if { ⊥ }
+    {
+        let a = self.left.ready(cx);
+        let b = self.right.ready(cx);
+        if a && b {
+            if let (Some(left), Some(right)) = (self.left.output.take(), self.right.output.take()) {
+                return Poll::Ready((left, right));
+            }
+        }
+        Poll::Pending
+    }
+
+    #[partial]
+    fn finish(pin self) panics_only_if { ⊥ } {}
+}

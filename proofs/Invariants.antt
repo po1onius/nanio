@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.nanio.crate.given use sync-mutex-MutexGuard-is_parametric-goal
+from Rattle.nanio.crate.given use sync-rwlock-RwLockWriteGuard-is_parametric-goal
+from Rattle.nanio.crate.given use sync-rwlock-RwLockReadGuard-is_parametric-goal
+from Rattle.std.contracts use collections-btree_map-BTreeMap-read-Hidden
+from native.List use length-map
+pub sync-mutex-MutexGuard-is_parametric {𝓁} : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → sync-mutex-MutexGuard-is_parametric-goal {𝓁}
+sync-mutex-MutexGuard-is_parametric = grind length-map
+pub sync-rwlock-RwLockReadGuard-is_parametric {𝓁} : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → sync-rwlock-RwLockReadGuard-is_parametric-goal {𝓁}
+sync-rwlock-RwLockReadGuard-is_parametric = grind length-map
+pub sync-rwlock-RwLockWriteGuard-is_parametric {𝓁} : ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄ → sync-rwlock-RwLockWriteGuard-is_parametric-goal {𝓁}
+sync-rwlock-RwLockWriteGuard-is_parametric = grind length-map

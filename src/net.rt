@@ -1,0 +1,99 @@
+use crate::driver::{ACCEPT, CONNECT, Descriptor, Io, SHUTDOWN};
+use crate::{Error, Result, checked, ffi, io};
+use std::sync::Arc;
+
+#[partial]
+#[derive(Clone, Drop)]
+pub struct TcpListener {
+    fd: Arc<Descriptor>,
+}
+
+#[partial]
+#[derive(Clone, Drop)]
+pub struct TcpStream {
+    fd: Arc<Descriptor>,
+}
+
+#[partial]
+fn port(fd: &Descriptor, peer: bool) -> Result<u16> {
+    let value = checked(ffi::nio_port(fd.0, peer))?;
+    u16::try_from(value).map_err(|_| Error::InvalidData)
+}
+
+impl TcpListener {
+    #[partial]
+    pub fn bind(ip: &str, port: u16) -> Result<TcpListener> {
+        Self::bind_with_backlog(ip, port, 128)
+    }
+
+    #[partial]
+    pub fn bind_with_backlog(ip: &str, port: u16, backlog: i32) -> Result<TcpListener> {
+        if backlog < 1 { return Err(Error::InvalidInput); }
+        let fd = checked(ffi::nio_socket(ip.as_bytes(), port, backlog))?;
+        Ok(TcpListener { fd: Arc::new(Descriptor(fd)) })
+    }
+
+    #[partial]
+    pub fn local_port(&self) -> Result<u16> {
+        port(&self.fd, false)
+    }
+
+    #[partial]
+    pub async fn accept(&self) -> Result<TcpStream> {
+        let fd = Io::new(ACCEPT, 0, 0, &[]).on(&self.fd).await?;
+        Ok(TcpStream { fd: Arc::new(Descriptor(fd)) })
+    }
+}
+
+impl TcpStream {
+    #[partial]
+    pub async fn connect(ip: &str, port: u16) -> Result<TcpStream> {
+        let fd = Arc::new(Descriptor(checked(ffi::nio_socket(ip.as_bytes(), port, 0))?));
+        Io::new(CONNECT, 0, port as u32, ip.as_bytes()).on(&fd).await?;
+        Ok(TcpStream { fd })
+    }
+
+    #[partial]
+    pub fn local_port(&self) -> Result<u16> {
+        port(&self.fd, false)
+    }
+
+    #[partial]
+    pub fn peer_port(&self) -> Result<u16> {
+        port(&self.fd, true)
+    }
+
+    #[partial]
+    pub fn set_nodelay(&self, enabled: bool) -> Result<()> {
+        checked(ffi::nio_nodelay(self.fd.0, enabled))?;
+        Ok(())
+    }
+
+    #[partial]
+    pub async fn read(&self, buf: &mut [u8]) -> Result<usize> {
+        io::read(&self.fd, 0, buf, true, false).await
+    }
+
+    #[partial]
+    pub async fn read_exact(&self, buf: &mut [u8]) -> Result<()> {
+        io::read(&self.fd, 0, buf, true, true).await?;
+        Ok(())
+    }
+
+    #[partial]
+    pub async fn write(&self, buf: &[u8]) -> Result<usize> {
+        io::write(&self.fd, 0, buf, true, false).await
+    }
+
+    #[partial]
+    pub async fn write_all(&self, buf: &[u8]) -> Result<()> {
+        io::write(&self.fd, 0, buf, true, true).await?;
+        Ok(())
+    }
+
+    #[partial]
+    pub async fn shutdown(&self) -> Result<()> {
+        Io::new(SHUTDOWN, 0, 1, &[]).on(&self.fd).await?;
+        Ok(())
+    }
+}

@@ -1,0 +1,134 @@
+use crate::require;
+use nanio::{Either, Error, Result, Runtime, current, join, select, yield_now};
+use nanio::net::TcpListener;
+use nanio::time::{Duration, interval, now, sleep_ms, timeout};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+#[partial]
+async fn parallel(gate: Arc<Barrier>) -> thread::ThreadId {
+    gate.wait();
+    thread::current().id()
+}
+
+#[partial]
+async fn flood(n: usize) -> Result<usize> {
+    for _ in 0..12 {
+        let me = current()?;
+        me.wake();
+        me.wake();
+        yield_now().await?;
+    }
+    sleep_ms(1).await?;
+    Ok(n)
+}
+
+#[partial]
+async fn long_wait() -> Result<()> {
+    sleep_ms(60000).await
+}
+
+#[partial]
+async fn timers() -> Result<()> {
+    let start = now()?;
+    sleep_ms(10).await?;
+    require(now()?.saturating_sub(start) >= Duration::from_millis(10))?;
+    require(interval(Duration::ZERO).is_err())?;
+    let mut ticks = interval(Duration::from_millis(2))?;
+    let a = ticks.tick().await?;
+    let b = ticks.tick().await?;
+    require(b.saturating_sub(a) == Duration::from_millis(2))?;
+    let ok = timeout(Duration::from_secs(60), sleep_ms(1)).await;
+    require(matches!(ok, Ok(Ok(()))))?;
+    let late = timeout(Duration::from_millis(2), long_wait()).await;
+    require(matches!(late, Err(Error::TimedOut)))?;
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    for _ in 0..8 {
+        let result = timeout(Duration::from_millis(1), listener.accept()).await;
+        require(matches!(result, Err(Error::TimedOut)))?;
+    }
+    Ok(())
+}
+
+#[partial]
+async fn borrow<'a>(n: &'a mut u32, ms: u64) -> Result<u32> {
+    sleep_ms(ms).await?;
+    *n = n.saturating_add(1);
+    Ok(*n)
+}
+
+#[partial]
+async fn combined(a: &mut u32, b: &mut u32) -> Result<()> {
+    let (first, second) = join(borrow(a, 1), borrow(b, 4)).await;
+    require(first? == 1 && second? == 11)?;
+    let selected = select(borrow(a, 60000), borrow(b, 1)).await;
+    require(matches!(selected, Either::Right(Ok(12))))?;
+    Ok(())
+}
+
+#[partial]
+async fn nested(pool: &Runtime) -> Result<()> {
+    require(matches!(pool.block_on(sleep_ms(1)), Err(Error::WouldBlock)))?;
+    Ok(())
+}
+
+#[partial]
+fn racing() -> Result<()> {
+    let pool = Runtime::with_depth(4, 4)?;
+    let gate = Arc::new(Barrier::new(2));
+    let a = pool.spawn(parallel(gate.clone()))?;
+    let b = pool.spawn(parallel(gate))?;
+    require(a.join()? != b.join()?)?;
+    let mut jobs = Vec::new();
+    for i in 0..512usize {
+        jobs.push(pool.spawn(flood(i))?);
+    }
+    let mut total = 0usize;
+    while let Some(job) = jobs.pop() {
+        total = total.saturating_add(job.join()??);
+    }
+    require(total == 130816)?;
+    pool.block_on(timers())??;
+    let mut a = 0u32;
+    let mut b = 10u32;
+    pool.block_on(combined(&mut a, &mut b))??;
+    require(a == 1 && b == 12)?;
+    pool.block_on(nested(&pool))??;
+    let local = std::rc::Rc::new(41u32);
+    let answer = pool.block_on(async move {
+        yield_now().await?;
+        Ok::<u32, Error>(local.saturating_add(1))
+    })??;
+    require(answer == 42)?;
+    Ok(())
+}
+
+#[partial]
+fn stopping() -> Result<()> {
+    let pool = Runtime::with_depth(1, 2)?;
+    let handle = pool.handle();
+    let task = handle.spawn(long_wait())?;
+    pool.spawn(yield_now())?.join()??;
+    require(!task.is_finished() && task.abort())?;
+    require(matches!(task.join(), Err(Error::Cancelled)))?;
+    let mut pending = Vec::new();
+    for _ in 0..96 { pending.push(pool.spawn(long_wait())?); }
+    pool.spawn(yield_now())?.join()??;
+    let metrics = pool.metrics();
+    require(metrics.workers == 1 && metrics.tasks >= 96 && metrics.pending_io >= 96)?;
+    pool.shutdown();
+    for task in pending {
+        require(matches!(task.join(), Err(Error::Cancelled)))?;
+    }
+    require(matches!(handle.spawn(long_wait()), Err(Error::Closed)))?;
+    Ok(())
+}
+
+#[partial]
+pub fn run() -> Result<()> {
+    require(matches!(Runtime::new(0), Err(Error::InvalidInput)))?;
+    require(matches!(Runtime::with_depth(1, 0), Err(Error::InvalidInput)))?;
+    require(matches!(current(), Err(Error::OutsideRuntime)))?;
+    racing()?;
+    stopping()
+}

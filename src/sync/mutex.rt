@@ -1,0 +1,71 @@
+use super::{Permit, Semaphore};
+use crate::{Error, Result};
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex as Lock;
+
+#[derive(Drop)]
+pub struct Mutex<T> {
+    gate: Semaphore,
+    value: Lock<Option<T>>,
+}
+
+struct Lease<'a, T: Drop> {
+    value: Option<T>,
+    owner: &'a Mutex<T>,
+    _permit: Permit<'a>,
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct MutexGuard<'a, T: Drop> {
+    lease: Lease<'a, T>,
+    ghost full: { elim lease.value [ Some _ ↦ ⊤ | None ↦ ⊥ ] },
+}
+
+impl<T: Drop> Mutex<T> {
+    pub fn new(value: T) -> Mutex<T> {
+        Mutex { gate: Semaphore::new(1), value: Lock::new(Some(value)) }
+    }
+
+    #[partial]
+    fn claim<'a>(&'a self, permit: Permit<'a>) -> Result<MutexGuard<'a, T>> {
+        let value = self.value.lock().take().ok_or(Error::InvalidData)?;
+        Ok(MutexGuard { lease: Lease { value: Some(value), owner: self, _permit: permit } })
+    }
+
+    #[partial]
+    pub async fn lock(&self) -> Result<MutexGuard<'_, T>> {
+        self.claim(self.gate.acquire().await?)
+    }
+
+    #[partial]
+    pub fn try_lock(&self) -> Result<MutexGuard<'_, T>> {
+        self.claim(self.gate.try_acquire()?)
+    }
+}
+
+impl<T: Drop> Deref for MutexGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.lease.value.as_ref().unwrap()
+    }
+}
+
+impl<T: Drop> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.lease.value.as_mut().unwrap()
+    }
+}
+
+impl<T: Drop> Drop for Lease<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        *self.owner.value.lock() = self.value.take();
+    }
+}
+
+impl<'a, T: Drop> std::marker::Model for MutexGuard<'a, T> {
+    ghost Value = { Option T };
+    ghost MutexGuard = { λ lease. lease.value };
+}

@@ -1,0 +1,72 @@
+mod mutex;
+mod rwlock;
+mod notify;
+mod semaphore;
+pub mod mpsc;
+pub mod oneshot;
+
+pub use mutex::{Mutex, MutexGuard};
+pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+pub use notify::{Notified, Notify};
+pub use semaphore::{Acquire, Permit, Semaphore};
+
+use crate::{Error, Result, Signal};
+use std::collections::BTreeMap;
+
+#[derive(Drop)]
+struct Waiters {
+    next: u64,
+    queue: BTreeMap<u64, Signal>,
+}
+
+impl Waiters {
+    fn new() -> Waiters {
+        Waiters { next: 1, queue: BTreeMap::new() }
+    }
+
+    fn turn(&self, id: Option<u64>) -> bool {
+        match self.queue.first_key_value() {
+            Some((first, _)) => id == Some(*first),
+            None => true,
+        }
+    }
+
+    fn register(&mut self, ticket: &mut Option<u64>, signal: Signal) -> Result<()> {
+        let id = match *ticket {
+            Some(id) => id,
+            None => {
+                let id = self.next;
+                self.next = id.checked_add(1).ok_or(Error::Exhausted)?;
+                *ticket = Some(id);
+                id
+            }
+        };
+        self.queue.insert(id, signal);
+        Ok(())
+    }
+
+    fn unregister(&mut self, ticket: &mut Option<u64>) {
+        if let Some(id) = ticket.take() { self.queue.remove(&id); }
+    }
+
+    fn head(&self) -> Option<Signal> {
+        match self.queue.first_key_value() {
+            Some((_, signal)) => Some(signal.clone()),
+            None => None,
+        }
+    }
+
+    fn drain(&mut self) -> BTreeMap<u64, Signal> {
+        std::mem::replace(&mut self.queue, BTreeMap::new())
+    }
+}
+
+#[partial]
+fn wake(signal: Option<Signal>) {
+    if let Some(signal) = signal { signal.wake(); }
+}
+
+#[partial]
+fn wake_all(queue: BTreeMap<u64, Signal>) {
+    for (_, signal) in queue { signal.wake(); }
+}

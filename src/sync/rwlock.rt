@@ -1,0 +1,132 @@
+use super::{Permit, Semaphore};
+use crate::{Error, Result};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex};
+
+const READERS: usize = usize::MAX;
+
+#[derive(Drop)]
+pub struct RwLock<T> {
+    gate: Semaphore,
+    value: Mutex<Option<Arc<T>>>,
+}
+
+struct ReadLease<'a, T: Drop> {
+    value: Option<Arc<T>>,
+    _permit: Permit<'a>,
+}
+
+struct WriteLease<'a, T: Drop> {
+    value: Option<T>,
+    owner: &'a RwLock<T>,
+    _permit: Permit<'a>,
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct RwLockReadGuard<'a, T: Drop> {
+    lease: ReadLease<'a, T>,
+    ghost full: { elim lease.value [ Some _ ↦ ⊤ | None ↦ ⊥ ] },
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct RwLockWriteGuard<'a, T: Drop> {
+    lease: WriteLease<'a, T>,
+    ghost full: { elim lease.value [ Some _ ↦ ⊤ | None ↦ ⊥ ] },
+}
+
+impl<T: Drop> RwLock<T> {
+    pub fn new(value: T) -> RwLock<T> {
+        RwLock { gate: Semaphore::new(READERS), value: Mutex::new(Some(Arc::new(value))) }
+    }
+
+    #[partial]
+    fn share<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockReadGuard<'a, T>> {
+        let value = self.value.lock().clone().ok_or(Error::InvalidData)?;
+        Ok(RwLockReadGuard { lease: ReadLease { value: Some(value), _permit: permit } })
+    }
+
+    #[partial]
+    fn claim<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockWriteGuard<'a, T>> {
+        let mut state = self.value.lock();
+        let shared = state.take().ok_or(Error::InvalidData)?;
+        match Arc::try_unwrap(shared) {
+            Ok(value) => Ok(RwLockWriteGuard {
+                lease: WriteLease { value: Some(value), owner: self, _permit: permit },
+            }),
+            Err(shared) => {
+                *state = Some(shared);
+                Err(Error::InvalidData)
+            }
+        }
+    }
+
+    #[partial]
+    pub async fn read(&self) -> Result<RwLockReadGuard<'_, T>> {
+        self.share(self.gate.acquire().await?)
+    }
+
+    #[partial]
+    pub async fn write(&self) -> Result<RwLockWriteGuard<'_, T>> {
+        self.claim(self.gate.acquire_many(READERS).await?)
+    }
+
+    #[partial]
+    pub fn try_read(&self) -> Result<RwLockReadGuard<'_, T>> {
+        self.share(self.gate.try_acquire()?)
+    }
+
+    #[partial]
+    pub fn try_write(&self) -> Result<RwLockWriteGuard<'_, T>> {
+        self.claim(self.gate.try_acquire_many(READERS)?)
+    }
+}
+
+impl<T: Drop> Drop for ReadLease<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        self.value.take();
+    }
+}
+
+impl<T: Drop> Drop for WriteLease<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            *self.owner.value.lock() = Some(Arc::new(value));
+        }
+    }
+}
+
+impl<T: Drop> Deref for RwLockReadGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.lease.value.as_ref().unwrap().as_ref()
+    }
+}
+
+impl<T: Drop> Deref for RwLockWriteGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.lease.value.as_ref().unwrap()
+    }
+}
+
+impl<T: Drop> DerefMut for RwLockWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.lease.value.as_mut().unwrap()
+    }
+}
+
+impl<'a, T: Drop> std::marker::Model for RwLockReadGuard<'a, T> {
+    ghost Value = { Option T };
+    ghost RwLockReadGuard = { λ lease. lease.value };
+}
+
+impl<'a, T: Drop> std::marker::Model for RwLockWriteGuard<'a, T> {
+    ghost Value = { Option T };
+    ghost RwLockWriteGuard = { λ lease. lease.value };
+}
