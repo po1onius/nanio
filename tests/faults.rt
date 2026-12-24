@@ -1,0 +1,61 @@
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+use nanio::{Error, Result, Runtime};
+use nanio::net::TcpListener;
+use std::thread;
+
+unsafe extern "C" {
+    #[never_panics]
+    safe fn test_waits() -> u32;
+    #[never_panics]
+    safe fn test_resume() -> u32;
+    #[never_panics]
+    safe fn test_injected() -> bool;
+}
+
+#[partial]
+fn run() -> Result<()> {
+    let rt = Runtime::with_depth(1, 2)?;
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let socket = listener.clone();
+    let blocked = rt.spawn(async move { socket.accept().await })?;
+    while test_waits() == 0 { thread::yield_now(); }
+    let first = rt.spawn(async { 42u8 });
+    let second = rt.spawn(async { 43u8 });
+    if test_resume() < 6 || first?.join()? != 42 || second?.join()? != 43 {
+        return Err(Error::InvalidData);
+    }
+    if !blocked.abort() || !matches!(blocked.join(), Err(Error::Cancelled)) {
+        return Err(Error::InvalidData);
+    }
+    while rt.metrics().pending_io != 0 { thread::yield_now(); }
+    if !test_injected() { return Err(Error::InvalidData); }
+    let mut pending = Vec::new();
+    for _ in 0..130 {
+        let socket = listener.clone();
+        pending.push(rt.spawn(async move { socket.accept().await })?);
+    }
+    while rt.metrics().pending_io < pending.len() { thread::yield_now(); }
+    rt.shutdown();
+    for task in pending {
+        if !matches!(task.join(), Err(Error::Cancelled)) { return Err(Error::InvalidData); }
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => {
+            let _ = writeln!(std::io::stderr(), "唤醒持续失败、取消重试和浅环关闭检查通过");
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "驱动故障检查失败，{error}");
+            1
+        }
+    }
+}

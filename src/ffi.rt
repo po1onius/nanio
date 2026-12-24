@@ -1,4 +1,6 @@
 pub const EAGAIN: i32 = -11;
+pub const ENOENT: i32 = -2;
+pub const EALREADY: i32 = -114;
 
 #[derive(Clone, Copy)]
 #[repr(u32)]
@@ -13,7 +15,6 @@ pub enum Operation {
     RENAME = 8,
     CONNECT = 9,
     ACCEPT = 10,
-    RECV = 11,
     SEND = 12,
     SHUTDOWN = 13,
     READABLE = 14,
@@ -32,23 +33,23 @@ unsafe extern "C" {
     #[never_panics]
     pub safe fn nio_log(message: &[u8], id: u64, status: i32);
     #[never_panics]
-    pub safe fn nio_ring(depth: u32, out: &mut usize) -> i32;
+    safe fn nio_ring(depth: u32, out: &mut usize) -> i32;
     #[never_panics]
-    pub safe fn nio_exit(handle: usize);
+    safe fn nio_exit(handle: usize);
     #[never_panics]
-    pub safe fn nio_wait(handle: usize, timeout: u64) -> i32;
+    safe fn nio_wait(handle: usize, timeout: u64) -> i32;
     #[never_panics]
-    pub safe fn nio_interrupt(handle: usize) -> i32;
+    safe fn nio_interrupt(handle: usize) -> i32;
     #[never_panics]
-    pub safe fn nio_peek(handle: usize, id: &mut u64, result: &mut i32) -> bool;
+    safe fn nio_peek(handle: usize, id: &mut u64, result: &mut i32) -> bool;
     #[never_panics]
-    pub safe fn nio_cancel(handle: usize, id: u64) -> i32;
+    safe fn nio_cancel(handle: usize, id: u64, tag: u64) -> i32;
     #[never_panics]
-    pub safe fn nio_submit(handle: usize, id: u64, request: &Request, data: &[u8], capacity: usize, out: &mut usize, result: &mut i32) -> i32;
+    safe fn nio_submit(handle: usize, id: u64, request: &Request, data: &[u8], capacity: usize, out: &mut usize, result: &mut i32) -> i32;
     #[never_panics]
-    pub safe fn nio_copy(packet: usize, result: i32, dest: &mut [u8]) -> i32;
+    safe fn nio_copy(packet: usize, result: i32, dest: &mut [u8]) -> i32;
     #[never_panics]
-    pub safe fn nio_release(packet: usize, unclaimed: i32);
+    safe fn nio_release(packet: usize, unclaimed: i32);
     #[never_panics]
     pub safe fn nio_close(fd: i32);
     #[never_panics]
@@ -63,4 +64,82 @@ unsafe extern "C" {
     pub safe fn nio_nodelay(fd: i32, on: bool) -> i32;
     #[never_panics]
     pub safe fn nio_clock(ns: &mut u64) -> i32;
+}
+
+pub struct Ring(usize);
+pub struct Packet(usize);
+
+impl Ring {
+    #[partial]
+    pub fn new(depth: u32) -> crate::Result<(Ring, bool)> {
+        let mut handle = 0;
+        let code = nio_ring(depth, &mut handle);
+        nio_log("初始化 io_uring".as_bytes(), depth as u64, code);
+        crate::checked(code)?;
+        Ok((Ring(handle), code > 0))
+    }
+
+    #[partial]
+    pub fn wait(&self, timeout: u64) -> i32 {
+        nio_wait(self.0, timeout)
+    }
+
+    #[partial]
+    pub fn interrupt(&self) -> i32 {
+        nio_interrupt(self.0)
+    }
+
+    #[partial]
+    pub fn peek(&self) -> Option<(u64, i32)> {
+        let mut id = 0;
+        let mut result = 0;
+        if nio_peek(self.0, &mut id, &mut result) { Some((id, result)) } else { None }
+    }
+
+    #[partial]
+    pub fn cancel_async(&self, id: u64, tag: u64) -> i32 {
+        nio_cancel(self.0, id, tag)
+    }
+
+    #[partial]
+    pub fn cancel_sync(&self, id: u64) -> i32 {
+        nio_cancel(self.0, id, 0)
+    }
+
+    #[partial]
+    pub fn submit(&self, id: u64, request: &Request, input: &[u8], capacity: usize,
+        packet: &mut Packet, result: &mut i32) -> i32 {
+        nio_submit(self.0, id, request, input, capacity, &mut packet.0, result)
+    }
+}
+
+impl Drop for Ring {
+    #[partial]
+    fn drop(&mut self) {
+        nio_exit(self.0);
+    }
+}
+
+impl Packet {
+    pub fn new() -> Packet {
+        Packet(0)
+    }
+
+    #[partial]
+    pub fn release(&mut self, fd: i32) {
+        let handle = std::mem::replace(&mut self.0, 0);
+        if handle != 0 { nio_release(handle, fd); }
+    }
+
+    #[partial]
+    pub fn copy(&self, result: i32, dest: &mut [u8]) -> i32 {
+        nio_copy(self.0, result, dest)
+    }
+}
+
+impl Drop for Packet {
+    #[partial]
+    fn drop(&mut self) {
+        self.release(-1);
+    }
 }

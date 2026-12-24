@@ -13,7 +13,7 @@ pub mod sync;
 mod task;
 pub mod time;
 
-pub use runtime::{Handle, JoinHandle, Metrics, Runtime, Signal, Yield, current, spawn, yield_now};
+pub use runtime::{Handle, JoinHandle, Metrics, Runtime, Signal, Yield, current, spawn, spawn_std, yield_now};
 pub use task::{Either, Join, Select, Work, join, select};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

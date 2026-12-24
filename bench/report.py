@@ -11,9 +11,20 @@ from run import MIB, OUT, Case, affinity_plan, checksum, schedule
 NAMES = {
     "spawn": "创建并等待任务",
     "chain": "逐个创建并等待子任务",
+    "chain_long": "逐个创建并等待，长样本",
     "yield": "主动让出",
     "mutex": "共享互斥锁",
     "mpsc": "有界 MPSC",
+    "mpsc_work": "MPSC，计算 256 轮",
+    "mpsc_heavy": "MPSC，计算 4096 轮",
+    "rwlock": "读写锁，七读一写",
+    "semaphore": "多许可信号量",
+    "oneshot": "单次通道创建与收发",
+    "select": "选择并取消长定时器",
+    "join": "组合等待并主动让出",
+    "timeout": "带超时的主动让出",
+    "read128k_x16": "128 KiB 并发读 × 16",
+    "tcp4k_x32": "4 KiB TCP × 32",
     "pingpong": "双向通道往返",
     "read4k": "4 KiB 顺序读",
     "read64k": "64 KiB 顺序读",
@@ -193,10 +204,17 @@ def cost_table(directory, meta, cases):
         if (int(row["round"]), row["name"], int(row["workers"]), row["engine"]) != (trial, c.name, n, engine):
             raise ValueError("CPU 样本分组或顺序错误")
         ops = c.lanes * (c.iters + c.warmup)
-        cpu = float(row["user_s"]) + float(row["system_s"])
-        if int(row["ops"]) != ops or not math.isclose(cpu * 1e9 / ops, float(row["cpu_ns_per_op"])):
+        user, system = float(row["user_s"]), float(row["system_s"])
+        cpu = user + system
+        if (not math.isfinite(cpu) or min(user, system) < 0 or int(row["ops"]) != ops
+                or not math.isclose(cpu * 1e9 / ops, float(row["cpu_ns_per_op"]))):
             raise ValueError("CPU 样本的工作量或时间不符")
-        groups[c.name, n, engine].append((cpu * 1e9 / ops, int(row["voluntary"]) * 1000 / ops))
+        wall = float(row["wall_s"])
+        if not math.isfinite(wall) or wall <= 0 or not math.isclose(cpu / wall, float(row["cpu_cores"])):
+            raise ValueError("CPU 核心使用量与耗时不符")
+        if min(int(row["voluntary"]), int(row["involuntary"])) < 0:
+            raise ValueError("CPU 上下文切换次数无效")
+        groups[c.name, n, engine].append((cpu * 1e9 / ops, int(row["voluntary"]) * 1000 / ops, cpu / wall))
     names = {"before": "原版", "nanio": "nanio", "tokio": "Tokio"}
     engines = ["before", "nanio", "tokio"] if meta.get("before_revision") else ["nanio", "tokio"]
     headers = [f"{names[e]} {title}" for title in ("CPU ns/次", "主动切换/千次") for e in engines]
@@ -212,6 +230,15 @@ def cost_table(directory, meta, cases):
                     metric = median(r[idx] for r in groups[c.name, n, engine])
                     cells.append(f"{metric:,.2f}")
             lines.append(f"| {NAMES[c.name]} | {n} | " + " | ".join(cells) + " |")
+    if meta.get("report_core_usage"):
+        lines += ["", "### 平均 CPU 核心使用量", "",
+                  "按进程累计 CPU 时间除以实际经过时间计算，表中为各轮中位数，包含主线程、预热与启动退出开销。", "",
+                  "| 负载 | 工作线程 | " + " | ".join(names[e] for e in engines) + " |",
+                  "|---|---:|" + "---:|" * len(engines)]
+        for c in workloads:
+            for n in meta["workers"]:
+                cells = [f"{median(r[2] for r in groups[c.name, n, e]):.2f}" for e in engines]
+                lines.append(f"| {NAMES[c.name]} | {n} | " + " | ".join(cells) + " |")
     return lines
 
 

@@ -1,36 +1,72 @@
-use super::mpsc;
-use crate::{Error, Result};
+use super::wake;
+use crate::{Error, Result, Signal, current};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-#[partial]
 #[derive(Drop)]
-pub struct Sender<T: Drop>(mpsc::Sender<T>);
+struct State<T> {
+    value: Option<T>,
+    reader: Option<Signal>,
+    closed: bool,
+}
 
-#[partial]
-#[derive(Drop)]
-pub struct Receiver<T: Drop>(mpsc::Receiver<T>);
+pub struct Sender<T: Drop>(Option<Arc<Mutex<State<T>>>>);
+
+pub struct Receiver<T: Drop>(Arc<Mutex<State<T>>>);
 
 pub fn channel<T: Drop>() -> (Sender<T>, Receiver<T>) {
-    let (tx, rx) = mpsc::bounded(1);
-    (Sender(tx), Receiver(rx))
+    let state = Arc::new(Mutex::new(State { value: None, reader: None, closed: false }));
+    (Sender(Some(state.clone())), Receiver(state))
 }
 
 impl<T: Drop> Sender<T> {
     #[partial]
-    pub fn send(self, value: T) -> std::result::Result<(), T> {
-        self.0.try_send(value).map_err(|(_, value)| value)
+    pub fn send(mut self, value: T) -> std::result::Result<(), T> {
+        let Some(shared) = self.0.take() else { return Err(value); };
+        let reader = {
+            let mut state = shared.lock();
+            if state.closed { return Err(value); }
+            state.value = Some(value);
+            state.closed = true;
+            state.reader.take()
+        };
+        wake(reader);
+        Ok(())
     }
 
     #[partial]
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        match &self.0 {
+            Some(shared) => shared.lock().closed,
+            None => true,
+        }
+    }
+}
+
+impl<T: Drop> Drop for Sender<T> {
+    #[partial]
+    fn drop(&mut self) {
+        let Some(shared) = &self.0 else { return; };
+        let reader = {
+            let mut state = shared.lock();
+            state.closed = true;
+            state.reader.take()
+        };
+        wake(reader);
+    }
+}
+
+impl<T: Drop> State<T> {
+    fn receive(&mut self) -> Result<T> {
+        if let Some(value) = self.value.take() { return Ok(value); }
+        if self.closed { Err(Error::Closed) } else { Err(Error::WouldBlock) }
     }
 }
 
 impl<T: Drop> Receiver<T> {
     #[partial]
     pub fn try_recv(&mut self) -> Result<T> {
-        self.0.try_recv()?.ok_or(Error::Closed)
+        self.0.lock().receive()
     }
 }
 
@@ -39,14 +75,33 @@ impl<T: Drop> Future for Receiver<T> {
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<T>> {
-        match self.0.poll_recv() {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(Some(value))) => Poll::Ready(Ok(value)),
-            Poll::Ready(Ok(None)) => Poll::Ready(Err(Error::Closed)),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        if !crate::runtime::cooperate() { return Poll::Pending; }
+        let mut state = self.0.lock();
+        match state.receive() {
+            Err(Error::WouldBlock) => match current() {
+                Ok(signal) => {
+                    state.reader = Some(signal);
+                    Poll::Pending
+                }
+                Err(error) => Poll::Ready(Err(error)),
+            },
+            result => Poll::Ready(result),
         }
     }
 
     #[partial]
     fn finish(pin self) {}
+}
+
+impl<T: Drop> Drop for Receiver<T> {
+    #[partial]
+    fn drop(&mut self) {
+        let value = {
+            let mut state = self.0.lock();
+            state.closed = true;
+            state.reader = None;
+            state.value.take()
+        };
+        drop(value);
+    }
 }

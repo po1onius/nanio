@@ -6,18 +6,20 @@ use std::sync::{Arc, Mutex};
 const READERS: usize = usize::MAX;
 
 #[derive(Drop)]
-pub struct RwLock<T> {
-    gate: Semaphore,
-    value: Mutex<Option<Arc<T>>>,
+enum Value<T> {
+    Exclusive(Box<T>),
+    Shared(Arc<Box<T>>),
+    Writing,
 }
 
-struct ReadLease<'a, T: Drop> {
-    value: Option<Arc<T>>,
-    _permit: Permit<'a>,
+#[derive(Drop)]
+pub struct RwLock<T> {
+    gate: Semaphore,
+    value: Mutex<Value<T>>,
 }
 
 struct WriteLease<'a, T: Drop> {
-    value: Option<T>,
+    value: Option<Box<T>>,
     owner: &'a RwLock<T>,
     _permit: Permit<'a>,
 }
@@ -25,8 +27,8 @@ struct WriteLease<'a, T: Drop> {
 #[partial]
 #[derive(Drop)]
 pub struct RwLockReadGuard<'a, T: Drop> {
-    lease: ReadLease<'a, T>,
-    ghost full: { elim lease.value [ Some _ ↦ ⊤ | None ↦ ⊥ ] },
+    value: Arc<Box<T>>,
+    _permit: Permit<'a>,
 }
 
 #[partial]
@@ -38,28 +40,38 @@ pub struct RwLockWriteGuard<'a, T: Drop> {
 
 impl<T: Drop> RwLock<T> {
     pub fn new(value: T) -> RwLock<T> {
-        RwLock { gate: Semaphore::new(READERS), value: Mutex::new(Some(Arc::new(value))) }
+        RwLock { gate: Semaphore::new(READERS), value: Mutex::new(Value::Exclusive(Box::new(value))) }
     }
 
     #[partial]
     fn share<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockReadGuard<'a, T>> {
-        let value = self.value.lock().clone().ok_or(Error::InvalidData)?;
-        Ok(RwLockReadGuard { lease: ReadLease { value: Some(value), _permit: permit } })
+        let mut state = self.value.lock();
+        let value = match std::mem::replace(&mut *state, Value::Writing) {
+            Value::Shared(value) => value,
+            Value::Exclusive(value) => Arc::new(value),
+            Value::Writing => return Err(Error::InvalidData),
+        };
+        *state = Value::Shared(value.clone());
+        Ok(RwLockReadGuard { value, _permit: permit })
     }
 
     #[partial]
     fn claim<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockWriteGuard<'a, T>> {
         let mut state = self.value.lock();
-        let shared = state.take().ok_or(Error::InvalidData)?;
-        match Arc::try_unwrap(shared) {
-            Ok(value) => Ok(RwLockWriteGuard {
-                lease: WriteLease { value: Some(value), owner: self, _permit: permit },
-            }),
-            Err(shared) => {
-                *state = Some(shared);
-                Err(Error::InvalidData)
-            }
-        }
+        let value = match std::mem::replace(&mut *state, Value::Writing) {
+            Value::Exclusive(value) => value,
+            Value::Shared(shared) => match Arc::try_unwrap(shared) {
+                Ok(value) => value,
+                Err(shared) => {
+                    *state = Value::Shared(shared);
+                    return Err(Error::InvalidData);
+                }
+            },
+            Value::Writing => return Err(Error::InvalidData),
+        };
+        Ok(RwLockWriteGuard {
+            lease: WriteLease { value: Some(value), owner: self, _permit: permit },
+        })
     }
 
     #[partial]
@@ -83,18 +95,11 @@ impl<T: Drop> RwLock<T> {
     }
 }
 
-impl<T: Drop> Drop for ReadLease<'_, T> {
-    #[partial]
-    fn drop(&mut self) {
-        self.value.take();
-    }
-}
-
 impl<T: Drop> Drop for WriteLease<'_, T> {
     #[partial]
     fn drop(&mut self) {
         if let Some(value) = self.value.take() {
-            *self.owner.value.lock() = Some(Arc::new(value));
+            *self.owner.value.lock() = Value::Exclusive(value);
         }
     }
 }
@@ -103,7 +108,7 @@ impl<T: Drop> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.lease.value.as_ref().unwrap().as_ref()
+        &self.value
     }
 }
 
@@ -119,11 +124,6 @@ impl<T: Drop> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         self.lease.value.as_mut().unwrap()
     }
-}
-
-impl<'a, T: Drop> std::marker::Model for RwLockReadGuard<'a, T> {
-    ghost Value = { Option T };
-    ghost RwLockReadGuard = { λ lease. lease.value };
 }
 
 impl<'a, T: Drop> std::marker::Model for RwLockWriteGuard<'a, T> {

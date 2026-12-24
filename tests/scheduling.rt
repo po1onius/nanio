@@ -117,6 +117,13 @@ fn cross_runtime() -> Result<()> {
     let other = b.handle();
     let found = a.block_on(async move { other.spawn(thread_id())?.await })??;
     require(expected == found)?;
+    let foreign = Runtime::with_depth(1, 2)?;
+    let remote = foreign.handle();
+    let pending = foreign.spawn(long_wait())?;
+    foreign.spawn(yield_now())?.join()??;
+    a.spawn(async move { foreign.shutdown(); })?.join()?;
+    require(matches!(remote.spawn(thread_id()), Err(Error::Closed)))?;
+    require(matches!(pending.join(), Err(Error::Cancelled)))?;
     let closed = a.handle();
     a.shutdown();
     b.spawn(visit_closed(closed))?.join()??;
@@ -229,11 +236,18 @@ fn racing() -> Result<()> {
 }
 
 #[partial]
+fn wait_for_drain(pool: &Runtime) -> Result<()> {
+    let limit = now()?.saturating_add(Duration::from_secs(1));
+    while pool.metrics().pending_io != 0 && now()? < limit { thread::yield_now(); }
+    require(pool.metrics().pending_io == 0)
+}
+
+#[partial]
 fn stopping() -> Result<()> {
     let pool = Runtime::with_depth(1, 2)?;
     pool.spawn(timer_burst())?.join()??;
     pool.spawn(timer_cancellations())?.join()??;
-    require(pool.metrics().pending_io == 0)?;
+    wait_for_drain(&pool)?;
     pool.spawn(accept_burst())?.join()??;
     let handle = pool.handle();
     let task = handle.spawn(long_wait())?;
@@ -261,10 +275,36 @@ pub fn run() -> Result<()> {
     drop_order()?;
     first_poll()?;
     cross_runtime()?;
+    Runtime::new(1)?.spawn(control_reuse())?.join()??;
     racing()?;
+    steal_with_io()?;
+    migrated_timer()?;
+    inline_drop_order()?;
     stopping()?;
     cross_thread()?;
     task_shutdown()
+}
+
+#[partial]
+async fn control_reuse() -> Result<()> {
+    let mut previous = 0;
+    for _ in 0..64 {
+        let child = nanio::spawn(async { Ok::<u64, Error>(current()?.id()) })?;
+        let id = child.id();
+        require(id > previous && child.await?? == id)?;
+        previous = id;
+    }
+    let signal = nanio::spawn(async { current() })?.await??;
+    let old = signal.id();
+    let retained = nanio::spawn(async { 41u32 })?;
+    let held = retained.id();
+    yield_now().await?;
+    require(retained.is_finished())?;
+    let fresh = nanio::spawn(async { 43u32 })?;
+    signal.wake();
+    require(signal.id() == old && old < held && held < fresh.id())?;
+    require(retained.id() == held && !retained.abort())?;
+    require(retained.await? == 41 && fresh.await? == 43)
 }
 
 #[partial]
@@ -405,4 +445,88 @@ async fn accept_burst() -> Result<()> {
     stop.store(true, Ordering::Release);
     active.await??;
     Ok(())
+}
+
+#[partial]
+fn steal_with_io() -> Result<()> {
+    let pool = Runtime::with_depth(2, 2)?;
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let pending = pool.spawn(async move { listener.accept().await })?;
+    while pool.metrics().pending_io == 0 {
+        require(!pending.is_finished())?;
+        thread::yield_now();
+    }
+    let owner = Arc::new(Barrier::new(2));
+    let other = Arc::new(Barrier::new(2));
+    let held = pool.spawn(gated(owner.clone(), true))?;
+    owner.wait();
+    let helper = pool.spawn(gated(other.clone(), true))?;
+    other.wait();
+    let first = pool.spawn(thread_id())?;
+    let local = pool.spawn(thread_id())?;
+    let second = pool.spawn(thread_id())?;
+    other.wait();
+    let limit = now()?.saturating_add(Duration::from_secs(1));
+    while !first.is_finished() && !second.is_finished() && now()? < limit {
+        thread::yield_now();
+    }
+    let helped = first.is_finished() || second.is_finished();
+    owner.wait();
+    held.join()??;
+    helper.join()??;
+    let lane = local.join()?;
+    let a = first.join()?;
+    let b = second.join()?;
+    require(helped && (a == lane || b == lane))?;
+    require(pending.abort())?;
+    require(matches!(pending.join(), Err(Error::Cancelled)))
+}
+
+#[partial]
+fn migrated_timer() -> Result<()> {
+    let pool = Runtime::with_depth(2, 2)?;
+    for _ in 0..32 {
+        let (tx, rx) = nanio::sync::oneshot::channel();
+        let sleeper = pool.spawn(async move {
+            matches!(select(rx, sleep_ms(60000)).await, Either::Left(Ok(7u8)))
+        })?;
+        let gate = Arc::new(Barrier::new(2));
+        let held = gate.clone();
+        let sender = pool.spawn(async move {
+            held.wait();
+            tx.send(7u8).is_ok()
+        })?;
+        pool.spawn(thread_id())?.join()?;
+        let registered = pool.metrics().pending_io;
+        gate.wait();
+        require(sender.join()? && sleeper.join()?)?;
+        require(registered == 1)?;
+        wait_for_drain(&pool)?;
+        pool.spawn(ping())?.join()??;
+        pool.spawn(ping())?.join()??;
+    }
+    Ok(())
+}
+
+#[partial]
+fn inline_drop_order() -> Result<()> {
+    let pool = Runtime::new(1)?;
+    let started = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ready = Tracked { started: started.clone(), dropped: dropped.clone(), completes: true };
+    let check = dropped.clone();
+    let (n, before) = pool.block_on(join(ready, async move {
+        let found = check.load(Ordering::Acquire);
+        yield_now().await?;
+        Ok::<bool, Error>(found)
+    }))?;
+    require(n == 37 && before?)?;
+    dropped.store(false, Ordering::Release);
+    let left = Tracked { started: started.clone(), dropped: dropped.clone(), completes: false };
+    let result = pool.block_on(select(left, async { 9u8 }))?;
+    require(matches!(result, Either::Right(9)) && dropped.load(Ordering::Acquire))?;
+    dropped.store(false, Ordering::Release);
+    let pending = Tracked { started, dropped: dropped.clone(), completes: false };
+    let result = pool.block_on(timeout(Duration::ZERO, pending))?;
+    require(matches!(result, Err(Error::TimedOut)) && dropped.load(Ordering::Acquire))
 }

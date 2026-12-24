@@ -11,7 +11,7 @@ src=$(mktemp -d "$out/checkout-XXXXXXXX")
 trap 'rm -rf -- "$src"' EXIT
 mkdir -p "$src/bench"
 git archive "$revision" -- dispatch src ffi proofs specs tools examples | tar -xf - -C "$src"
-cp bench/main.rt "$src/bench/main.rt"
+cp bench/*.rt "$src/bench/"
 printf '正在构建对照版本 %s，使用相同的 Rattle 测试负载\n' "$revision"
 (
     cd "$src"
@@ -22,4 +22,4 @@ printf '%s\n' "$revision" >"$out/revision.txt"
     cd "$out"
     sha256sum nanio nanio.axioms nanio.verdict revision.txt >binaries.sha256
 )
-sha256sum "$src/bench/main.rt" | cut -d ' ' -f 1 >"$out/workload.sha256"
+(cd bench && "${PYTHON:-python3}" -B -c 'from pathlib import Path; from run import workload_digest; import sys; print(workload_digest(Path(sys.argv[1])))' "$src/bench") >"$out/workload.sha256"

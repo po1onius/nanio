@@ -47,8 +47,12 @@ add_interface() {
 }
 
 check_defaults() {
-    local file=$1
+    local file=$1 key=$2 profile=$3
     grep -Fxq '#![total]' "$file" || { echo "$file 缺少全局 total" >&2; exit 1; }
+    if [[ $key == app && $profile == std ]]; then
+        echo "标准唤醒入口保留调用方声明的 panic 契约"
+        return
+    fi
     grep -Fxq '#![never_panics]' "$file" || { echo "$file 缺少全局 never_panics" >&2; exit 1; }
 }
 
@@ -58,7 +62,7 @@ compile_crate() {
     local sources=("${flags[@]}" "${interfaces[@]}")
     local specs=() proofs=()
     printf '正在编译 %s\n' "$file"
-    check_defaults "$file"
+    check_defaults "$file" "$key" "${4:-native}"
     if [[ $key != app ]]; then
         rattle interface "${sources[@]}" --output "$base.rti" --codegen-output "$base.rtc" "$file"
     fi
@@ -89,7 +93,7 @@ compile_crate() {
 link_app() (
     local file=$1 name=$2
     if [[ $file != /* ]]; then file=$project/$file; fi
-    compile_crate app "$(dirname "$file")" "$file"
+    compile_crate app "$(dirname "$file")" "$file" "${3:-native}"
     local target=$out/$name
     rattle imports --crate-name app --output "$target.imports.o" "${objects[@]}"
     "${CC:-cc}" "$target.imports.o" "$out/uring.o" -L"$uring/lib" -Wl,-rpath,"$uring/lib" -luring -pthread "${ldflags[@]}" -o "$target.image"
@@ -99,9 +103,11 @@ link_app() (
         exit 0
     fi
     local axioms=() symbol
-    while read -r symbol; do
+    local trusted=(nio_log nio_ring nio_exit nio_wait nio_interrupt nio_peek nio_cancel nio_submit
+        nio_copy nio_release nio_close nio_socket nio_port nio_try_recv nio_try_send nio_nodelay nio_clock)
+    for symbol in "${trusted[@]}"; do
         axioms+=(--axiom "nanio::ffi::$symbol")
-    done < <(sed -En 's/.*safe fn (nio_[a-z_0-9]+)\(.*/\1/p' "$project/src/ffi.rt")
+    done
     if [[ $mode == release ]]; then link+=(-O3 --whole-program); fi
     if ! rattle verdict "${link[@]}" "${common[@]}" "${axioms[@]}" "${theorems[@]}" >"$target.verdict" 2>&1; then
         cat "$target.verdict" >&2
@@ -114,6 +120,11 @@ link_app() (
         }
         n++
     } END { if (!n) exit 1; printf "已核对 %d 条外部无 panic 假设\n", n }' "$target.axioms"
+    if ! diff -u <(printf '%s\n' "${trusted[@]}" | sort) \
+        <(sed -En 's/^axiom nanio::ffi::(nio_[a-z_0-9]+),.*/\1/p' "$target.axioms" | sort); then
+        echo "外部假设集合与审查清单不一致" >&2
+        exit 1
+    fi
     printf '已生成 %s\n' "$target"
 )
 
@@ -135,8 +146,9 @@ case ${2:-} in
     '') ;;
     suite)
         link_app tests/main.rt test
+        link_app tests/standard.rt standard std
         link_app examples/basic.rt basic
         link_app examples/echo.rt echo
         ;;
-    *) link_app "$2" "${3:-app}" ;;
+    *) link_app "$2" "${3:-app}" "${4:-native}" ;;
 esac

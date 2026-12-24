@@ -2,6 +2,8 @@ use crate::driver::{Descriptor, Io, MKDIR, OPEN, RENAME, SYNC, UNLINK};
 use crate::{Error, Result, io};
 use std::sync::Arc;
 
+const READ_BLOCK: usize = 64 * 1024;
+
 #[partial]
 #[derive(Clone, Drop)]
 pub struct File {
@@ -79,12 +81,22 @@ impl File {
 #[partial]
 pub async fn read(path: &str) -> Result<Vec<u8>> {
     let file = File::open(path).await?;
-    let mut bytes = Vec::new();
-    let mut buf = vec![0u8; 65536];
+    let mut bytes = vec![0u8; READ_BLOCK];
+    let mut filled = 0usize;
     loop {
-        let n = file.read_at(bytes.len() as u64, &mut buf).await?;
-        if n == 0 { return Ok(bytes); }
-        bytes.extend_from_slice(buf.get(..n).ok_or(Error::InvalidData)?);
+        if filled == bytes.len() {
+            let end = filled.checked_add(READ_BLOCK).ok_or(Error::Exhausted)?;
+            bytes.try_reserve(READ_BLOCK).map_err(|_| Error::Exhausted)?;
+            bytes.resize(end, 0);
+        }
+        let tail = bytes.get_mut(filled..).ok_or(Error::InvalidData)?;
+        let n = file.read_at(filled as u64, tail).await?;
+        if n == 0 {
+            bytes.truncate(filled);
+            bytes.shrink_to_fit();
+            return Ok(bytes);
+        }
+        filled = filled.checked_add(n).ok_or(Error::Exhausted)?;
     }
 }
 

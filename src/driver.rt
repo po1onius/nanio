@@ -18,11 +18,50 @@ impl Drop for Descriptor {
 }
 
 const GENERATION: u64 = 1 << 32;
+const CANCEL_TAG: u64 = 1 << 63;
 const EMPTY: usize = usize::MAX;
-const CACHE_SLOTS: usize = 8;
-const CACHE_LIMIT: usize = 65536;
+const CACHE_BUDGET: usize = 512 * 1024;
+const CACHE_UNIT: usize = 4096;
 const MIN_LATENESS: u64 = 18000;
 const MAX_ADVANCE: u64 = 250000;
+const MAX_WAIT: u64 = 100_000_000;
+const RETRY_WAIT: u64 = 1_000_000;
+
+#[inline]
+fn first_id(index: u32) -> u64
+    ensures slot { result % 2 ^ 32 ≡ index }
+    ensures generation { result / 2 ^ 32 ≡ 1 }
+{
+    GENERATION + index as u64
+}
+
+#[inline]
+fn next_id(id: u64) -> u64
+    ensures slot { result % 2 ^ 32 ≡ id % 2 ^ 32 }
+    ensures generation { id < 2 ^ 63 → result / 2 ^ 32 ≡ id / 2 ^ 32 + 1 }
+{
+    id.wrapping_add(GENERATION)
+}
+
+#[inline]
+fn cancel_tag(id: u64) -> u64
+    ensures tag { 2 ^ 63 ≤ result }
+    ensures target { id < 2 ^ 63 → result % 2 ^ 63 ≡ id }
+{
+    CANCEL_TAG + (id % CANCEL_TAG)
+}
+
+#[inline]
+fn reserve_cache(cached: &mut usize, current: &mut usize, charge: usize)
+    ensures budget { cached.old ≤ 524288 → cached.new ≤ 524288 }
+    ensures balance { current.old ≤ cached.old → cached.new + current.old ≡ cached.old + current.new }
+{
+    if charge > *current {
+        let used = cached.saturating_sub(*current);
+        *current = if charge <= CACHE_BUDGET.saturating_sub(used) { charge } else { 0 };
+        *cached = used.saturating_add(*current);
+    }
+}
 
 #[derive(Drop)]
 enum Status {
@@ -37,22 +76,20 @@ enum Status {
 struct Slot {
     id: u64,
     next: usize,
-    packet: usize,
+    packet: ffi::Packet,
     keep: Option<Arc<Descriptor>>,
-    cache: bool,
+    charge: usize,
     status: Status,
 }
 
 impl Slot {
     #[partial]
     fn release(&mut self) {
-        if self.packet == 0 { return; }
         let fd = match &self.status {
             Status::Ready(result) => *result,
             _ => -1,
         };
-        ffi::nio_release(self.packet, fd);
-        self.packet = 0;
+        self.packet.release(fd);
     }
 }
 
@@ -63,14 +100,24 @@ impl Drop for Slot {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Cancellation {
+    Submit(u64),
+    Fallback(u64),
+}
+
 #[partial]
 #[derive(Drop)]
 struct Registry {
     slots: Vec<Slot>,
     timers: Vec<timers::Alarm>,
+    cancellations: VecDeque<Cancellation>,
+    cached: usize,
     free: usize,
     pending: usize,
     closed: bool,
+    waiting: bool,
+    notified: bool,
 }
 
 impl Registry {
@@ -85,8 +132,8 @@ impl Registry {
         let index = self.slots.len();
         let key = u32::try_from(index).map_err(|_| Error::Exhausted)?;
         self.slots.push(Slot {
-            id: GENERATION | key as u64, next: EMPTY, packet: 0,
-            keep: None, cache: false, status: Status::Idle,
+            id: first_id(key), next: EMPTY, packet: ffi::Packet::new(),
+            keep: None, charge: 0, status: Status::Idle,
         });
         Ok(index)
     }
@@ -97,25 +144,100 @@ impl Registry {
         Some(slot)
     }
 
+    fn prepare(&mut self, index: usize, charge: usize) -> Option<&mut Slot> {
+        let slot = self.slots.get_mut(index)?;
+        reserve_cache(&mut self.cached, &mut slot.charge, charge);
+        Some(slot)
+    }
+
+    fn in_flight(&mut self, id: u64) -> bool {
+        let Some(slot) = self.slot(id) else { return false; };
+        matches!(slot.status, Status::Waiting(_) | Status::Abandoned)
+    }
+
     #[partial]
     fn recycle(&mut self, id: u64, claimed: bool) {
         let previous = self.free;
         let Some(slot) = self.slot(id) else { return; };
         if claimed { slot.status = Status::Idle; }
-        if !claimed || !slot.cache { slot.release(); }
+        let next = next_id(id);
+        let retired = next >= CANCEL_TAG;
+        let mut released = 0;
+        if !claimed || retired || slot.charge == 0 {
+            slot.release();
+            released = std::mem::replace(&mut slot.charge, 0);
+        }
         slot.keep = None;
         slot.status = Status::Idle;
-        if let Some(next) = id.checked_add(GENERATION) {
-            slot.id = next;
+        slot.id = next;
+        if !retired {
             slot.next = previous;
             self.free = (id as usize) & 0xffff_ffff;
-        } else {
-            slot.release();
+        }
+        self.cached = self.cached.saturating_sub(released);
+    }
+
+    #[partial]
+    fn interrupt(&mut self, ring: &ffi::Ring) -> bool {
+        if !self.waiting {
+            self.notified = true;
+            return true;
+        }
+        for attempt in 1..=3u64 {
+            let code = ring.interrupt();
+            if code >= 0 { return true; }
+            ffi::nio_log("唤醒环失败，尝试次数".as_bytes(), attempt, code);
+        }
+        false
+    }
+
+    #[partial]
+    fn submit_cancel(&mut self, ring: &ffi::Ring, id: u64) {
+        let code = ring.cancel_async(id, cancel_tag(id));
+        ffi::nio_log("提交异步取消".as_bytes(), id, code);
+        if code < 0 {
+            self.cancellations.push_back(Cancellation::Fallback(id));
+            ffi::nio_log("异步取消提交失败，准备限时取消".as_bytes(), id, code);
+        }
+    }
+
+    #[partial]
+    fn retry_cancellations(&mut self, ring: &ffi::Ring) -> Option<u64> {
+        for _ in 0..self.cancellations.len().min(64) {
+            let Some(request) = self.cancellations.pop_front() else { break; };
+            let id = match request {
+                Cancellation::Submit(id) | Cancellation::Fallback(id) => id,
+            };
+            if self.in_flight(id) {
+                if matches!(request, Cancellation::Fallback(_)) { return Some(id); }
+                self.submit_cancel(ring, id);
+            }
+        }
+        None
+    }
+
+    #[partial]
+    fn close(&mut self) {
+        self.closed = true;
+        for slot in &self.slots {
+            if matches!(slot.status, Status::Waiting(_)) {
+                self.cancellations.push_back(Cancellation::Submit(slot.id));
+            }
         }
     }
 
     #[partial]
     fn complete(&mut self, id: u64, result: i32) -> Option<Signal> {
+        if id >= CANCEL_TAG {
+            let target = id % CANCEL_TAG;
+            if result < 0 && result != ffi::ENOENT && result != ffi::EALREADY {
+                if self.in_flight(target) {
+                    self.cancellations.push_back(Cancellation::Fallback(target));
+                    ffi::nio_log("内核拒绝异步取消，准备限时取消".as_bytes(), target, result);
+                }
+            }
+            return None;
+        }
         let slot = self.slot(id)?;
         if !matches!(slot.status, Status::Waiting(_) | Status::Abandoned) { return None; }
         let old = std::mem::replace(&mut slot.status, Status::Ready(result));
@@ -132,37 +254,29 @@ enum Started {
     Waiting(u64),
 }
 
+#[partial]
+#[derive(Drop)]
 pub(crate) struct Driver {
-    ring: usize,
+    ring: ffi::Ring,
     dedicated: bool,
     active: AtomicBool,
-    deadline: AtomicU64,
     advance: AtomicU64,
     timed_wait: bool,
     registry: Mutex<Registry>,
     changed: Condvar,
 }
 
-impl Drop for Driver {
-    #[partial]
-    fn drop(&mut self) {
-        ffi::nio_exit(self.ring);
-    }
-}
-
 impl Driver {
     #[partial]
     pub fn new(depth: u32, dedicated: bool) -> Result<Driver> {
-        let mut ring = 0;
-        let code = ffi::nio_ring(depth, &mut ring);
-        ffi::nio_log("初始化 io_uring".as_bytes(), depth as u64, code);
-        checked(code)?;
+        let (ring, extended) = ffi::Ring::new(depth)?;
         Ok(Driver {
             ring, dedicated, active: AtomicBool::new(false),
-            deadline: AtomicU64::new(u64::MAX), advance: AtomicU64::new(0),
-            timed_wait: !dedicated && code > 0,
+            advance: AtomicU64::new(0),
+            timed_wait: !dedicated && extended,
             registry: Mutex::new(Registry {
-                slots: Vec::new(), timers: Vec::new(), free: EMPTY, pending: 0, closed: false,
+                slots: Vec::new(), timers: Vec::new(), cancellations: VecDeque::new(),
+                cached: 0, free: EMPTY, pending: 0, closed: false, waiting: false, notified: false,
             }),
             changed: Condvar::new(),
         })
@@ -179,29 +293,30 @@ impl Driver {
             Some(at)
         } else { None };
         let index = registry.claim()?;
-        let slot = registry.slots.get_mut(index).ok_or(Error::InvalidData)?;
+        let capacity = match &io.output {
+            Some(slice) => slice.len(),
+            None => 0,
+        };
+        let charge = if timer.is_some() || matches!(io.request.kind, READABLE) {
+            0
+        } else {
+            io.input.len().max(capacity).max(CACHE_UNIT)
+        };
+        let slot = registry.prepare(index, charge).ok_or(Error::InvalidData)?;
         let id = slot.id;
         if let Some(at) = timer {
             slot.status = Status::Timer(0, signal);
             registry.insert_timer(at, id);
             registry.pending = registry.pending.saturating_add(1);
-            if at < self.deadline.load(Ordering::Relaxed) {
-                self.deadline.store(at, Ordering::Release);
-            }
             self.active.store(true, Ordering::Release);
             ffi::nio_log("登记定时器".as_bytes(), id, i32::try_from(io.request.flags).unwrap_or(-1));
             return Ok(Started::Waiting(id));
         }
-        let capacity = match &io.output {
-            Some(slice) => slice.len(),
-            None => 0,
-        };
-        slot.cache = index < CACHE_SLOTS && io.input.len().max(capacity) <= CACHE_LIMIT;
         let mut result = 0;
-        if !self.dedicated && matches!(io.request.kind, RECV | READABLE) {
+        if !self.dedicated && matches!(io.request.kind, READABLE) {
             io.request.flags = 1;
         }
-        let code = ffi::nio_submit(self.ring, id, &io.request, io.input, capacity, &mut slot.packet, &mut result);
+        let code = self.ring.submit(id, &io.request, io.input, capacity, &mut slot.packet, &mut result);
         if code < 0 {
             registry.recycle(id, false);
             ffi::nio_log("异步操作提交失败".as_bytes(), id, code);
@@ -209,7 +324,7 @@ impl Driver {
         }
         ffi::nio_log(io.operation().as_bytes(), id, io.request.fd);
         if code == 1 {
-            let value = io.copy_result(slot.packet, result);
+            let value = io.copy_result(&slot.packet, result);
             registry.recycle(id, true);
             ffi::nio_log("提交时操作已完成".as_bytes(), id, result);
             return Ok(Started::Ready(value?));
@@ -239,7 +354,7 @@ impl Driver {
                 Ok(Some(result?))
             }
             Status::Ready(value) => {
-                let result = io.copy_result(slot.packet, *value);
+                let result = io.copy_result(&slot.packet, *value);
                 registry.recycle(id, result.is_ok());
                 Ok(Some(result?))
             }
@@ -263,8 +378,10 @@ impl Driver {
                 registry.remove_timer(index);
                 registry.pending = registry.pending.saturating_sub(1);
                 registry.recycle(id, true);
-                self.deadline.store(registry.deadline(), Ordering::Release);
-                if registry.pending == 0 { self.active.store(false, Ordering::Release); }
+                if registry.pending == 0 {
+                    self.active.store(false, Ordering::Release);
+                    if registry.waiting { registry.interrupt(&self.ring); }
+                }
                 ffi::nio_log("撤销定时器".as_bytes(), id, 0);
             }
             Status::Elapsed(_) => registry.recycle(id, true),
@@ -272,8 +389,8 @@ impl Driver {
             Status::Waiting(_) => {
                 slot.status = Status::Abandoned;
                 if !closed {
-                    let status = ffi::nio_cancel(self.ring, id);
-                    ffi::nio_log("请求取消异步操作".as_bytes(), id, status);
+                    registry.submit_cancel(&self.ring, id);
+                    if registry.waiting && !registry.cancellations.is_empty() { registry.interrupt(&self.ring); }
                 }
             }
             _ => {}
@@ -284,15 +401,11 @@ impl Driver {
     pub fn stop(&self) {
         let mut registry = self.registry.lock();
         if registry.closed { return; }
-        registry.closed = true;
+        registry.close();
         ffi::nio_log("停止驱动，待回收操作与定时器".as_bytes(), registry.pending as u64,
             i32::try_from(registry.timers.len()).unwrap_or(-1));
-        for slot in &registry.slots {
-            if matches!(slot.status, Status::Waiting(_) | Status::Abandoned) {
-                let code = ffi::nio_cancel(self.ring, slot.id);
-                ffi::nio_log("关闭时取消异步操作".as_bytes(), slot.id, code);
-            }
-        }
+        registry.interrupt(&self.ring);
+        drop(registry);
         if self.dedicated { self.changed.notify_one(); }
     }
 
@@ -301,29 +414,31 @@ impl Driver {
     }
 
     #[partial]
-    pub fn interrupt(&self) {
-        let guard = self.registry.lock();
-        let code = ffi::nio_interrupt(self.ring);
-        drop(guard);
-        if code < 0 { ffi::nio_log("唤醒 I/O 等待失败".as_bytes(), 0, code); }
+    pub fn interrupt(&self) -> bool {
+        self.registry.lock().interrupt(&self.ring)
     }
 
     #[partial]
     pub fn wait(&self) {
-        let at = self.deadline.load(Ordering::Acquire);
-        let mut timeout = 0;
+        let mut registry = self.registry.lock();
+        if std::mem::replace(&mut registry.notified, false) || registry.pending == 0 { return; }
+        let at = registry.deadline();
+        let mut timeout = if registry.cancellations.is_empty() { MAX_WAIT } else { RETRY_WAIT };
         let mut target = u64::MAX;
         if at != u64::MAX {
             let mut now = 0;
             if ffi::nio_clock(&mut now) < 0 || now >= at { return; }
-            timeout = at.saturating_sub(now);
-            if timeout > MAX_ADVANCE {
+            let remaining = at.saturating_sub(now);
+            timeout = timeout.min(remaining);
+            if timeout == remaining && timeout > MAX_ADVANCE {
                 let lead = self.advance.load(Ordering::Relaxed).min(timeout >> 2);
                 if lead >= MIN_LATENESS { timeout = timeout.saturating_sub(lead); }
                 target = now.saturating_add(timeout);
             }
         }
-        let code = ffi::nio_wait(self.ring, timeout);
+        registry.waiting = true;
+        drop(registry);
+        let code = self.ring.wait(timeout);
         if target != u64::MAX {
             let mut after = 0;
             if ffi::nio_clock(&mut after) == 0 && after >= target {
@@ -345,21 +460,37 @@ impl Driver {
     pub fn collect(&self, wakes: &mut VecDeque<Signal>) -> bool {
         let mut advanced = false;
         let mut registry = self.registry.lock();
+        registry.waiting = false;
+        let fallback = if registry.cancellations.is_empty() {
+            None
+        } else {
+            registry.retry_cancellations(&self.ring)
+        };
         if !registry.timers.is_empty() {
             advanced = registry.expire(wakes);
-            if advanced { self.deadline.store(registry.deadline(), Ordering::Release); }
         }
         for _ in 0..64 {
-            let mut id = 0;
-            let mut result = 0;
-            if !ffi::nio_peek(self.ring, &mut id, &mut result) { break; }
+            let Some((id, result)) = self.ring.peek() else { break; };
             advanced = true;
             if id == 0 { continue; }
             let wake = registry.complete(id, result);
             ffi::nio_log("异步操作完成".as_bytes(), id, result);
             if let Some(signal) = wake { wakes.push_back(signal); }
         }
-        if registry.pending == 0 { self.active.store(false, Ordering::Release); }
+        if registry.pending == 0 {
+            self.active.store(false, Ordering::Release);
+            registry.cancellations.clear();
+            return advanced;
+        }
+        if let Some(id) = fallback {
+            if !registry.in_flight(id) { return advanced; }
+            drop(registry);
+            let code = self.ring.cancel_sync(id);
+            ffi::nio_log("锁外限时取消".as_bytes(), id, code);
+            if code < 0 && code != ffi::ENOENT && code != ffi::EALREADY {
+                self.registry.lock().cancellations.push_back(Cancellation::Submit(id));
+            }
+        }
         advanced
     }
 
@@ -418,7 +549,6 @@ impl<'a> Io<'a> {
             RENAME => "重命名路径",
             CONNECT => "发起连接",
             ACCEPT => "等待连接",
-            RECV => "接收数据",
             READABLE => "等待套接字可读",
             SEND => "发送数据",
             SHUTDOWN => "关闭写端",
@@ -437,10 +567,11 @@ impl<'a> Io<'a> {
     }
 
     #[partial]
-    fn copy_result(&mut self, packet: usize, result: i32) -> Result<i32> {
+    fn copy_result(&mut self, packet: &ffi::Packet, result: i32) -> Result<i32> {
+        if matches!(self.request.kind, READABLE) { return checked(result); }
         let code = match &mut self.output {
-            Some(buf) => ffi::nio_copy(packet, result, buf),
-            None => ffi::nio_copy(packet, result, &mut []),
+            Some(buf) => packet.copy(result, buf),
+            None => packet.copy(result, &mut []),
         };
         checked(code)
     }

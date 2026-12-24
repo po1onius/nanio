@@ -1,11 +1,20 @@
 use crate::require;
-use nanio::{Either, Error, Result, Runtime, fs, select, spawn};
+use nanio::{Either, Error, Result, Runtime, fs, join, select, spawn};
 use nanio::net::{TcpListener, TcpStream};
+use nanio::time::sleep_ms;
 
 #[partial]
 async fn files() -> Result<()> {
     let path = "work/blob";
     fs::create_dir("work").await?;
+    for size in [0usize, 1, 65535, 65536, 65537, 131072, 262145] {
+        let mut data = vec![0u8; size];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        fs::write(path, &data).await?;
+        require(fs::read(path).await? == data)?;
+    }
     let data = vec![91u8; 800003];
     fs::write(path, &data).await?;
     require(fs::read(path).await? == data)?;
@@ -79,7 +88,39 @@ async fn cancel_io() -> Result<()> {
     require(matches!(pending, Either::Right(())))?;
     client.write_all(b"late data").await?;
     require(buf == [11u8; 32])?;
-    Ok(())
+    client.shutdown().await?;
+    let mut data = [0u8; 9];
+    conn.read_exact(&mut data).await?;
+    require(&data == b"late data")
+}
+
+#[partial]
+async fn published_read(size: usize) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let peer = TcpStream::connect("127.0.0.1", listener.local_port()?).await?;
+    let conn = listener.accept().await?;
+    let mut buf = vec![41u8; size];
+    let race = select(sleep_ms(0), conn.read(&mut buf));
+    let (result, sent) = join(race, async move {
+        peer.write_all(b"nanioXYZ").await?;
+        peer.shutdown().await
+    }).await;
+    sent?;
+    let mut data = [0u8; 8];
+    match result {
+        Either::Left(timer) => {
+            timer?;
+            require(buf == vec![41u8; size])?;
+            conn.read_exact(&mut data).await?;
+        }
+        Either::Right(read) => {
+            let n = read?;
+            require(n > 0 && n <= data.len())?;
+            data.get_mut(..n).ok_or(Error::InvalidData)?.copy_from_slice(buf.get(..n).ok_or(Error::InvalidData)?);
+            conn.read_exact(data.get_mut(n..).ok_or(Error::InvalidData)?).await?;
+        }
+    }
+    require(&data == b"nanioXYZ" && conn.read(&mut buf).await? == 0)
 }
 
 #[partial]
@@ -90,6 +131,9 @@ pub fn run() -> Result<()> {
     rt.block_on(tcp("127.0.0.1"))??;
     rt.block_on(tcp("::1"))??;
     let narrow = Runtime::with_depth(2, 2)?;
+    for size in [1usize, 4096, 8192, 16383, 16384, 65536] {
+        narrow.spawn(published_read(size))?.join()??;
+    }
     narrow.spawn(staged_cancel())?.join()??;
     narrow.spawn(cancel_files())?.join()??;
     Ok(())

@@ -7,6 +7,8 @@ from RattleGenerated.Prelude use Poll
 from RattleOwnership.References use MutValue
 from RattleDescriptions.Futures use Future, Drop, AsyncClauses, Promises, Cancels
 from std.Bool use false≢true
+from std.Option use Option, some
+from std.Path use ◌≡◌
 pub from Rattle.nanio.specs.Job use job
 
 pub mod Job
@@ -21,6 +23,9 @@ mod _ {𝓁} {F T : Type 0} (f : future-Future-Members {𝓁, 𝓁} F T)
 
   abbrev pub Safe : F → Type 𝓁
   Safe now = (start : F) × SafeAt start now
+
+  abbrev pub Active : Option F → Type 𝓁
+  Active slot = (value : F) → slot ≡ some value → Safe value
 
 pub ready {𝓁} : {F T C : Type 0}
     {f : Future {𝓁} F C (Poll T)} {d : Drop {𝓁} F} {clauses : AsyncClauses {𝓁} T} {start : F}

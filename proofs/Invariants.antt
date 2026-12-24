@@ -2,11 +2,31 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.nanio.crate.given use sync-mutex-MutexGuard-is_parametric-goal
 from Rattle.nanio.crate.given use sync-rwlock-RwLockWriteGuard-is_parametric-goal
-from Rattle.nanio.crate.given use sync-rwlock-RwLockReadGuard-is_parametric-goal
+from Rattle.nanio.contracts use runtime-impl-Runtime-block_on-Generics
+from Rattle.nanio.crate.given use runtime-impl-Runtime-block_on-given
+from Rattle.nanio.specs use Active
 from native.List use length-map
+from Prim.Native.Nat use ◌-◌
+from Rattle.nanio.crate.given use driver-timers-impl-Registry-rise-given, driver-timers-impl-Registry-remove_timer-given
 pub sync-mutex-MutexGuard-is_parametric {𝓁} : sync-mutex-MutexGuard-is_parametric-goal {𝓁}
 sync-mutex-MutexGuard-is_parametric = grind length-map
-pub sync-rwlock-RwLockReadGuard-is_parametric {𝓁} : sync-rwlock-RwLockReadGuard-is_parametric-goal {𝓁}
-sync-rwlock-RwLockReadGuard-is_parametric = grind length-map
 pub sync-rwlock-RwLockWriteGuard-is_parametric {𝓁} : sync-rwlock-RwLockWriteGuard-is_parametric-goal {𝓁}
 sync-rwlock-RwLockWriteGuard-is_parametric = grind length-map
+
+abbrev pub driver-timers-impl-Registry-rise {𝓁} : driver-timers-impl-Registry-rise-given {𝓁, _}
+driver-timers-impl-Registry-rise = record {
+  loop-index = λ _. Unit {0};
+  loop-index-measure = λ now. now.index;
+}
+
+abbrev pub driver-timers-impl-Registry-remove_timer {𝓁} : driver-timers-impl-Registry-remove_timer-given {𝓁, _}
+driver-timers-impl-Registry-remove_timer = record {
+  loop-index = λ _. Unit {0};
+  loop-index-measure = λ now. 18446744073709551615 - now.index;
+}
+
+abbrev pub runtime-impl-Runtime-block_on {𝓁} : (generics : runtime-impl-Runtime-block_on-Generics {𝓁})
+    → runtime-impl-Runtime-block_on-given {𝓁, _} generics
+runtime-impl-Runtime-block_on generics = record {
+  loop-task = λ now. Active generics.F-Future generics.F-Drop now.task;
+}

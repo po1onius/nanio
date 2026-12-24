@@ -15,9 +15,30 @@ import run
 
 SNAPSHOT = Path(__file__).resolve().parent / "results"
 OPTIMIZED = SNAPSHOT.with_name("optimized")
+EXTENDED = SNAPSHOT.with_name("extended")
 
 
 class Measurements(unittest.TestCase):
+    def test_workload_digest_includes_all_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "main.rt").write_text("mod mixed;")
+            module = folder / "mixed.rt"
+            original = run.workload_digest(folder)
+            module.write_text("fn work() {}")
+            with_module = run.workload_digest(folder)
+            self.assertNotEqual(original, with_module)
+            module.write_text("fn work() { 1 }")
+            self.assertNotEqual(with_module, run.workload_digest(folder))
+
+    def test_extended_cases(self):
+        self.assertEqual(len(run.CASES), len({case.name for case in run.CASES}))
+        for case in run.CASES:
+            self.assertIn(case.name, report.NAMES)
+        case = run.Case("mixed", "mpsc_work", 3, 2, 1)
+        self.assertEqual(run.checksum(case, 2, b""), 13000951633826496834)
+        self.assertNotEqual(run.checksum(case, 2, b""), run.checksum(case, 1, b""))
+
     def test_build_records_are_checked(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -62,6 +83,25 @@ class Measurements(unittest.TestCase):
             for groups in [("1-3", "3-6"), ("1", "8"), (None, "0")]:
                 with self.assertRaises(ValueError):
                     run.cpu_groups(*groups)
+
+    def test_physical_cpu_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(run.core_groups([0, 1], root), [])
+            for cpu in range(0, 16, 2):
+                topology = root / f"cpu{cpu}/topology"
+                topology.mkdir(parents=True)
+                (topology / "thread_siblings_list").write_text(f"{cpu}-{cpu + 1}\n")
+            self.assertEqual(run.core_groups([0, 1, 2, 4, 5], root), [[0, 1], [2], [4, 5]])
+            (root / "cpu2/topology/thread_siblings_list").write_text("1-2")
+            self.assertEqual(run.core_groups([0, 1, 2], root), [])
+        groups = [[i, i + 1] for i in range(0, 16, 2)]
+        with patch("os.sched_getaffinity", return_value=set(range(16))), patch.object(Path, "exists", return_value=False):
+            with patch("run.core_groups", side_effect=lambda cpus: groups if cpus else []):
+                self.assertEqual(run.cpu_groups(None, None), ([6, 8, 10, 12, 14], [0, 2, 4]))
+                self.assertEqual(run.cpu_groups("3-7", "0-2"), ([3, 4, 5, 6, 7], [0, 1, 2]))
+            with patch("run.core_groups", return_value=[]):
+                self.assertEqual(run.cpu_groups(None, None), ([3, 4, 5, 6, 7], [0, 1, 2]))
 
     def test_affinity_rotation(self):
         case = next(c for c in run.CASES if c.name == "read64k")
@@ -159,6 +199,23 @@ class RecordedResults(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.cost_table(self.path, meta, cases)
 
+    def test_cpu_usage_matches_wall_time(self):
+        path = self.path / "cpu.csv"
+        meta, cases, _ = report.load(self.path)
+        with path.open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        for field, value, error in (("wall_s", "0", "核心使用量"), ("wall_s", "inf", "核心使用量"),
+                                    ("cpu_cores", "100", "核心使用量"), ("cpu_cores", "nan", "核心使用量"),
+                                    ("system_s", "-1", "工作量或时间"), ("involuntary", "-1", "上下文切换")):
+            with self.subTest(field=field, value=value):
+                with path.open("w", newline="") as out:
+                    writer = csv.DictWriter(out, list(rows[0]))
+                    writer.writeheader()
+                    writer.writerow({**rows[0], field: value})
+                    writer.writerows(rows[1:])
+                with self.assertRaisesRegex(ValueError, error):
+                    report.cost_table(self.path, meta, cases)
+
     def test_incomplete_cpu_run(self):
         meta, cases, _ = report.load(self.path)
         path = self.path / "cpu.csv"
@@ -190,7 +247,23 @@ class RecordedResults(unittest.TestCase):
 
 class OptimizedResults(unittest.TestCase):
     def test_full_comparison(self):
-        meta, cases, data = report.load(OPTIMIZED)
+        self.check_comparison(OPTIMIZED)
+
+    def test_extended_comparison(self):
+        meta, cases = self.check_comparison(EXTENDED)
+        self.assertTrue(meta["report_core_usage"])
+        self.assertTrue(meta["before_revision"].startswith("b2dfb7a"))
+        selected = set(meta["server_cpus"] + meta["client_cpus"])
+        self.assertTrue(meta["cpu_siblings"])
+        self.assertEqual(sum(len(selected.intersection(group)) for group in meta["cpu_siblings"]), len(selected))
+        self.assertTrue(all(len(selected.intersection(group)) <= 1 for group in meta["cpu_siblings"]))
+        expected = {"chain_long", "mpsc_work", "mpsc_heavy", "rwlock", "semaphore", "oneshot", "join", "select", "timeout"}
+        self.assertTrue(expected <= set(meta["cpu_cases"]))
+        self.assertTrue((expected | {"read128k_x16", "tcp4k_x32"}) <= {c.name for c in cases})
+        self.assertIn("平均 CPU 核心使用量", (EXTENDED / "report.md").read_text())
+
+    def check_comparison(self, directory):
+        meta, cases, data = report.load(directory)
         self.assertEqual(meta["workers"], [1, 4])
         self.assertEqual(meta["rounds"], 24)
         self.assertTrue(meta["before_revision"])
@@ -203,16 +276,17 @@ class OptimizedResults(unittest.TestCase):
                                  for i in range(meta["rounds"]))
                 expected = list(itertools.permutations(case.engines))
                 self.assertEqual(orders, Counter(expected * (meta["rounds"] // len(expected))))
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
             for filename in ("cpu.csv", "affinity.csv"):
-                shutil.copy(OPTIMIZED / filename, folder)
+                shutil.copy(directory / filename, folder)
             report.report(folder, meta, cases, report.summary(meta, cases, data))
             for filename in ("report.md", "summary.csv", "throughput.svg"):
-                self.assertEqual((folder / filename).read_bytes(), (OPTIMIZED / filename).read_bytes(), filename)
+                self.assertEqual((folder / filename).read_bytes(), (directory / filename).read_bytes(), filename)
             (folder / "affinity.csv").unlink()
             with self.assertRaisesRegex(ValueError, "缺少 CPU 亲和性"):
                 report.affinity_table(folder, meta, cases)
+        return meta, cases
 
 
 if __name__ == "__main__":

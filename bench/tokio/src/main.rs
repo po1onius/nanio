@@ -1,3 +1,5 @@
+mod mixed;
+
 use std::env;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -307,6 +309,14 @@ fn measure(
         "yield" => rt.block_on(yields(size))?,
         "mutex" => rt.block_on(mutex(size))?,
         "mpsc" => rt.block_on(channel(size))?,
+        "mpsc_work" => rt.block_on(mixed::channel(size, 256))?,
+        "mpsc_heavy" => rt.block_on(mixed::channel(size, 4096))?,
+        "rwlock" => rt.block_on(mixed::rwlock(size))?,
+        "semaphore" => rt.block_on(mixed::semaphore(size))?,
+        "oneshot" => rt.block_on(mixed::combinations("oneshot", size))?,
+        "select" => rt.block_on(mixed::combinations("select", size))?,
+        "join" => rt.block_on(mixed::combinations("join", size))?,
+        "timeout" => rt.block_on(mixed::combinations("timeout", size))?,
         "read" => rt.block_on(read_files(size))?,
         "write" => rt.block_on(async { tokio::spawn(write_blocks(size, block.clone())).await? })?,
         "timer" => {

@@ -12,6 +12,7 @@ timeout 15 "$out/basic"
 printf '正在验证工作线程无法创建独立环时的共享环回退\n'
 (ulimit -Sn 4; timeout 15 "$out/basic")
 for ((i = 0; i < rounds; i++)); do
+    timeout 15 "$out/standard"
     (cd "$work"; ulimit -Sn "$test_limit"; timeout 25 "$out/test")
     if [[ -n $(find "$work" -mindepth 1 -print -quit) ]]; then
         echo "文件系统检查后仍有文件残留" >&2

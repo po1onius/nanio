@@ -2,6 +2,8 @@
 #![never_panics]
 #![targets("x86_64-linux")]
 
+mod mixed;
+
 use nanio::{Error, Result, Runtime, spawn, yield_now};
 use nanio::fs::File;
 use nanio::net::{TcpListener, TcpStream};
@@ -290,6 +292,14 @@ fn measure(rt: &Runtime, case: &str, size: Size, block: &Arc<Vec<u8>>) -> Result
         "yield" => rt.block_on(yields(size))??,
         "mutex" => rt.block_on(mutex(size))??,
         "mpsc" => rt.block_on(channel(size))??,
+        "mpsc_work" => rt.block_on(mixed::channel(size, 256))??,
+        "mpsc_heavy" => rt.block_on(mixed::channel(size, 4096))??,
+        "rwlock" => rt.block_on(mixed::rwlock(size))??,
+        "semaphore" => rt.block_on(mixed::semaphore(size))??,
+        "oneshot" => rt.block_on(mixed::combinations("oneshot", size))??,
+        "join" => rt.block_on(mixed::combinations("join", size))??,
+        "select" => rt.block_on(mixed::combinations("select", size))??,
+        "timeout" => rt.block_on(mixed::combinations("timeout", size))??,
         "read" => rt.block_on(read_files(size))??,
         "write" => rt.block_on(write_file(size, block.clone()))??,
         "timer" => {

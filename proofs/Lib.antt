@@ -7,6 +7,16 @@ from Rattle.nanio.crate.needs use impl-std-fmt-Display-for-Error-fmt-returns-goa
 pub from Rattle.nanio.crate.proofs.Job use
     job-impl-Job-new-by_hand, job-impl-Job-advance-by_hand, job-impl-Drop-for-Job-drop-by_hand
 
+pub from Rattle.nanio.crate.proofs.Combinators use
+    task-impl-Future-for-Join-A-B-poll-returns-in-Some,
+    task-impl-Future-for-Select-A-B-poll-returns-in-Ready,
+    task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2,
+    time-impl-Future-for-Timeout-F-poll-returns-then-not-pending,
+    time-impl-Future-for-Timeout-F-poll-returns-then-is_none,
+    time-impl-Future-for-Timeout-F-poll-returns-in-Ready,
+    time-impl-Future-for-Timeout-F-poll-returns
+
+pub mod Combinators
 pub mod Job
 
 pub impl-std-fmt-Display-for-Error-fmt-returns {𝓁} : impl-std-fmt-Display-for-Error-fmt-returns-goal {𝓁}

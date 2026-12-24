@@ -1,13 +1,14 @@
-use super::{Waiters, wake, wake_all};
+use super::{Waiters, wake_all};
 use crate::{Error, Result, Signal, current};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
 #[derive(Drop)]
 struct State {
     capacity: usize,
     available: usize,
-    waiters: Waiters,
+    reserved: usize,
+    waiters: Waiters<usize>,
     closed: bool,
 }
 
@@ -29,15 +30,43 @@ pub struct Acquire<'a> {
 }
 
 impl State {
-    fn next(&self) -> Option<Signal> {
-        if self.available == 0 { None } else { self.waiters.head() }
+    fn grant(&mut self) -> Option<Signal>
+        ensures permits {
+            self.old.available + self.old.reserved ≤ self.old.capacity →
+            self.new.available + self.new.reserved ≡ self.old.available + self.old.reserved
+        }
+        ensures reserved { self.old.reserved ≤ self.new.reserved }
+    {
+        let count = self.waiters.slots.get(self.waiters.first)?.request;
+        if count > self.available { return None; }
+        let signal = self.waiters.assign(true)?;
+        self.available = self.available.saturating_sub(count);
+        self.reserved = self.reserved.saturating_add(count);
+        Some(signal)
+    }
+
+    #[partial]
+    fn notify(mut state: MutexGuard<'_, State>) {
+        let Some(first) = state.grant() else { return; };
+        if state.available == 0 || !state.waiters.has_waiting() {
+            drop(state);
+            first.wake();
+            return;
+        }
+        let mut rest = Vec::new();
+        while let Some(signal) = state.grant() { rest.push(signal); }
+        drop(state);
+        first.wake();
+        for signal in rest { signal.wake(); }
     }
 }
 
 impl Semaphore {
     pub fn new(permits: usize) -> Semaphore {
         Semaphore {
-            state: Mutex::new(State { capacity: permits, available: permits, waiters: Waiters::new(), closed: false }),
+            state: Mutex::new(State {
+                capacity: permits, available: permits, reserved: 0, waiters: Waiters::new(), closed: false,
+            }),
         }
     }
 
@@ -59,7 +88,7 @@ impl Semaphore {
         if count == 0 { return Err(Error::InvalidInput); }
         let mut state = self.state.lock();
         if state.closed { return Err(Error::Closed); }
-        if !state.waiters.turn(None) || count > state.available { return Err(Error::WouldBlock); }
+        if state.waiters.has_waiting() || count > state.available { return Err(Error::WouldBlock); }
         state.available = state.available.saturating_sub(count);
         Ok(Permit { owner: self, count })
     }
@@ -75,9 +104,7 @@ impl Semaphore {
         if state.closed { return Err(Error::Closed); }
         state.capacity = state.capacity.checked_add(count).ok_or(Error::Exhausted)?;
         state.available = state.available.saturating_add(count);
-        let next = state.next();
-        drop(state);
-        wake(next);
+        State::notify(state);
         Ok(())
     }
 
@@ -86,6 +113,8 @@ impl Semaphore {
         let queue = {
             let mut state = self.state.lock();
             state.closed = true;
+            state.available = state.available.saturating_add(state.reserved);
+            state.reserved = 0;
             state.waiters.drain()
         };
         wake_all(queue);
@@ -106,23 +135,23 @@ impl<'a> Future for Acquire<'a> {
             self.done = true;
             return Poll::Ready(Err(Error::Closed));
         }
-        if state.waiters.turn(self.ticket) && state.available >= self.count {
-            state.waiters.unregister(&mut self.ticket);
+        if self.ticket.is_none() && !state.waiters.has_waiting() && state.available >= self.count {
             state.available = state.available.saturating_sub(self.count);
-            let next = state.next();
-            drop(state);
-            wake(next);
-            self.done = true;
-            return Poll::Ready(Ok(Permit { owner: self.owner, count: self.count }));
+        } else if state.waiters.assigned(self.ticket) {
+            state.waiters.unregister(&mut self.ticket);
+            state.reserved = state.reserved.saturating_sub(self.count);
+        } else {
+            let signal = match current() {
+                Ok(signal) => signal,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            return match state.waiters.register_with(&mut self.ticket, signal, self.count) {
+                Ok(()) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error)),
+            };
         }
-        let signal = match current() {
-            Ok(signal) => signal,
-            Err(error) => return Poll::Ready(Err(error)),
-        };
-        match state.waiters.register(&mut self.ticket, signal) {
-            Ok(()) => Poll::Pending,
-            Err(error) => Poll::Ready(Err(error)),
-        }
+        self.done = true;
+        Poll::Ready(Ok(Permit { owner: self.owner, count: self.count }))
     }
 
     #[partial]
@@ -134,10 +163,11 @@ impl Drop for Acquire<'_> {
     fn drop(&mut self) {
         if self.ticket.is_some() {
             let mut state = self.owner.state.lock();
-            state.waiters.unregister(&mut self.ticket);
-            let next = state.next();
-            drop(state);
-            wake(next);
+            if state.waiters.unregister(&mut self.ticket).is_some() {
+                state.reserved = state.reserved.saturating_sub(self.count);
+                state.available = state.available.saturating_add(self.count);
+            }
+            State::notify(state);
         }
     }
 }
@@ -147,8 +177,6 @@ impl Drop for Permit<'_> {
     fn drop(&mut self) {
         let mut state = self.owner.state.lock();
         state.available = state.available.saturating_add(self.count);
-        let next = state.next();
-        drop(state);
-        wake(next);
+        if state.waiters.has_waiting() { State::notify(state); }
     }
 }

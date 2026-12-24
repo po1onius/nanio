@@ -57,14 +57,14 @@ impl Interval {
     }
 }
 
-#[keyed_by(Work)]
 pub struct Timeout<F: Work> {
-    future: Active<F>,
+    pin future: Active<F>,
     delay: Option<Io<'static>>,
 }
 
 pub fn timeout<F: Work>(duration: Duration, future: F) -> Timeout<F>
     requires ready { specs.SafeAt F-Future F-Drop future future }
+    ensures { specs.Active F-Future F-Drop result.future }
     total_if { ⊤ }
     panics_only_if { ⊥ }
 {
@@ -77,15 +77,21 @@ pub fn timeout<F: Work>(duration: Duration, future: F) -> Timeout<F>
 
 impl<F: Work> Drop for Timeout<F> {
     #[partial]
-    fn drop(&mut self) panics_only_if { ⊥ };
+    fn drop(&pin mut self) panics_only_if { specs.Active F-Future F-Drop self.future → ⊥ };
 }
 
 impl<F: Work> Future for Timeout<F> {
     type Output = Result<F::Output>;
+    ghost reaches = {
+        λ _ now status. elim status [
+            | Poll.Pending ↦ specs.Active F-Future F-Drop now.future
+            | Poll.Ready _ ↦ Lift (now.future ≡ None)
+        ]
+    };
 
     #[partial]
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<F::Output>>
-        panics_only_if { ⊥ }
+        panics_only_if { specs.Active F-Future F-Drop self.old.future → ⊥ }
     {
         if !self.future.pending() { return Poll::Ready(Err(Error::Consumed)); }
         if self.delay.is_none() {

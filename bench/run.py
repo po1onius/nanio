@@ -1,6 +1,7 @@
 import argparse
 import csv
 import hashlib
+from functools import cache
 import itertools
 import json
 import mmap
@@ -22,7 +23,7 @@ OUT = (ROOT / os.getenv("BUILD_DIR", "build") / "bench").resolve()
 BINS = {"nanio": OUT / "rattle/nanio", "tokio": OUT / "tokio", "tokio-ring": OUT / "tokio-ring"}
 TIMEOUT = 60
 MIB = 1024 * 1024
-CPU_KINDS = ("spawn", "chain", "yield", "mutex", "mpsc", "pingpong", "timer")
+CPU_KINDS = ("spawn", "chain", "yield", "mutex", "mpsc", "pingpong", "timer", "mpsc_work", "mpsc_heavy", "rwlock", "semaphore", "oneshot", "select", "join", "timeout")
 
 
 @dataclass(frozen=True)
@@ -58,18 +59,29 @@ class Case:
 CASES = [
     Case("spawn", "spawn", 4096, 64, 8),
     Case("chain", "chain", 1, 32768, 4096),
+    Case("chain_long", "chain", 1, 524288, 32768),
     Case("yield", "yield", 128, 4096, 512),
     Case("mutex", "mutex", 32, 16384, 2048),
     Case("mpsc", "mpsc", 4, 65536, 8192, 8),
+    Case("mpsc_work", "mpsc_work", 4, 16384, 2048, 8),
+    Case("mpsc_heavy", "mpsc_heavy", 4, 2048, 256, 8),
+    Case("rwlock", "rwlock", 8, 8192, 1024),
+    Case("semaphore", "semaphore", 8, 8192, 1024),
+    Case("oneshot", "oneshot", 8, 16384, 2048),
+    Case("select", "select", 8, 8192, 1024),
+    Case("join", "join", 8, 8192, 1024),
+    Case("timeout", "timeout", 8, 8192, 1024),
     Case("pingpong", "pingpong", 1, 32768, 4096, 8),
     Case("read4k", "read", 1, 32768, 2048, 4096),
     Case("read64k", "read", 1, 4096, 512, 65536),
     Case("read64k_x8", "read", 8, 2048, 256, 65536),
+    Case("read128k_x16", "read", 16, 256, 64, 131072),
     Case("write64k", "write", 1, 512, 64, 65536),
     Case("sleep1", "timer", 1, 256, 16),
     Case("sleep64", "timer", 64, 128, 16),
     Case("tcp64", "tcp", 1, 16384, 1024, 64),
     Case("tcp64_x16", "tcp", 16, 4096, 256, 64),
+    Case("tcp4k_x32", "tcp", 32, 1024, 128, 4096),
     Case("tcp64k_x8", "tcp", 8, 2048, 128, 65536),
     Case("parked", "parked", 50000, 1, 1),
     Case("parked4k", "parked", 8192, 1, 1, 4096),
@@ -90,17 +102,42 @@ def cpulist(text):
     return cpus
 
 
+def core_groups(cpus, root=Path("/sys/devices/system/cpu")):
+    available = set(cpus)
+    groups = []
+    seen = set()
+    for cpu in sorted(available):
+        if cpu in seen:
+            continue
+        try:
+            siblings = cpulist((root / f"cpu{cpu}/topology/thread_siblings_list").read_text()) & available
+        except (OSError, ValueError):
+            return []
+        if cpu not in siblings or not siblings.isdisjoint(seen):
+            return []
+        groups.append(sorted(siblings))
+        seen.update(siblings)
+    return groups
+
+
+def physical_cpus(cpus):
+    groups = core_groups(cpus)
+    return [group[0] for group in groups] if len(groups) > 1 else sorted(cpus)
+
+
 def cpu_groups(server, client):
     available = os.sched_getaffinity(0)
     cores = Path("/sys/devices/cpu_core/cpus")
     pool = sorted(available & cpulist(cores.read_text())) if cores.exists() else []
     atoms = Path("/sys/devices/cpu_atom/cpus")
     efficiency = sorted(available & cpulist(atoms.read_text())) if atoms.exists() else []
-    if server is None and client is None and len(pool) >= 8 and len(efficiency) >= 8:
-        return pool[2:8], efficiency
-    if len(pool) < 4:
-        pool = sorted(available)
     if server is None and client is None:
+        pool = physical_cpus(pool)
+        efficiency = physical_cpus(efficiency)
+        if len(pool) >= 8 and len(efficiency) >= 8 and set(pool).isdisjoint(efficiency):
+            return pool[2:8], efficiency
+        if len(pool) < 4:
+            pool = physical_cpus(available)
         split = min(3, max(1, len(pool) // 2 - 1))
         server, client = set(pool[split:8]), set(pool[:split])
     elif server and client:
@@ -211,6 +248,10 @@ def parse(text, case, checks):
 
 def prepare(cwd, cases, seed):
     size = max([32 * 4096] + [max(c.iters, c.warmup) * c.size for c in cases if c.kind == "read"])
+    for case in cases:
+        if case.kind in ("mpsc_work", "mpsc_heavy"):
+            for n in (case.iters, case.warmup):
+                checksum(case, n, b"")
     rng = random.Random(seed)
     with (cwd / "input.bin").open("wb") as stream:
         for offset in range(0, size, MIB):
@@ -223,11 +264,27 @@ def prepare(cwd, cases, seed):
     return block
 
 
+@cache
+def work_sum(count, rounds):
+    mask = (1 << 64) - 1
+    total = 0
+    for seed in range(1, count + 1):
+        n = seed
+        for _ in range(rounds):
+            n = (((n << 7) | (n >> 57)) + n + 1) & mask
+        total += n
+    return total & mask
+
+
 def checksum(case, count, data):
     total = count * case.lanes
     match case.kind:
         case "mpsc" | "chain" | "pingpong":
             return total * (total + 1) // 2
+        case "mpsc_work":
+            return work_sum(total, 256)
+        case "mpsc_heavy":
+            return work_sum(total, 4096)
         case "spawn":
             return total * (case.lanes + 1) // 2
         case "write":
@@ -306,6 +363,13 @@ def digest_files(files):
     return sources.hexdigest()
 
 
+def workload_digest(folder=ROOT / "bench"):
+    digest = hashlib.sha256()
+    for path in sorted(folder.glob("*.rt")):
+        digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
 def source_digest():
     folders = ("src", "ffi", "dispatch", "proofs", "specs", "examples/proofs", "bench")
     files = [p for path in folders for p in (ROOT / path).rglob("*")
@@ -346,16 +410,17 @@ def metadata(server, client, cases, args):
     return dict(
         revision=revision, runtime_modified=dirty, source_sha256=digest,
         runner_sha256=digest_files(ROOT / "bench" / f for f in ("run.py", "report.py", "costs.py", "baseline.sh")),
-        workload_sha256=hashlib.sha256((ROOT / "bench/main.rt").read_bytes()).hexdigest(),
+        workload_sha256=workload_digest(),
         before_revision=(previous / "revision.txt").read_text().strip() if args.before else "",
         started=stamp(), kernel=platform.release(), cpu=re.search(r"model name\s+: (.+)", cpuinfo)[1],
         governor=gov.read_text().strip() if gov.exists() else "unknown",
-        server_cpus=server, client_cpus=client, workers=args.workers, rounds=args.rounds, seed=args.seed,
+        server_cpus=server, client_cpus=client, cpu_siblings=core_groups(os.sched_getaffinity(0)),
+        workers=args.workers, rounds=args.rounds, seed=args.seed,
         fs=subprocess.check_output(["stat", "-f", "-c", "%T", OUT], text=True).strip(),
         rustc=rust[0], cargo=rust[-1], tokio=re.search('name = "tokio"\nversion = "(.+)"', lock)[1],
         binaries={key: {"bytes": f.stat().st_size, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
                   for key, f in {**BINS, "client": OUT / "client"}.items()},
-        cases=[asdict(c) for c in cases], cpu_cases=[c.name for c in cases if c.kind in CPU_KINDS],
+        report_core_usage=True, cases=[asdict(c) for c in cases], cpu_cases=[c.name for c in cases if c.kind in CPU_KINDS],
         load_start=os.getloadavg(),
         toolchain=(OUT / "toolchain.txt").read_text().strip().splitlines(),
     )
@@ -410,7 +475,7 @@ def main():
     if args.before:
         previous = OUT / "previous"
         record = previous / "workload.sha256"
-        if not record.exists() or record.read_text().strip() != hashlib.sha256((ROOT / "bench/main.rt").read_bytes()).hexdigest():
+        if not record.exists() or record.read_text().strip() != workload_digest():
             parser.error("对照版本未构建或测试负载已变化，请使用 make bench-compare")
         BINS["before"] = previous / "nanio"
         cases = [replace(c, before=True) for c in cases]

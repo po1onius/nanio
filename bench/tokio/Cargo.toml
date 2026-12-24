@@ -8,7 +8,7 @@ publish = false
 uring = ["tokio/io-uring"]
 
 [dependencies]
-tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net", "time", "sync", "fs", "io-util"] }
+tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net", "time", "sync", "fs", "macros", "io-util"] }
 
 [profile.release]
 opt-level = 3

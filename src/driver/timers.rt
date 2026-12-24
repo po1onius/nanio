@@ -29,7 +29,6 @@ impl Registry {
         }
     }
 
-    #[partial]
     fn rise(&mut self, mut index: usize, alarm: Alarm) {
         while index > 0 {
             let parent = index.wrapping_sub(1) >> 1;
@@ -41,7 +40,6 @@ impl Registry {
         self.put(index, alarm);
     }
 
-    #[partial]
     pub(super) fn insert_timer(&mut self, at: u64, id: u64) {
         let index = self.timers.len();
         let alarm = Alarm { at, id };
@@ -49,7 +47,6 @@ impl Registry {
         if index != 0 { self.rise(index, alarm); }
     }
 
-    #[partial]
     pub(super) fn remove_timer(&mut self, mut index: usize) {
         let Some(tail) = self.timers.pop() else { return; };
         if index >= self.timers.len() { return; }
@@ -62,9 +59,9 @@ impl Registry {
             }
         }
         while index < self.timers.len() >> 1 {
-            let left = (index << 1) | 1;
+            let left = index * 2 + 1;
             let Some(&first) = self.timers.get(left) else { break; };
-            let right = left.wrapping_add(1);
+            let right = left + 1;
             let (child, next) = match self.timers.get(right) {
                 Some(&second) if second.before(first) => (right, second),
                 _ => (left, first),

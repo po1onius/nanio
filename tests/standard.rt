@@ -1,0 +1,154 @@
+#![total]
+#![targets("x86_64-linux")]
+
+use nanio::{Error, Result, Runtime, Signal, current, spawn, spawn_std, yield_now};
+use nanio::sync::oneshot;
+use nanio::time::sleep_ms;
+use std::task::{Context, Poll, Waker};
+
+#[derive(Drop)]
+struct Twice(bool);
+
+impl Future for Twice {
+    type Output = u32;
+
+    #[partial]
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<u32> {
+        if self.0 { return Poll::Ready(42); }
+        self.0 = true;
+        let first = cx.waker().clone();
+        let second = first.clone();
+        let Ok(active) = current() else { return Poll::Ready(0); };
+        if !first.will_wake(&second) || !first.will_wake(&active.waker()) {
+            return Poll::Ready(0);
+        }
+        first.wake_by_ref();
+        second.wake();
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+struct Bridge(Option<oneshot::Sender<Signal>>);
+
+impl Drop for Bridge {
+    #[partial]
+    #[never_panics]
+    fn drop(&mut self) {}
+}
+
+impl Future for Bridge {
+    type Output = Result<u64>;
+
+    #[partial]
+    #[never_panics]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<u64>> {
+        let signal = match current() {
+            Ok(signal) => signal,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if let Some(tx) = self.0.take() {
+            if tx.send(signal).is_err() { return Poll::Ready(Err(Error::Closed)); }
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(signal.id()))
+    }
+
+    #[partial]
+    #[never_panics]
+    fn finish(pin self) {}
+}
+
+#[partial]
+#[derive(Drop)]
+struct External(Option<oneshot::Sender<Waker>>);
+
+impl Future for External {
+    type Output = u32;
+
+    #[partial]
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<u32> {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(17)
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}
+
+#[never_panics]
+async fn native_value() -> u32 { 11 }
+
+#[partial]
+async fn nested() -> Result<u32> {
+    let id = current()?.id();
+    let external = spawn_std(Twice(false))?;
+    let native = spawn(native_value())?;
+    sleep_ms(1).await?;
+    yield_now().await?;
+    if current()?.id() != id { return Err(Error::InvalidData); }
+    Ok(native.await?.saturating_add(external.await?))
+}
+
+#[partial]
+fn run() -> Result<()> {
+    let rt = Runtime::with_depth(2, 2)?;
+    if rt.block_on_std(Twice(false))? != 42 { return Err(Error::InvalidData); }
+    let number = std::rc::Rc::new(8u32);
+    let root = rt.block_on_std(async move { number.saturating_add(Twice(false).await) })?;
+    if root != 50 { return Err(Error::InvalidData); }
+    let (bridge_tx, bridge_rx) = oneshot::channel();
+    let native = rt.spawn(Bridge(Some(bridge_tx)))?;
+    let signal = rt.block_on_std(bridge_rx)??;
+    let external = signal.waker();
+    external.wake_by_ref();
+    if native.join()?? != signal.id() { return Err(Error::InvalidData); }
+    external.wake();
+    let mut jobs = Vec::new();
+    for _ in 0..64 { jobs.push(rt.spawn_std(nested())?); }
+    for job in jobs {
+        if rt.block_on(job)??? != 53 { return Err(Error::InvalidData); }
+    }
+    let (tx, rx) = oneshot::channel();
+    let first = rt.handle().spawn_std(External(Some(tx)))?;
+    let first_wake = rt.block_on_std(rx)??;
+    let (tx2, rx2) = oneshot::channel();
+    let second = rt.spawn_std(External(Some(tx2)))?;
+    let second_wake = rt.block_on_std(rx2)??;
+    if first_wake.will_wake(&second_wake) { return Err(Error::InvalidData); }
+    for _ in 0..64 { first_wake.wake_by_ref(); }
+    if first.join()? != 17 || !second.abort() || !matches!(second.join(), Err(Error::Cancelled)) {
+        return Err(Error::InvalidData);
+    }
+    let (tx3, rx3) = oneshot::channel();
+    let last = rt.spawn_std(External(Some(tx3)))?;
+    let stale = rt.block_on_std(rx3)??;
+    let handle = rt.handle();
+    rt.shutdown();
+    first_wake.wake();
+    second_wake.wake();
+    stale.wake_by_ref();
+    if !matches!(last.join(), Err(Error::Cancelled)) || !matches!(handle.spawn_std(Twice(false)), Err(Error::Closed)) {
+        return Err(Error::InvalidData);
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => {
+            let _ = writeln!(std::io::stderr(), "标准唤醒、跨线程恢复、嵌套任务与取消检查通过");
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "标准唤醒检查失败，{error}");
+            1
+        }
+    }
+}

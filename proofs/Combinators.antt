@@ -1,0 +1,70 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Combinators {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.nanio.crate.needs {𝓁} as needs
+from std.Path use refl
+
+pub task-impl-Future-for-Select-A-B-poll-returns-in-Ready : needs.task-impl-Future-for-Select-A-B-poll-returns-in-Ready-goal
+task-impl-Future-for-Select-A-B-poll-returns-in-Ready g k =
+    let left = k.poll.ensures.ready _ k.in-Ready.is in
+    let right = k.cancel.ensures.value in
+    rw k.end-self (record {
+        advances = λ _ _. record { lower = (left, right) };
+        can_finish = λ _ _. (k.args.self.old, record { lower = (left, right) });
+        waits = λ _ _. refl;
+    })
+
+pub task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 : needs.task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2-goal
+task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 g k =
+    let left = k.cancel-in-Ready.ensures.value in
+    let right = k.poll-2.ensures.ready _ k.in-Ready-poll.is in
+    rw k.end-self (record {
+        advances = λ _ _. record { lower = (left, right) };
+        can_finish = λ _ _. (k.args.self.old, record { lower = (left, right) });
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns-then-not-pending : needs.time-impl-Future-for-Timeout-F-poll-returns-then-not-pending-goal
+time-impl-Future-for-Timeout-F-poll-returns-then-not-pending g k =
+    let done = k.pending.ensures.value k.if-not-pending.is in
+    rw k.end-self (record {
+        advances = λ _ _. record { lower = done };
+        can_finish = λ _ _. (k.args.self.old, record { lower = done });
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns-then-is_none : needs.time-impl-Future-for-Timeout-F-poll-returns-then-is_none-goal
+time-impl-Future-for-Timeout-F-poll-returns-then-is_none g k =
+    let done = k.cancel.ensures.value in
+    rw k.end-self (record {
+        advances = λ _ _. record { lower = done };
+        can_finish = λ _ _. (k.args.self.old, record { lower = done });
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns-in-Ready : needs.time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal
+time-impl-Future-for-Timeout-F-poll-returns-in-Ready g k =
+    let done = k.poll.ensures.ready _ k.in-Ready.is in
+    rw k.end-self (record {
+        advances = λ _ _. record { lower = done };
+        can_finish = λ _ _. (k.args.self.old, record { lower = done });
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns : needs.time-impl-Future-for-Timeout-F-poll-returns-goal
+time-impl-Future-for-Timeout-F-poll-returns g k =
+    let done = k.cancel-2.ensures.value in
+    rw k.end-self (record {
+        advances = λ _ _. record { lower = done };
+        can_finish = λ _ _. (k.args.self.old, record { lower = done });
+        waits = λ _ _. refl;
+    })
+
+pub task-impl-Future-for-Join-A-B-poll-returns-in-Some : needs.task-impl-Future-for-Join-A-B-poll-returns-in-Some-goal
+task-impl-Future-for-Join-A-B-poll-returns-in-Some g k =
+    let left = k.pending.ensures.value k.if-pending.is in
+    let right = k.pending-2.ensures.value k.if-pending-2.is in
+    rw k.end-self (record {
+        advances = λ _ _. record { lower = (left, right) };
+        can_finish = λ _ _. (k.args.self.old, record { lower = (left, right) });
+        waits = λ _ _. refl;
+    })

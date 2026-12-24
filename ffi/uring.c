@@ -38,7 +38,6 @@ enum operation {
     RENAME = 8,
     CONNECT = 9,
     ACCEPT = 10,
-    RECV = 11,
     SEND = 12,
     SHUTDOWN = 13,
     READABLE = 14,
@@ -177,22 +176,22 @@ int nio_interrupt(uintptr_t handle) {
 
 int nio_wait(uintptr_t handle, uint64_t timeout) {
     struct io_uring *ring = (void *)handle;
-    int rc;
-    if (timeout && (ring->features & IORING_FEAT_EXT_ARG)) {
-        struct __kernel_timespec ts = {
-            .tv_sec = (int64_t)(timeout / 1000000000),
-            .tv_nsec = (int64_t)(timeout % 1000000000),
-        };
-        struct io_uring_getevents_arg arg = {.ts = (uintptr_t)&ts};
-        rc = io_uring_enter2((unsigned)ring->ring_fd, 0, 1,
-                             IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, sizeof(arg));
-        if (rc >= 0 || rc == -ETIME || rc == -EINTR) return 0;
-        return rc;
+    if (!timeout) return 0;
+    struct __kernel_timespec ts = {
+        .tv_sec = (int64_t)(timeout / 1000000000),
+        .tv_nsec = (int64_t)(timeout % 1000000000),
+    };
+    if (!(ring->features & IORING_FEAT_EXT_ARG)) {
+        struct timespec limit = { .tv_sec = ts.tv_sec, .tv_nsec = ts.tv_nsec };
+        struct pollfd fd = { .fd = ring->ring_fd, .events = POLLIN };
+        int count = ppoll(&fd, 1, &limit, NULL);
+        if (count < 0 && errno != EINTR) return -errno;
+        return (fd.revents & POLLNVAL) ? -EBADF : 0;
     }
-    do {
-        rc = io_uring_enter((unsigned)ring->ring_fd, 0, 1, IORING_ENTER_GETEVENTS, NULL);
-    } while (rc == -EINTR);
-    return rc;
+    struct io_uring_getevents_arg arg = {.ts = (uintptr_t)&ts};
+    int rc = io_uring_enter2((unsigned)ring->ring_fd, 0, 1,
+                             IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, sizeof(arg));
+    return rc >= 0 || rc == -ETIME || rc == -EINTR ? 0 : rc;
 }
 
 bool nio_peek(uintptr_t handle, uint64_t *id, int32_t *result) {
@@ -213,19 +212,20 @@ bool nio_peek(uintptr_t handle, uint64_t *id, int32_t *result) {
     return true;
 }
 
-int nio_cancel(uintptr_t handle, uint64_t id) {
-    if (unstage((void *)handle, id)) return 0;
+int nio_cancel(uintptr_t handle, uint64_t id, uint64_t tag) {
     struct io_uring *ring = (void *)handle;
+    if (!tag) {
+        struct io_uring_sync_cancel_reg reg = {
+            .addr = id,
+            .timeout = { .tv_sec = 0, .tv_nsec = 1000000 }
+        };
+        return io_uring_register_sync_cancel(ring, &reg);
+    }
+    if (unstage((void *)handle, id)) return 0;
     struct io_uring_sqe entry = {0};
     io_uring_prep_cancel64(&entry, id, 0);
-    int rc = publish(ring, &entry);
-    if (rc < 0) {
-        struct io_uring_sync_cancel_reg reg = {
-            .addr = id, .timeout = { .tv_sec = -1, .tv_nsec = -1 }
-        };
-        rc = io_uring_register_sync_cancel(ring, &reg);
-    }
-    return rc;
+    entry.user_data = tag;
+    return publish(ring, &entry);
 }
 
 static int address_of(struct sockaddr_storage *addr, const uint8_t *ip, size_t len, uint32_t port) {
@@ -359,12 +359,6 @@ static int prepare(struct io_uring_sqe *sqe, struct packet *p, const struct requ
     case ACCEPT:
         io_uring_prep_accept(sqe, fd, NULL, NULL, SOCK_CLOEXEC);
         break;
-    case READABLE:
-        io_uring_prep_poll_add(sqe, fd, POLLIN | POLLRDHUP);
-        break;
-    case RECV:
-        io_uring_prep_recv(sqe, fd, data, p->size, 0);
-        break;
     case SEND:
         io_uring_prep_send(sqe, fd, data, p->size, MSG_NOSIGNAL);
         break;
@@ -384,6 +378,14 @@ int nio_submit(uintptr_t handle, uint64_t id, const struct request *req,
     size_t size = capacity ? capacity : len;
     if (size > INT_MAX) return -EOVERFLOW;
     struct packet *p = (void *)*out;
+    struct io_uring_sqe entry = {0};
+    if (req->kind == READABLE) {
+        if (p) p->kind = READABLE;
+        io_uring_prep_poll_add(&entry, req->fd, POLLIN | POLLRDHUP);
+        entry.user_data = id;
+        if (req->flags && stage((void *)handle, &entry)) return 0;
+        return publish((void *)handle, &entry);
+    }
     if (!p || p->capacity < size) {
         free(p);
         *out = 0;
@@ -395,14 +397,9 @@ int nio_submit(uintptr_t handle, uint64_t id, const struct request *req,
     p->size = (uint32_t)size;
     if (len) memcpy(p->data, data, len);
     p->data[size] = 0;
-    struct io_uring_sqe entry = {0};
     int rc = prepare(&entry, p, req);
     if (!rc) {
         entry.user_data = id;
-        if ((req->kind == RECV || req->kind == READABLE) && req->flags && stage((void *)handle, &entry)) {
-            *out = (uintptr_t)p;
-            return 0;
-        }
         rc = publish((void *)handle, &entry);
     }
     if (rc < 0) {
@@ -412,7 +409,7 @@ int nio_submit(uintptr_t handle, uint64_t id, const struct request *req,
     }
     *out = (uintptr_t)p;
     struct io_uring *ring = (void *)handle;
-    if ((req->kind == READ || req->kind == WRITE || req->kind == RECV || req->kind == SEND)
+    if ((req->kind == READ || req->kind == WRITE || req->kind == SEND)
         && io_uring_cq_ready(ring)) {
         const struct io_uring_cq *cq = &ring->cq;
         const struct io_uring_cqe *first = &cq->cqes[*cq->khead & cq->ring_mask];
@@ -427,8 +424,9 @@ int nio_submit(uintptr_t handle, uint64_t id, const struct request *req,
 
 int nio_copy(uintptr_t packet, int32_t result, uint8_t *dest, size_t len) {
     struct packet *p = (void *)packet;
+    if (!p) return -EINVAL;
     if (p->kind == SLEEP && result == -ETIME) return 0;
-    if (result > 0 && (p->kind == RECV || p->kind == READ)) {
+    if (result > 0 && p->kind == READ) {
         if ((size_t)result > p->size || (size_t)result > len) return -EOVERFLOW;
         memcpy(dest, p->data, (size_t)result);
     }

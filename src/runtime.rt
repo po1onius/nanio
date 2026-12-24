@@ -1,3 +1,6 @@
+mod standard;
+
+pub use standard::spawn_std;
 use crate::{Error, Result, ffi};
 use crate::driver::Driver;
 use crate::job::Job;
@@ -17,8 +20,31 @@ const LANE_SHIFT: usize = 3;
 const SLOT_SHIFT: usize = 11;
 const MAX_WORKERS: usize = 256;
 const MOVE_LIMIT: usize = 32;
+const SAMPLE_POLLS: usize = 16;
+const BUSY_NANOS: u64 = 128_000;
+const AFFINITY_NANOS: u64 = 5_000_000;
 const EXTERNAL: usize = usize::MAX;
 const BUDGET: usize = 128;
+
+#[inline]
+fn waiting_key(index: usize, pos: usize) -> Option<usize>
+    ensures slot { (word flags : ℕ) → result ≡ Some word → flags < 8 → (word + flags) / 2048 ≡ pos + 1 }
+    ensures lane { (word flags : ℕ) → result ≡ Some word → flags < 8 → (word + flags) / 8 % 256 ≡ index }
+    ensures disjoint { (word : ℕ) → result ≡ Some word → (8 < word) × (word + 7 < 2 ^ 64) }
+    ensures flags { (word : ℕ) → result ≡ Some word → word % 8 ≡ 0 }
+    ensures valid { index < 256 → pos < 2 ^ 53 - 1 → (word : ℕ) × (result ≡ Some word) }
+{
+    if index >= MAX_WORKERS || pos >= usize::MAX >> SLOT_SHIFT { return None; }
+    Some(((pos + 1) << SLOT_SHIFT) + (index << LANE_SHIFT))
+}
+
+#[inline]
+fn locate(word: usize) -> (usize, usize)
+    ensures lane { result.0 ≡ word / 8 % 256 }
+    ensures slot { result.1 ≡ word / 2048 - 1 }
+{
+    ((word >> LANE_SHIFT) % MAX_WORKERS, (word >> SLOT_SHIFT).saturating_sub(1))
+}
 
 #[derive(Drop)]
 struct ParkState {
@@ -66,12 +92,27 @@ struct Control {
 
 impl Control {
     #[partial]
+    fn allocate(handle: Handle, id: u64) -> Arc<Control> {
+        if let Ok(Some(mut spare)) = CURRENT.try_with(|local| local.spare.take()) {
+            if let Some(control) = Arc::get_mut(&mut spare) {
+                *control = Control { handle, id, state: AtomicUsize::new(0) };
+                ffi::nio_log("复用任务控制块".as_bytes(), id, 0);
+                return spare;
+            }
+        }
+        Arc::new(Control { handle, id, state: AtomicUsize::new(0) })
+    }
+
+    #[partial]
     fn schedule(&self, reason: usize, local: bool) -> bool {
         let before = self.state.fetch_or(QUEUED | reason, Ordering::AcqRel);
         if before & FINISHED != 0 { return false; }
         if before & QUEUED != 0 || before == 0 { return true; }
-        let index = (before >> LANE_SHIFT) & (MAX_WORKERS - 1);
-        let slot = (before >> SLOT_SHIFT).saturating_sub(1);
+        if before == standard::PARKED {
+            let Some(core) = self.handle.core.upgrade() else { return false; };
+            return core.standard.resume(self.id);
+        }
+        let (index, slot) = locate(before);
         let here = if local { local_worker(&self.handle.core) } else { EXTERNAL };
         if here == index && defer(slot, self.id) { return true; }
         let Some(core) = self.handle.core.upgrade() else { return false; };
@@ -93,6 +134,7 @@ struct Local {
     signal: Cell<Option<Signal>>,
     worker: Cell<usize>,
     handoff: Cell<(usize, u64)>,
+    spare: Cell<Option<Arc<Control>>>,
     yielded: Cell<bool>,
     budget: Cell<usize>,
     issued: Cell<usize>,
@@ -102,7 +144,7 @@ struct Local {
 std::thread_local! {
     static CURRENT: Local = const { Local {
         signal: Cell::new(None), worker: Cell::new(EXTERNAL), handoff: Cell::new((EXTERNAL, 0)),
-        yielded: Cell::new(false),
+        spare: Cell::new(None), yielded: Cell::new(false),
         budget: Cell::new(0), issued: Cell::new(EXTERNAL), driver: Cell::new(Weak::new()),
     } };
 }
@@ -411,6 +453,13 @@ struct Delivery<F: Work> {
 
 impl<F: Work> Delivery<F> {
     #[partial]
+    fn store(&mut self, value: F::Output)
+        panics_only_if { ⊥ }
+    {
+        self.value = Some(Box::new(value));
+    }
+
+    #[partial]
     fn poll(&mut self, future: &pin mut F) -> bool
         requires can_drop { (call : _) → F-Drop.drop-allows call future.old panic → ⊥ }
         requires can_poll { self.old.value ≡ None → specs.Safe F-Future F-Drop future.old }
@@ -486,6 +535,7 @@ struct Queue {
     slots: Vec<Slot>,
     free: usize,
     waiting: usize,
+    local_until: u64,
     running: bool,
     sleeping: bool,
     io_wait: bool,
@@ -495,18 +545,17 @@ impl Queue {
     fn new() -> Queue {
         Queue {
             ready: VecDeque::new(), slots: Vec::new(), free: EXTERNAL,
-            waiting: 0, running: false, sleeping: false, io_wait: false,
+            waiting: 0, local_until: 0, running: false, sleeping: false, io_wait: false,
         }
     }
 
     #[partial]
     fn restore(&mut self, run: Runnable, index: usize, yielded: bool) {
         let pos = self.free.min(self.slots.len());
-        if yielded || pos >= (usize::MAX >> SLOT_SHIFT) {
+        let Some(key) = (if yielded { None } else { waiting_key(index, pos) }) else {
             self.ready.push_back(run);
             return;
-        }
-        let key = (pos.saturating_add(1) << SLOT_SHIFT) | (index << LANE_SHIFT);
+        };
         if run.control.state.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_err() {
             self.ready.push_back(run);
             return;
@@ -543,18 +592,28 @@ impl Queue {
         if !owner.ptr_eq(&task.handle.core) { return false; }
         let state = task.state.load(Ordering::Acquire);
         if state >> SLOT_SHIFT == 0 || state & QUEUED != 0 { return false; }
-        if (state >> LANE_SHIFT) & (MAX_WORKERS - 1) != index { return false; }
+        let (home, pos) = locate(state);
+        if home != index { return false; }
         if task.state.compare_exchange(state, state | QUEUED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        let pos = (state >> SLOT_SHIFT).saturating_sub(1);
         if let Some(task) = self.take(pos, task.id) { self.ready.push_back(task); }
         true
     }
 
     #[partial]
+    fn prefers_home(&mut self) -> bool {
+        if self.running || self.local_until == 0 { return false; }
+        let mut now = 0;
+        if ffi::nio_clock(&mut now) >= 0 && now < self.local_until { return true; }
+        self.local_until = 0;
+        false
+    }
+
+    #[partial]
     fn take_half(&mut self, from: &mut Queue) -> usize {
-        let count = (from.ready.len() >> 1).min(MOVE_LIMIT);
+        self.local_until = from.local_until;
+        let count = (from.ready.len().saturating_add(1) >> 1).min(MOVE_LIMIT);
         for _ in 0..count {
             if let Some(run) = from.ready.pop_back() { self.ready.push_front(run); }
         }
@@ -582,6 +641,18 @@ struct Events {
     owner: Weak<Core>,
     index: usize,
     wakes: VecDeque<Signal>,
+    sampled: u64,
+}
+
+impl Events {
+    #[partial]
+    fn sample(&mut self) -> u64 {
+        let mut now = 0;
+        if ffi::nio_clock(&mut now) < 0 { return 0; }
+        let long = self.sampled != 0 && now.saturating_sub(self.sampled) >= BUSY_NANOS;
+        self.sampled = now;
+        if long { now.saturating_add(AFFINITY_NANOS) } else { 0 }
+    }
 }
 
 impl Worker {
@@ -620,7 +691,13 @@ impl Worker {
     #[partial]
     fn notify(&self, io_wait: bool) {
         if io_wait {
-            if let Some(driver) = self.io() { driver.interrupt(); }
+            if let Some(driver) = self.io() {
+                if !driver.interrupt() {
+                    let mut queue = self.queue.lock();
+                    if queue.io_wait { queue.sleeping = true; }
+                    ffi::nio_log("环唤醒失败，保留通知并等待限时唤醒".as_bytes(), 0, 0);
+                }
+            }
         } else {
             self.changed.notify_one();
         }
@@ -631,6 +708,7 @@ impl Worker {
 #[derive(Drop)]
 struct Core {
     driver: Arc<Driver>,
+    standard: standard::Pool,
     depth: u32,
     collector: Mutex<Option<thread::JoinHandle<()>>>,
     lanes: Vec<Worker>,
@@ -676,17 +754,24 @@ impl Core {
     }
 
     #[partial]
+    fn publish(&self, worker: &Worker, index: usize, wake: bool, io_wait: bool, ready: usize) {
+        if wake { worker.notify(io_wait); }
+        if self.lanes.len() > 1 && ready >= MOVE_LIMIT && ready % MOVE_LIMIT == 0 {
+            self.distribute(worker, index);
+        }
+    }
+
+    #[partial]
     fn enqueue(&self, index: usize, run: Runnable) -> bool {
         let Some(worker) = self.lanes.get(index) else { return false; };
         let mut queue = worker.queue.lock();
         if self.closed.load(Ordering::Acquire) { return false; }
         let wake = queue.push(run);
-        let crowded = self.lanes.len() > 1 && queue.ready.len() == MOVE_LIMIT;
+        let ready = queue.ready.len();
         let io_wait = queue.io_wait;
         worker.incoming.store(true, Ordering::Release);
         drop(queue);
-        if wake { worker.notify(io_wait); }
-        if crowded { self.distribute(worker, index); }
+        self.publish(worker, index, wake, io_wait, ready);
         true
     }
 
@@ -696,15 +781,16 @@ impl Core {
         let mut queue = worker.queue.lock();
         if self.closed.load(Ordering::Acquire) { return false; }
         let Some(run) = queue.take(pos, id) else { return false; };
-        if local != EXTERNAL && local != index {
+        if local != EXTERNAL && local != index && !queue.prefers_home() {
             drop(queue);
             return self.enqueue(local, run);
         }
         let wake = queue.push(run);
+        let ready = queue.ready.len();
         let io_wait = queue.io_wait;
         worker.incoming.store(true, Ordering::Release);
         drop(queue);
-        if wake { worker.notify(io_wait); }
+        self.publish(worker, index, wake, io_wait, ready);
         true
     }
 
@@ -717,7 +803,8 @@ impl Core {
             let Ok(mut target) = worker.queue.try_lock() else { continue; };
             if target.running || !target.ready.is_empty() { continue; }
             let Ok(mut from) = source.queue.try_lock() else { return; };
-            if self.closed.load(Ordering::Acquire) || from.ready.len() < 2 { return; }
+            if self.closed.load(Ordering::Acquire) || from.ready.is_empty() { return; }
+            if !from.running && from.ready.len() == 1 { return; }
             let count = target.take_half(&mut from);
             drop(from);
             let wake = std::mem::replace(&mut target.sleeping, false);
@@ -735,12 +822,14 @@ impl Core {
         for step in 1..self.lanes.len() {
             let other = index.wrapping_add(step).checked_rem(self.lanes.len())?;
             let source = self.lanes.get(other)?;
+            if !source.incoming.load(Ordering::Acquire) { continue; }
             if let Ok(mut from) = source.queue.try_lock() {
                 if from.ready.len() < 2 { continue; }
                 let Ok(mut own) = worker.queue.try_lock() else { return None; };
                 if !own.ready.is_empty() || self.closed.load(Ordering::Acquire) { return None; }
                 let count = own.take_half(&mut from);
                 own.running = true;
+                worker.incoming.store(true, Ordering::Release);
                 drop(from);
                 ffi::nio_log("窃取就绪任务".as_bytes(), index as u64, i32::try_from(count).unwrap_or(-1));
                 return own.ready.pop_front();
@@ -766,6 +855,7 @@ impl Core {
             return Some(run);
         }
         worker.incoming.store(false, Ordering::Release);
+        events.sampled = 0;
         drop(queue);
         if worker.pending() {
             worker.collect(events, false);
@@ -775,10 +865,10 @@ impl Core {
                 std::hint::spin_loop();
             }
         }
-        if !worker.pending() && !worker.incoming.load(Ordering::Acquire) {
-            if let Some(run) = self.steal(worker, index) { return Some(run); }
-        }
         loop {
+            if !worker.incoming.load(Ordering::Acquire) {
+                if let Some(run) = self.steal(worker, index) { return Some(run); }
+            }
             let mut queue = worker.changed.wait_while(worker.queue.lock(), |q| {
                 q.sleeping = q.ready.is_empty() && !self.closed.load(Ordering::Acquire);
                 q.io_wait = q.sleeping && worker.pending();
@@ -799,11 +889,11 @@ impl Core {
     #[partial]
     fn stop(&self) {
         self.closed.store(true, Ordering::Release);
+        self.standard.stop();
         for worker in &self.lanes {
             let drained = std::mem::replace(&mut *worker.queue.lock(), Queue::new());
             worker.changed.notify_one();
             if let Some(driver) = worker.io() {
-                if drained.io_wait { driver.interrupt(); }
                 driver.stop();
             }
             drop(drained);
@@ -816,13 +906,25 @@ impl Core {
 fn worker(core: Arc<Core>, index: usize) {
     let Some(worker) = core.lanes.get(index) else { return; };
     ffi::nio_log("工作线程启动".as_bytes(), index as u64, 0);
-    let mut events = Events { owner: Arc::downgrade(&core), index, wakes: VecDeque::new() };
+    let mut events = Events {
+        owner: Arc::downgrade(&core), index, wakes: VecDeque::new(), sampled: 0,
+    };
+    let mut polls = 0usize;
     let mut prev = None;
     let mut yielded = false;
-    let mut polls = 0usize;
     loop {
         polls = polls.wrapping_add(1);
-        if polls & 7 == 0 { worker.collect(&mut events, false); }
+        if polls & 7 == 0 {
+            worker.collect(&mut events, false);
+            if polls % SAMPLE_POLLS == 0 && core.lanes.len() > 1 {
+                let until = events.sample();
+                if until != 0 {
+                    worker.queue.lock().local_until = until;
+                    ffi::nio_log("轮询耗时较长，尝试分发任务".as_bytes(), index as u64, 0);
+                    core.distribute(worker, index);
+                }
+            }
+        }
         let Some(run) = core.next_run(worker, &mut events, prev.take(), yielded) else { break; };
         let Runnable { control, mut job } = run;
         let old = if control.state.load(Ordering::Acquire) == 0 { 0 }
@@ -843,6 +945,7 @@ fn worker(core: Arc<Core>, index: usize) {
         } else {
             control.state.store(FINISHED, Ordering::Release);
             ffi::nio_log("任务结束".as_bytes(), control.id, if cancel { 1 } else { 0 });
+            let _ = CURRENT.try_with(|local| local.spare.set(Some(control)));
         }
     }
     set_driver(Weak::new());
@@ -865,7 +968,7 @@ impl Handle {
         let core = self.core.upgrade().ok_or(Error::Closed)?;
         let id = core.next_id()?;
         let index = placement(&self.core, id, core.lanes.len())?;
-        let control = Arc::new(Control { handle: self, id, state: AtomicUsize::new(0) });
+        let control = Control::allocate(self, id);
         if !core.enqueue(index, Runnable { control: control.clone(), job }) { return Err(Error::Closed); }
         ffi::nio_log("任务入队".as_bytes(), id, i32::try_from(index).unwrap_or(-1));
         Ok(control)
@@ -954,7 +1057,7 @@ impl Runtime {
             });
         }
         let core = Arc::new(Core {
-            driver, depth, lanes, collector: Mutex::new(None),
+            driver, depth, lanes, standard: standard::Pool::new(), collector: Mutex::new(None),
             closed: AtomicBool::new(false), next: AtomicU64::new(1),
         });
         let mut runtime = Runtime { core, workers: Vec::new() };
@@ -970,8 +1073,7 @@ impl Runtime {
 
     #[partial]
     pub fn metrics(&self) -> Metrics {
-        let mut tasks = 0usize;
-        let mut ready = 0usize;
+        let (mut tasks, mut ready) = self.core.standard.counts();
         let mut pending_io = self.core.driver.pending();
         for worker in &self.core.lanes {
             if let Some(driver) = worker.io() {
@@ -1006,11 +1108,7 @@ impl Runtime {
     }
 
     #[partial]
-    pub fn block_on<F: Work>(&self, future: F) -> Result<F::Output>
-        requires ready { specs.SafeAt F-Future F-Drop future future }
-        panics_only_if { ⊥ }
-    {
-        let mut task = Active::new(future);
+    fn enter_root(&self) -> Result<Arc<Parker>> {
         if current().is_ok() { return Err(Error::WouldBlock); }
         let id = self.core.next_id()?;
         let parker = Arc::new(Parker {
@@ -1018,6 +1116,16 @@ impl Runtime {
             state: Mutex::new(ParkState { ready: false, sleeping: false }), changed: Condvar::new(),
         });
         enter(Some(Signal(Target::Root(parker.clone()))), EXTERNAL);
+        Ok(parker)
+    }
+
+    #[partial]
+    pub fn block_on<F: Work>(&self, future: F) -> Result<F::Output>
+        requires ready { specs.SafeAt F-Future F-Drop future future }
+        panics_only_if { ⊥ }
+    {
+        let mut task = Active::new(future);
+        let parker = self.enter_root()?;
         let mut cx = Context::from_waker(Waker::noop());
         loop {
             match task.poll(&mut cx) {
@@ -1043,6 +1151,7 @@ impl Drop for Runtime {
         self.core.stop();
         if current().is_err() {
             while let Some(worker) = self.workers.pop() { worker.join(); }
+            self.core.standard.join();
             let collector = self.core.collector.lock().take();
             if let Some(thread) = collector { thread.join(); }
         }

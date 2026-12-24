@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 #[derive(Drop)]
 struct State<T> {
-    value: Option<T>,
+    value: Option<Box<T>>,
     waiters: Waiters,
 }
 
@@ -15,13 +15,13 @@ pub struct Mutex<T> {
     state: Lock<State<T>>,
 }
 
-struct Locking<'a, T: Drop> {
+pub struct Locking<'a, T: Drop> {
     owner: &'a Mutex<T>,
     ticket: Option<usize>,
 }
 
 struct Lease<'a, T: Drop> {
-    value: Option<T>,
+    value: Option<Box<T>>,
     owner: &'a Mutex<T>,
 }
 
@@ -34,18 +34,17 @@ pub struct MutexGuard<'a, T: Drop> {
 
 impl<T: Drop> Mutex<T> {
     pub fn new(value: T) -> Mutex<T> {
-        Mutex { state: Lock::new(State { value: Some(value), waiters: Waiters::new() }) }
+        Mutex { state: Lock::new(State { value: Some(Box::new(value)), waiters: Waiters::new() }) }
     }
 
-    #[partial]
-    pub async fn lock(&self) -> Result<MutexGuard<'_, T>> {
-        Locking { owner: self, ticket: None }.await
+    pub fn lock(&self) -> Locking<'_, T> {
+        Locking { owner: self, ticket: None }
     }
 
     #[partial]
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>> {
         let mut state = self.state.lock();
-        if !state.waiters.turn(None) { return Err(Error::WouldBlock); }
+        if state.waiters.has_waiting() { return Err(Error::WouldBlock); }
         let value = state.value.take().ok_or(Error::WouldBlock)?;
         Ok(MutexGuard { lease: Lease { value: Some(value), owner: self } })
     }

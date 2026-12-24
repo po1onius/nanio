@@ -25,10 +25,7 @@ pub struct Receiver<T: Drop> {
 
 pub fn channel<T: Drop>(capacity: usize) -> Result<(Sender<T>, Receiver<T>)> {
     if capacity == 0 { return Err(Error::InvalidInput); }
-    Ok(bounded(capacity))
-}
 
-pub(super) fn bounded<T: Drop>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let state = Arc::new(Mutex::new(State {
         values: VecDeque::new(),
         capacity,
@@ -38,7 +35,7 @@ pub(super) fn bounded<T: Drop>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         writers: Waiters::new(),
         reader: None,
     }));
-    (Sender { state: state.clone() }, Receiver { state })
+    Ok((Sender { state: state.clone() }, Receiver { state }))
 }
 
 impl<T: Drop> Clone for Sender<T> {
@@ -69,7 +66,7 @@ impl<T: Drop> State<T> {
     }
 
     fn next_writer(&mut self) -> Option<Signal> {
-        if !self.available() { return None; }
+        if !self.writers.has_waiting() || !self.available() { return None; }
         let signal = self.writers.assign(true)?;
         self.reserved = self.reserved.saturating_add(1);
         Some(signal)
@@ -128,7 +125,7 @@ impl<T: Drop> Future for Sending<'_, T> {
         if state.closed { return Poll::Ready(Err(Error::Closed)); }
         if state.available() || state.writers.assigned(self.ticket) {
             let Some(value) = self.value.take() else { return Poll::Ready(Err(Error::Consumed)); };
-            state.release(&mut self.ticket);
+            if self.ticket.is_some() { state.release(&mut self.ticket); }
             state.values.push_back(value);
             let reader = state.reader.take();
             drop(state);
@@ -189,7 +186,7 @@ impl<T: Drop> Receiver<T> {
     }
 
     #[partial]
-    pub(super) fn poll_recv(&mut self) -> Poll<Result<Option<T>>> {
+    fn poll_recv(&mut self) -> Poll<Result<Option<T>>> {
         if !crate::runtime::cooperate() { return Poll::Pending; }
         let mut state = self.state.lock();
         if let Some(value) = state.values.pop_front() {

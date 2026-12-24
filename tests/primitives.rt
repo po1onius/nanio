@@ -1,5 +1,6 @@
 use crate::require;
-use nanio::{Error, Result, Runtime, spawn, yield_now};
+use nanio::{Either, Error, Result, Runtime, select, spawn, yield_now};
+use std::task::{Context, Poll};
 use nanio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, oneshot};
 use nanio::time::{Duration, timeout};
 use std::sync::Arc;
@@ -180,6 +181,10 @@ pub fn run() -> Result<()> {
     single.spawn(notices())?.join()??;
     single.spawn(readers())?.join()??;
     single.spawn(disconnect())?.join()??;
+    single.spawn(oneshot_cancellation())?.join()??;
+    single.spawn(permit_queue())?.join()??;
+    single.spawn(permit_wakes())?.join()??;
+    single.spawn(stable_values())?.join()??;
     single.spawn(reservations())?.join()??;
     single.spawn(lock_queue())?.join()??;
     single.spawn(cooperation())?.join()??;
@@ -310,4 +315,128 @@ async fn broadcasts() -> Result<()> {
         require(parallel)?;
     }
     Ok(())
+}
+
+#[derive(Drop)]
+struct Polls<'a>(&'a mut usize);
+
+impl Future for Polls<'_> {
+    type Output = ();
+
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<()> {
+        *self.0 = self.0.saturating_add(1);
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+#[partial]
+async fn oneshot_cancellation() -> Result<()> {
+    let (sender, receiver) = oneshot::channel::<u8>();
+    require(matches!(select(receiver, async {}).await, Either::Right(())))?;
+    require(sender.is_closed())?;
+    drop(sender);
+    let (tx, rx) = oneshot::channel();
+    let next = spawn(async move {
+        yield_now().await?;
+        tx.send(7u8).map_err(|_| Error::Closed)
+    })?;
+    let mut count = 0usize;
+    require(matches!(select(Polls(&mut count), rx).await, Either::Right(Ok(7))))?;
+    require(count == 2)?;
+    next.await??;
+    let (producer, mut consumer) = oneshot::channel::<u8>();
+    require(consumer.try_recv() == Err(Error::WouldBlock))?;
+    require(producer.send(9).is_ok())?;
+    require(consumer.try_recv() == Ok(9))?;
+    require(consumer.try_recv() == Err(Error::Closed))
+}
+
+#[partial]
+async fn demand(gate: Arc<Semaphore>, count: usize) -> Result<()> {
+    let _held = gate.acquire_many(count).await?;
+    yield_now().await
+}
+
+#[partial]
+async fn permit_wakes() -> Result<()> {
+    let gate = Arc::new(Semaphore::new(128));
+    let mut held = Vec::new();
+    for _ in 0..128 { held.push(gate.try_acquire()?); }
+    let waiting = gate.clone();
+    let task = spawn(async move {
+        let mut count = 0usize;
+        match select(Polls(&mut count), waiting.acquire_many(128)).await {
+            Either::Right(permit) => drop(permit?),
+            Either::Left(()) => return Err(Error::InvalidData),
+        }
+        Ok(count)
+    })?;
+    yield_now().await?;
+    while let Some(permit) = held.pop() {
+        drop(permit);
+        yield_now().await?;
+    }
+    require(task.await?? == 2 && gate.available_permits() == 128)
+}
+
+#[partial]
+async fn permit_queue() -> Result<()> {
+    let gate = Arc::new(Semaphore::new(0));
+    let first = spawn(demand(gate.clone(), 3))?;
+    let second = spawn(demand(gate.clone(), 1))?;
+    let third = spawn(demand(gate.clone(), 2))?;
+    yield_now().await?;
+    gate.add_permits(2)?;
+    require(gate.available_permits() == 2)?;
+    require(matches!(gate.try_acquire(), Err(Error::WouldBlock)))?;
+    gate.add_permits(2)?;
+    require(gate.available_permits() == 0)?;
+    require(first.abort())?;
+    require(matches!(first.await, Err(Error::Cancelled)))?;
+    second.await??;
+    third.await??;
+    require(gate.available_permits() == 4)?;
+    let held = gate.try_acquire_many(4)?;
+    let large = spawn(demand(gate.clone(), 5))?;
+    let small = spawn(demand(gate.clone(), 2))?;
+    yield_now().await?;
+    drop(held);
+    require(gate.available_permits() == 4 && large.abort())?;
+    require(matches!(large.await, Err(Error::Cancelled)))?;
+    small.await??;
+    let all = gate.try_acquire_many(4)?;
+    let waiting = spawn(demand(gate.clone(), 3))?;
+    yield_now().await?;
+    drop(all);
+    require(gate.available_permits() == 1)?;
+    gate.close();
+    require(matches!(waiting.await?, Err(Error::Closed)))?;
+    require(gate.available_permits() == 4)
+}
+
+#[partial]
+async fn stable_values() -> Result<()> {
+    let mutex = Mutex::new([7u8; 16384]);
+    let base = {
+        let held = mutex.lock().await?;
+        std::ptr::from_ref(&*held).addr()
+    };
+    let again = mutex.try_lock()?;
+    require(std::ptr::from_ref(&*again).addr() == base)?;
+    drop(again);
+    let lock = RwLock::new([0u8; 16384]);
+    let start = {
+        let held = lock.read().await?;
+        std::ptr::from_ref(&*held).addr()
+    };
+    for i in 0..8u8 {
+        let mut writing = lock.write().await?;
+        require(std::ptr::from_ref(&*writing).addr() == start)?;
+        *writing.first_mut().ok_or(Error::InvalidData)? = i;
+    }
+    let first = lock.read().await?;
+    let other = lock.read().await?;
+    require(first.first() == Some(&7) && std::ptr::from_ref(&*other).addr() == start)
 }

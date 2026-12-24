@@ -1,0 +1,128 @@
+use super::{Size, consume};
+use nanio::{Either, Error, Result, join, select, spawn, yield_now};
+use nanio::net::TcpListener;
+use nanio::sync::{RwLock, Semaphore, mpsc, oneshot};
+use nanio::time::{Duration, sleep_ms, timeout};
+use std::sync::Arc;
+
+fn work(mut n: u64, rounds: usize) -> u64 {
+    for _ in 0..rounds {
+        n = n.rotate_left(7).wrapping_add(n).wrapping_add(1);
+    }
+    n
+}
+
+#[partial]
+async fn calculate(tx: mpsc::Sender<u64>, base: u64, iters: usize, rounds: usize) -> Result<()> {
+    for i in 0..iters {
+        tx.send(work(base.wrapping_add(i as u64), rounds)).await?;
+    }
+    Ok(())
+}
+
+#[partial]
+pub(super) async fn channel(size: Size, rounds: usize) -> Result<u64> {
+    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let (tx, rx) = mpsc::channel(64)?;
+    let reader = spawn(consume(rx, size.lanes.wrapping_mul(size.iters)))?;
+    let mut writers = Vec::with_capacity(size.lanes);
+    for id in 0..size.lanes {
+        let idle = listener.clone();
+        let sender = tx.clone();
+        let base = (id as u64).wrapping_mul(size.iters as u64).wrapping_add(1);
+        writers.push(spawn(async move {
+            match select(calculate(sender, base, size.iters, rounds), idle.accept()).await {
+                Either::Left(done) => done,
+                Either::Right(_) => Err(Error::InvalidData),
+            }
+        })?);
+    }
+    drop(tx);
+    for job in writers { job.await??; }
+    reader.await?
+}
+
+#[partial]
+async fn update(lock: Arc<RwLock<u64>>, iters: usize) -> Result<()> {
+    let mut seen = 0u64;
+    for i in 0..iters {
+        if i & 7 == 0 {
+            let mut guard = lock.write().await?;
+            *guard = guard.wrapping_add(1);
+        } else {
+            let value = *lock.read().await?;
+            if value < seen { return Err(Error::InvalidData); }
+            seen = value;
+        }
+    }
+    Ok(())
+}
+
+#[partial]
+pub(super) async fn rwlock(size: Size) -> Result<u64> {
+    let lock = Arc::new(RwLock::new(0u64));
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for _ in 0..size.lanes { jobs.push(spawn(update(lock.clone(), size.iters))?); }
+    for job in jobs { job.await??; }
+    let writes = *lock.read().await?;
+    if writes != (size.iters.saturating_add(7) >> 3).wrapping_mul(size.lanes) as u64 {
+        return Err(Error::InvalidData);
+    }
+    Ok(size.lanes.wrapping_mul(size.iters) as u64)
+}
+
+#[partial]
+pub(super) async fn semaphore(size: Size) -> Result<u64> {
+    let gate = Arc::new(Semaphore::new(4));
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for id in 0..size.lanes {
+        let shared = gate.clone();
+        jobs.push(spawn(async move {
+            for i in 0..size.iters {
+                let _guard = shared.acquire_many((id & 3).saturating_add(1)).await?;
+                if i & 31 == 0 { yield_now().await?; }
+            }
+            Ok::<(), Error>(())
+        })?);
+    }
+    for job in jobs { job.await??; }
+    if gate.available_permits() != 4 { return Err(Error::InvalidData); }
+    Ok(size.lanes.wrapping_mul(size.iters) as u64)
+}
+
+#[partial]
+async fn combine(case: &'static str, iters: usize) -> Result<u64> {
+    let mut count = 0u64;
+    for i in 0..iters {
+        match case {
+            "oneshot" => {
+                let (tx, rx) = oneshot::channel();
+                tx.send(i).map_err(|_| Error::Closed)?;
+                if rx.await? != i { return Err(Error::InvalidData); }
+            }
+            "select" => {
+                if !matches!(select(sleep_ms(60000), async move { i }).await, Either::Right(n) if n == i) {
+                    return Err(Error::InvalidData);
+                }
+            }
+            "join" => {
+                let (step, number) = join(yield_now(), async move { i }).await;
+                step?;
+                if number != i { return Err(Error::InvalidData); }
+            }
+            "timeout" => timeout(Duration::from_secs(60), yield_now()).await??,
+            _ => return Err(Error::InvalidInput),
+        }
+        count = count.wrapping_add(1);
+    }
+    Ok(count)
+}
+
+#[partial]
+pub(super) async fn combinations(case: &'static str, size: Size) -> Result<u64> {
+    let mut jobs = Vec::with_capacity(size.lanes);
+    for _ in 0..size.lanes { jobs.push(spawn(combine(case, size.iters))?); }
+    let mut total = 0u64;
+    for job in jobs { total = total.wrapping_add(job.await??); }
+    Ok(total)
+}

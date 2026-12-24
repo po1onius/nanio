@@ -1,0 +1,401 @@
+{
+  "revision": "b2dfb7a1d20ebbbdf77d9cb0d2b3fe621dd66e30",
+  "runtime_modified": true,
+  "source_sha256": "c7efb469ad540920ba020fd2aaf6fe06d2d1b864502342034b166cef2ddc7f9c",
+  "runner_sha256": "ef99b740dc9870b4193b88c8aea65b395e2bb9d0874aaf6377c983c7b8e18c5b",
+  "workload_sha256": "0e09d2fd7c6419ac5bcbf439a6f86c2bdfd49132098595c4425edaa26a428ca1",
+  "before_revision": "b2dfb7a1d20ebbbdf77d9cb0d2b3fe621dd66e30",
+  "started": "2026-12-24T06:39:59+00:00",
+  "kernel": "7.3.9",
+  "cpu": "AMD Ryzen 7 H 255 w/ Radeon 780M",
+  "governor": "powersave",
+  "server_cpus": [
+    6,
+    8,
+    10,
+    12,
+    14
+  ],
+  "client_cpus": [
+    0,
+    2,
+    4
+  ],
+  "cpu_siblings": [
+    [
+      0,
+      1
+    ],
+    [
+      2,
+      3
+    ],
+    [
+      4,
+      5
+    ],
+    [
+      6,
+      7
+    ],
+    [
+      8,
+      9
+    ],
+    [
+      10,
+      11
+    ],
+    [
+      12,
+      13
+    ],
+    [
+      14,
+      15
+    ]
+  ],
+  "workers": [
+    1,
+    4
+  ],
+  "rounds": 24,
+  "seed": 20261224,
+  "fs": "btrfs",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (built from a source tarball)",
+  "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05) (built from a source tarball)",
+  "tokio": "1.55.0",
+  "binaries": {
+    "nanio": {
+      "bytes": 699376,
+      "sha256": "bf501ee777434755329545d59817225207d6f5fcf3db8d90d3018a6f0544febd"
+    },
+    "tokio": {
+      "bytes": 848808,
+      "sha256": "14e452375dcaf8b8d3c4e2b959fdaadf1c36f8fc3a32665ecbd6a162ca43fec1"
+    },
+    "tokio-ring": {
+      "bytes": 963496,
+      "sha256": "035e5dd218003eca73aae2dcb40bd3b31205339563e41d2ecc467e84a33a11c9"
+    },
+    "before": {
+      "bytes": 711744,
+      "sha256": "77b05d7efe8c4d354357253522e296e38aa1e60f7e7a809f85dc81ef63b4d199"
+    },
+    "client": {
+      "bytes": 369480,
+      "sha256": "000d9f9a0ea51dc2d9ac5c1ed4a588f2cc5ba30c510a8ed41f0f658cd4d9de6d"
+    }
+  },
+  "report_core_usage": true,
+  "cases": [
+    {
+      "name": "spawn",
+      "kind": "spawn",
+      "lanes": 4096,
+      "iters": 64,
+      "warmup": 8,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "chain",
+      "kind": "chain",
+      "lanes": 1,
+      "iters": 32768,
+      "warmup": 4096,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "chain_long",
+      "kind": "chain",
+      "lanes": 1,
+      "iters": 524288,
+      "warmup": 32768,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "yield",
+      "kind": "yield",
+      "lanes": 128,
+      "iters": 4096,
+      "warmup": 512,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "mutex",
+      "kind": "mutex",
+      "lanes": 32,
+      "iters": 16384,
+      "warmup": 2048,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "mpsc",
+      "kind": "mpsc",
+      "lanes": 4,
+      "iters": 65536,
+      "warmup": 8192,
+      "size": 8,
+      "before": true
+    },
+    {
+      "name": "mpsc_work",
+      "kind": "mpsc_work",
+      "lanes": 4,
+      "iters": 16384,
+      "warmup": 2048,
+      "size": 8,
+      "before": true
+    },
+    {
+      "name": "mpsc_heavy",
+      "kind": "mpsc_heavy",
+      "lanes": 4,
+      "iters": 2048,
+      "warmup": 256,
+      "size": 8,
+      "before": true
+    },
+    {
+      "name": "rwlock",
+      "kind": "rwlock",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "semaphore",
+      "kind": "semaphore",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "oneshot",
+      "kind": "oneshot",
+      "lanes": 8,
+      "iters": 16384,
+      "warmup": 2048,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "select",
+      "kind": "select",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "join",
+      "kind": "join",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "timeout",
+      "kind": "timeout",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "pingpong",
+      "kind": "pingpong",
+      "lanes": 1,
+      "iters": 32768,
+      "warmup": 4096,
+      "size": 8,
+      "before": true
+    },
+    {
+      "name": "read4k",
+      "kind": "read",
+      "lanes": 1,
+      "iters": 32768,
+      "warmup": 2048,
+      "size": 4096,
+      "before": true
+    },
+    {
+      "name": "read64k",
+      "kind": "read",
+      "lanes": 1,
+      "iters": 4096,
+      "warmup": 512,
+      "size": 65536,
+      "before": true
+    },
+    {
+      "name": "read64k_x8",
+      "kind": "read",
+      "lanes": 8,
+      "iters": 2048,
+      "warmup": 256,
+      "size": 65536,
+      "before": true
+    },
+    {
+      "name": "read128k_x16",
+      "kind": "read",
+      "lanes": 16,
+      "iters": 256,
+      "warmup": 64,
+      "size": 131072,
+      "before": true
+    },
+    {
+      "name": "write64k",
+      "kind": "write",
+      "lanes": 1,
+      "iters": 512,
+      "warmup": 64,
+      "size": 65536,
+      "before": true
+    },
+    {
+      "name": "sleep1",
+      "kind": "timer",
+      "lanes": 1,
+      "iters": 256,
+      "warmup": 16,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "sleep64",
+      "kind": "timer",
+      "lanes": 64,
+      "iters": 128,
+      "warmup": 16,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "tcp64",
+      "kind": "tcp",
+      "lanes": 1,
+      "iters": 16384,
+      "warmup": 1024,
+      "size": 64,
+      "before": true
+    },
+    {
+      "name": "tcp64_x16",
+      "kind": "tcp",
+      "lanes": 16,
+      "iters": 4096,
+      "warmup": 256,
+      "size": 64,
+      "before": true
+    },
+    {
+      "name": "tcp4k_x32",
+      "kind": "tcp",
+      "lanes": 32,
+      "iters": 1024,
+      "warmup": 128,
+      "size": 4096,
+      "before": true
+    },
+    {
+      "name": "tcp64k_x8",
+      "kind": "tcp",
+      "lanes": 8,
+      "iters": 2048,
+      "warmup": 128,
+      "size": 65536,
+      "before": true
+    },
+    {
+      "name": "parked",
+      "kind": "parked",
+      "lanes": 50000,
+      "iters": 1,
+      "warmup": 1,
+      "size": 1,
+      "before": true
+    },
+    {
+      "name": "parked4k",
+      "kind": "parked",
+      "lanes": 8192,
+      "iters": 1,
+      "warmup": 1,
+      "size": 4096,
+      "before": true
+    }
+  ],
+  "cpu_cases": [
+    "spawn",
+    "chain",
+    "chain_long",
+    "yield",
+    "mutex",
+    "mpsc",
+    "mpsc_work",
+    "mpsc_heavy",
+    "rwlock",
+    "semaphore",
+    "oneshot",
+    "select",
+    "join",
+    "timeout",
+    "pingpong",
+    "sleep1",
+    "sleep64"
+  ],
+  "load_start": [
+    0.49658203125,
+    0.9052734375,
+    1.56005859375
+  ],
+  "toolchain": [
+    "/gnu/store/aqqirag3apna5z9sii1xzqziypsk9kq0-rattle-bin-2026.12.22/bin/rattle",
+    "/gnu/store/m7czyp7011zkgs03grzf1py1misplln0-liburing-2.15",
+    "cc (GCC) 14.3.0"
+  ],
+  "probe": {
+    "nanio": {
+      "input_reads": 0,
+      "io_uring_enter": 38
+    },
+    "tokio": {
+      "input_reads": 36,
+      "io_uring_enter": 0
+    },
+    "tokio-ring": {
+      "input_reads": 0,
+      "io_uring_enter": 38
+    },
+    "before": {
+      "input_reads": 0,
+      "io_uring_enter": 38
+    }
+  },
+  "finished": "2026-12-24T06:45:48+00:00",
+  "load_end": [
+    3.17138671875,
+    2.2431640625,
+    1.92529296875
+  ],
+  "cpu_rounds": 6,
+  "affinity_enabled": true,
+  "extras_finished": "2026-12-24T06:46:50+00:00"
+}
