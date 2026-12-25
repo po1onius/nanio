@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Grants ⦃this_target : ThisTarget⦄ where
+use Rattle.nanio.crate.needs as needs
+from Rattle.nanio.specs.Waiters use Batch, Queue, Sent
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl
+from native.List use lengths
+
+mod _ {S : Type 0} where
+  snoc : (mode : Bool) (q r t : Queue S) (wakes : List S) (s : S) →
+      Batch mode q r wakes → Sent mode r t s → Batch mode q t (wakes ++ (s ∷ []))
+  unfolding Batch
+  snoc mode q r t [] s eq sent = (t, rw eq sent, refl)
+  snoc mode q r t (x ∷ xs) s (p, start, rest) sent = (p, start, snoc mode p r t xs s rest sent)
+
+pub sync-waiters-impl-Waiters-broadcast-loop-self-init {𝓁} :
+    needs.sync-waiters-impl-Waiters-broadcast-loop-self-init-goal {𝓁}
+unfolding Batch
+sync-waiters-impl-Waiters-broadcast-loop-self-init k =
+    (grind, grind, refl, rw k.new-wakes.ensures.value refl)
+
+pub sync-waiters-impl-Waiters-broadcast-loop-self-preserved {𝓁} :
+    needs.sync-waiters-impl-Waiters-broadcast-loop-self-preserved-goal {𝓁}
+sync-waiters-impl-Waiters-broadcast-loop-self-preserved k =
+    let l = k.loop-self in
+    let msg = k.in-Some.field-0 in
+    let sent = k.assign.ensures.sent msg.0 msg.1 k.in-Some.is in
+    (grind lengths, grind lengths, grind, rw k.push.ensures.value
+        (snoc true k.args.self.old.line l.self.line k.borrow-assign.new.line l.wakes msg.1 l.invariant.3 sent))
+
+pub sync-semaphore-impl-State-distribute-returns-else-grant-clause-sent {𝓁} :
+    needs.sync-semaphore-impl-State-distribute-returns-else-grant-clause-sent-goal {𝓁}
+unfolding Batch
+sync-semaphore-impl-State-distribute-returns-else-grant-clause-sent k = grind
+
+pub sync-semaphore-impl-State-distribute-returns-then-not-has_waiting-clause-sent {𝓁} :
+    needs.sync-semaphore-impl-State-distribute-returns-then-not-has_waiting-clause-sent-goal {𝓁}
+unfolding Batch
+sync-semaphore-impl-State-distribute-returns-then-not-has_waiting-clause-sent k =
+    let granted = k.grant-first.ensures.sent _ k.in-Some.is in grind
+
+pub sync-semaphore-impl-State-distribute-loop-self-init {𝓁} :
+    needs.sync-semaphore-impl-State-distribute-loop-self-init-goal {𝓁}
+unfolding Batch
+sync-semaphore-impl-State-distribute-loop-self-init k =
+    (grind, grind, grind, rw k.new-rest.ensures.value
+        (k.borrow-grant.new.waiters.line, k.grant-first.ensures.sent _ k.in-Some.is, refl))
+
+pub sync-semaphore-impl-State-distribute-loop-self-preserved {𝓁} :
+    needs.sync-semaphore-impl-State-distribute-loop-self-preserved-goal {𝓁}
+sync-semaphore-impl-State-distribute-loop-self-preserved k =
+    let l = k.loop-self in
+    let msg = k.in-Some-grant.field-0 in
+    let sent = k.grant.ensures.sent msg k.in-Some-grant.is in
+    (grind, grind, grind lengths, rw k.push.ensures.value
+        (snoc false k.args.self.old.waiters.line l.self.waiters.line k.borrow-grant-2.new.waiters.line
+            (k.in-Some.field-0 ∷ l.rest) msg l.invariant.3 sent))

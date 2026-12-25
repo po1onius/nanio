@@ -44,7 +44,10 @@ impl File {
     }
 
     #[partial]
-    pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize>
+        ensures bounded { (n : ℕ) → result ≡ Ok n → n ≤ length buf.old }
+        canceled { buf.new ≡ buf.old }
+    {
         io::read(&self.fd, offset, buf, false, false).await
     }
 
@@ -55,7 +58,9 @@ impl File {
     }
 
     #[partial]
-    pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+    pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize>
+        ensures bounded { (n : ℕ) → result ≡ Ok n → n ≤ length data.now }
+    {
         io::write(&self.fd, offset, data, false, false).await
     }
 

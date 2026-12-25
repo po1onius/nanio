@@ -1,0 +1,22 @@
+mod Word {𝓁} where
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Threads.Atomic use definition_under
+from Rattle.core.specs.Threads.AtomicWord use AtomicInvariant, Kind, unsigned
+from Rattle.nanio.specs.Control use Legal
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Types use Concrete, Declarations
+from RattleOwnership.Formula {𝓁} use Definition, Formula
+from RattleOwnership.Formula.Binders use ftruth
+from std.Option use none
+
+instance abbrev pub word_kind : ⦃D : Declarations⦄ → Kind
+word_kind ⦃D⦄ = unsigned (unsigned_word D.target)
+
+abbrev pub legal : ℕ → Formula
+legal n = ftruth (Legal n)
+
+abbrev pub words : ⦃D : Declarations⦄ → AtomicInvariant {𝓁}
+words = record { each = legal; latest = none }
+
+abbrev pub control_word : ⦃D : Declarations⦄ (self : Concrete) → Definition
+control_word self = definition_under self λ _. words

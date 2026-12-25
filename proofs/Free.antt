@@ -1,0 +1,78 @@
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌<◌
+from Rattle.nanio.specs.Order use end
+from Rattle.nanio.specs.Free use Links, Stack
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some, none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, fun_ext, ◌∙◌, ◌≡◌
+
+pub empty : (f : Links) → Stack f end 0
+unfolding Stack
+empty _ = refl
+
+pub unique : (f : Links) (head n m : ℕ) → Stack f head n → Stack f head m → n ≡ m
+unfolding Stack
+unique _ _ zero zero _ _ = refl
+unique _ _ zero (suc _) e s = absurd (s.0 e)
+unique _ _ (suc _) zero s e = absurd (s.0 e)
+unique f head (suc n) (suc m) (_, (i, a, xs)) (_, (j, b, ys)) =
+    ap suc (unique f i n m xs (subst (λ x. Stack f x m) (some-injective j i (sym b ∙ a)) ys))
+
+pub missing : (f : Links) (i n : ℕ) → Stack f i n → f i ≡ none → (i ≡ end) × (n ≡ 0)
+unfolding Stack
+missing _ _ zero e _ = (e, refl)
+missing _ _ (suc _) (_, (j, h, _)) no_entry = absurd (none-ne-some j (sym no_entry ∙ h))
+
+copy_except : (f g : Links) (i n skip : ℕ) → Stack f i n →
+    ((j : ℕ) → j ≢ skip → g j ≡ f j) →
+    ((m : ℕ) → m < suc n → Stack f skip m → m ≡ 0) → Stack g i n
+unfolding Stack
+copy_except _ _ _ zero _ path _ _ = path
+copy_except f g i (suc n) skip path same absent =
+    let distinct : i ≢ skip = λ e.
+          let impossible = absent (suc n) omega (subst (λ x. Stack f x (suc n)) e path) in
+          absurd (omega only impossible) in
+    let (j, entry, tail) = path.1 in
+    (path.0, (j, same i distinct ∙ entry,
+        copy_except f g j n skip tail same (λ m lt. absent m (omega only lt))))
+
+pub push : (f g : Links) (i n k : ℕ) → Stack f i n → k ≢ end → f k ≡ none → g k ≡ some i →
+    ((j : ℕ) → j ≢ k → g j ≡ f j) → Stack g k (suc n)
+unfolding Stack
+push f g i n k path real vacant new same =
+    (real, (i, new, copy_except f g i n k path same (λ m _ p. (missing f k m p vacant).1)))
+
+pub pop : (f g : Links) (i n k : ℕ) → Stack f i n → i ≢ end → f i ≡ some k →
+    ((j : ℕ) → j ≢ i → g j ≡ f j) → (m : ℕ) × (n ≡ suc m) × Stack g k m
+unfolding Stack
+pop _ _ _ zero _ path real _ _ = absurd (real path)
+pop f g i (suc n) k path _ entry same =
+    let (j, at, tail) = path.1 in
+    (n, refl, copy_except f g k n i
+      (subst (λ x. Stack f x n) (some-injective j k (sym at ∙ entry)) tail) same
+      λ m lt p. absurd (omega only (lt, unique f i m (suc n) p path)))
+
+pub allocate : (f g : Links) (i j n m : ℕ) → Stack f i n →
+    (f i ≡ none → (j ≡ i) × (m ≡ n)) →
+    ((k : ℕ) → f i ≡ some k → (i ≢ end) × (j ≡ k) × (n ≡ m + 1)) →
+    ((x : ℕ) → x ≢ i → g x ≡ f x) → Stack g j m
+allocate f g i j n m path grew reused same = attempt (f i) refl
+  where
+    attempt : (value : Option ℕ) → f i ≡ value → Stack g j m
+    attempt none absent =
+        let clear = missing f i n path absent in
+        let sizes = grew absent in
+        rw (sizes.0 ∙ clear.0) (rw (sizes.1 ∙ clear.1) (empty g))
+    attempt (some k) old =
+        let args = reused k old in
+        let (left, count, valid) = pop f g i n k path args.0 old same in
+        rw args.1 (subst (Stack g k) (omega only (count, args.2)) valid)
+
+pub recycle : (f g : Links) (i j n m k : ℕ) → Stack f i n → k ≢ end →
+    f k ≡ none → g k ≡ some i → ((x : ℕ) → x ≢ k → g x ≡ f x) →
+    j ≡ k → m ≡ n + 1 → Stack g j m
+recycle f g i j n m k path real old new same head count =
+    rw head (subst (Stack g k) (omega only count) (push f g i n k path real old new same))
+
+pub same : (f g : Links) (i j n m : ℕ) → Stack f i n →
+    ((k : ℕ) → g k ≡ f k) → j ≡ i → m ≡ n → Stack g j m
+same f g i j n m initial eq start size = rw (fun_ext eq) (rw start (rw size initial))

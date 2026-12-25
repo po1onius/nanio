@@ -1,32 +1,155 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.nanio.crate.given use sync-mutex-MutexGuard-is_parametric-goal
-from Rattle.nanio.crate.given use sync-rwlock-RwLockWriteGuard-is_parametric-goal
-from Rattle.nanio.contracts use runtime-impl-Runtime-block_on-Generics
-from Rattle.nanio.crate.given use runtime-impl-Runtime-block_on-given
-from Rattle.nanio.specs use Active
-from native.List use length-map
-from Prim.Native.Nat use ◌-◌
-from Rattle.nanio.crate.given use driver-timers-impl-Registry-rise-given, driver-timers-impl-Registry-remove_timer-given
-pub sync-mutex-MutexGuard-is_parametric {𝓁} : sync-mutex-MutexGuard-is_parametric-goal {𝓁}
-sync-mutex-MutexGuard-is_parametric = grind length-map
-pub sync-rwlock-RwLockWriteGuard-is_parametric {𝓁} : sync-rwlock-RwLockWriteGuard-is_parametric-goal {𝓁}
-sync-rwlock-RwLockWriteGuard-is_parametric = grind length-map
 
-abbrev pub driver-timers-impl-Registry-rise {𝓁} : driver-timers-impl-Registry-rise-given {𝓁, _}
-driver-timers-impl-Registry-rise = record {
-  loop-index = λ _. Unit {0};
-  loop-index-measure = λ now. now.index;
+from Prim.Native.Nat use ◌-◌, ◌+◌, ◌≤◌
+from native.List use length-map, length
+from std.Bool use false, true
+from std.List use ◌∷◌
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use Poll
+from Rattle.std.contracts use sync-keyed_mutex-KeyedMutex-read-Hidden, sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden
+from Rattle.nanio.contracts use runtime-impl-Runtime-block_on-Generics, runtime-standard-impl-Runtime-block_on_std-Generics
+from Rattle.nanio.crate.given use
+    driver-registry-timers-rise-given,
+    driver-registry-timers-sink-given,
+    io-read-given,
+    io-write-given,
+    runtime-completion-impl-JoinHandle-T-P-2-join-given,
+    runtime-control-impl-Control-signal-given,
+    runtime-impl-Runtime-block_on-given,
+    runtime-standard-impl-Runtime-block_on_std-given,
+    runtime-impl-Runtime-lanes-given,
+    runtime-impl-Runtime-with_depth-given,
+    runtime-Scheduler-is_parametric-goal,
+    runtime-parking-Table-is_parametric-goal,
+    runtime-queue-impl-Queue-take_half-given,
+    sync-ledger-Exclusive-is_parametric-goal,
+    sync-mutex-State-is_parametric-goal,
+    sync-ledger-issue-given,
+    sync-ledger-new-given,
+    sync-ledger-repay-given,
+    sync-semaphore-impl-State-distribute-given,
+    sync-waiters-impl-Waiters-broadcast-given
+use Rattle.nanio.crate.proofs.ParkingModel
+from Rattle.nanio.specs use Active, Polling
+from Rattle.nanio.specs.Control use Legal
+from Rattle.nanio.specs.Heap use view, Up, Down
+from Rattle.nanio.specs.Lane use Moved, amount
+from Rattle.nanio.specs.Permits use balance, issue
+from Rattle.nanio.specs.Requests use Stable
+from Rattle.nanio.specs.Waiters use waiting, assigned, reserved, Batch
+
+pub sync-ledger-Exclusive-is_parametric {𝓁} : sync-ledger-Exclusive-is_parametric-goal {𝓁}
+sync-ledger-Exclusive-is_parametric = grind length-map
+
+pub sync-mutex-State-is_parametric {𝓁} : sync-mutex-State-is_parametric-goal {𝓁}
+sync-mutex-State-is_parametric = grind length-map
+
+pub runtime-Scheduler-is_parametric {𝓁} : runtime-Scheduler-is_parametric-goal {𝓁}
+runtime-Scheduler-is_parametric = grind length-map
+
+abbrev pub runtime-impl-Runtime-lanes {𝓁} : runtime-impl-Runtime-lanes-given {𝓁, _}
+runtime-impl-Runtime-lanes = record {
+  loop-lanes = λ now. length now.lanes ≤ now.workers;
+  loop-lanes-measure = λ now. now.workers - length now.lanes;
 }
 
-abbrev pub driver-timers-impl-Registry-remove_timer {𝓁} : driver-timers-impl-Registry-remove_timer-given {𝓁, _}
-driver-timers-impl-Registry-remove_timer = record {
-  loop-index = λ _. Unit {0};
-  loop-index-measure = λ now. 18446744073709551615 - now.index;
+abbrev pub runtime-impl-Runtime-with_depth {𝓁} : runtime-impl-Runtime-with_depth-given {𝓁, _}
+runtime-impl-Runtime-with_depth = record {
+  loop-runtime = λ now. length now.runtime.workers ≤ now.args.workers;
 }
 
 abbrev pub runtime-impl-Runtime-block_on {𝓁} : (generics : runtime-impl-Runtime-block_on-Generics {𝓁})
     → runtime-impl-Runtime-block_on-given {𝓁, _} generics
 runtime-impl-Runtime-block_on generics = record {
-  loop-task = λ now. Active generics.F-Future generics.F-Drop now.task;
+  loop-task = λ now. Active generics.F-Future generics.F-Drop now.task × Polling generics.F-Future now.args.future now.task;
 }
+
+abbrev pub runtime-standard-impl-Runtime-block_on_std {𝓁} :
+    (generics : runtime-standard-impl-Runtime-block_on_std-Generics {𝓁})
+    → runtime-standard-impl-Runtime-block_on_std-given {𝓁, _} generics
+runtime-standard-impl-Runtime-block_on_std generics = record {
+  loop-future = λ now.
+      generics.F-Future.reaches now.args.future now.args.future Poll.Pending →
+      generics.F-Future.reaches now.args.future now.future Poll.Pending;
+}
+
+abbrev pub sync-waiters-impl-Waiters-broadcast {𝓁} : sync-waiters-impl-Waiters-broadcast-given {𝓁, _}
+sync-waiters-impl-Waiters-broadcast = record {
+  loop-self = λ now.
+      (waiting now.self.old.line.slots + length now.wakes ≡ waiting now.args.self.old.line.slots)
+    × (assigned now.self.old.line.slots ≡ assigned now.args.self.old.line.slots + length now.wakes)
+    × (reserved now.self.old.line.slots ≡ reserved now.args.self.old.line.slots)
+    × Batch true now.args.self.old.line now.self.old.line now.wakes;
+  loop-self-measure = λ now. waiting now.self.line.slots;
+}
+
+abbrev pub sync-ledger-new {𝓁} : sync-ledger-new-given {𝓁}
+sync-ledger-new = record { new-ghosts = record { part = balance 0 } }
+
+abbrev pub sync-ledger-issue {𝓁} : sync-ledger-issue-given {𝓁}
+sync-ledger-issue = record { split-balance-ghosts = λ args. record { parts = issue args.count } }
+
+abbrev pub sync-ledger-repay {𝓁} : sync-ledger-repay-given {𝓁}
+sync-ledger-repay = record { exchange-ghosts = λ _. record { parts = issue 0 } }
+
+abbrev pub sync-semaphore-impl-State-distribute {𝓁} : sync-semaphore-impl-State-distribute-given {𝓁, _}
+sync-semaphore-impl-State-distribute = record {
+  loop-self = λ now. (now.self.old.issued ≡ now.args.self.old.issued)
+      × (now.self.old.available + now.self.old.reserved ≡ now.args.self.old.available + now.args.self.old.reserved)
+      × (waiting now.self.old.waiters.line.slots + length now.rest + 1 ≡ waiting now.args.self.old.waiters.line.slots)
+      × Batch false now.args.self.old.waiters.line now.self.old.waiters.line (now.first ∷ now.rest);
+  loop-self-measure = λ now. waiting now.self.waiters.line.slots;
+}
+
+abbrev pub runtime-control-impl-Control-signal {𝓁} : runtime-control-impl-Control-signal-given {𝓁, _}
+runtime-control-impl-Control-signal = record {
+  loop-found = λ now. Legal now.before;
+}
+
+pub runtime-parking-Table-is_parametric {𝓁} : runtime-parking-Table-is_parametric-goal {𝓁}
+runtime-parking-Table-is_parametric = ParkingModel.runtime-parking-Table-is_parametric
+
+abbrev pub runtime-queue-impl-Queue-take_half {𝓁} : runtime-queue-impl-Queue-take_half-given {𝓁, _}
+runtime-queue-impl-Queue-take_half = record {
+  loop-left = λ now.
+      (now.count ≡ amount (length now.args.from.old.ready))
+      × (now.left ≤ now.count)
+      × Moved now.args.from.old.ready now.args.self.old.ready now.from.old.ready now.self.old.ready (now.count - now.left);
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub driver-registry-timers-rise {𝓁} : driver-registry-timers-rise-given {𝓁, _}
+driver-registry-timers-rise = record {
+  loop-index = λ now.
+      Up (view now.heap.old now.requests.old.slots) now.index now.args.item
+      × (length now.heap.old ≡ length now.args.heap.old)
+      × (now.requests.old.pending ≡ now.args.requests.old.pending)
+      × Stable now.args.requests.old.slots now.requests.old.slots;
+  loop-index-measure = λ now. now.index;
+}
+
+abbrev pub driver-registry-timers-sink {𝓁} : driver-registry-timers-sink-given {𝓁, _}
+driver-registry-timers-sink = record {
+  loop-index = λ now.
+      Down (view now.heap.old now.requests.old.slots) now.index now.args.item
+      × (length now.heap.old ≡ length now.args.heap.old)
+      × (now.requests.old.pending ≡ now.args.requests.old.pending)
+      × Stable now.args.requests.old.slots now.requests.old.slots;
+  loop-index-measure = λ now. length now.heap - now.index;
+}
+
+abbrev pub runtime-completion-impl-JoinHandle-T-P-2-join {𝓁} :
+    ⦃read : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄ →
+    ⦃kept : sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden {𝓁}⦄ →
+    (g : _) → runtime-completion-impl-JoinHandle-T-P-2-join-given {𝓁, _} g
+runtime-completion-impl-JoinHandle-T-P-2-join g = record { loop-self = λ now. now.self ≡ now.args.self }
+abbrev pub io-read {𝓁} : io-read-given {𝓁, _}
+io-read = record {
+  loop-done = λ now. (now.done ≤ length now.args.buf.old)
+      × (now.exact ≡ false → now.done ≡ 0)
+      × (now.exact ≡ false → now.network ≡ false → now.buf.old ≡ now.args.buf.old);
+}
+
+abbrev pub io-write {𝓁} : io-write-given {𝓁, _}
+io-write = record { loop-done = λ now. now.done ≤ length now.args.buf.now }

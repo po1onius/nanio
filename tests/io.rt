@@ -19,6 +19,11 @@ async fn files() -> Result<()> {
     fs::write(path, &data).await?;
     require(fs::read(path).await? == data)?;
     let file = fs::File::open_read_write(path).await?;
+    let mut sample = [11u8; 4];
+    match crate::contracts::file_race(&file, &mut sample).await {
+        Either::Left(value) => require(value? == 4 && sample == [91; 4])?,
+        Either::Right(_) => require(sample == [11; 4])?,
+    }
     let mut tail = [0u8; 4];
     file.write_all_at(800000, b"abc").await?;
     file.sync_data().await?;

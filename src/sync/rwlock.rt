@@ -1,34 +1,47 @@
 use super::{Permit, Semaphore};
+use super::ledger::{Exclusive, Share};
 use crate::{Error, Result};
+use std::marker::Model;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, KeyedMutex};
 
 const READERS: usize = usize::MAX;
 
 #[derive(Drop)]
 enum Value<T> {
-    Exclusive(Box<T>),
+    Owned(Box<T>),
     Shared(Arc<Box<T>>),
-    Writing,
+}
+
+impl<T> Model for Value<T> {
+    ghost Value = { T };
+    ghost Owned = { λ v. v };
+    ghost Shared = { λ v. v };
 }
 
 #[derive(Drop)]
 pub struct RwLock<T> {
     gate: Semaphore,
-    value: Mutex<Value<T>>,
+    value: KeyedMutex<Exclusive<Value<T>>>,
 }
 
 struct WriteLease<'a, T: Drop> {
-    value: Option<Box<T>>,
+    value: Option<(Box<T>, Share)>,
     owner: &'a RwLock<T>,
-    _permit: Permit<'a>,
+    permit: Permit<'a>,
+    ghost writer: { (permit.count ≡ 2 ^ 64 - 1) × (permit.owner.now ≡ owner.now.gate) },
+    ghost issued: {
+        (v : _) (s : _) → value ≡ Some (v, s) →
+        (s.name ≡ owner.now.value.first.issued.name) × (s.part ≡ specs.permits.claim 1)
+    },
 }
 
 #[partial]
 #[derive(Drop)]
 pub struct RwLockReadGuard<'a, T: Drop> {
     value: Arc<Box<T>>,
-    _permit: Permit<'a>,
+    permit: Permit<'a>,
+    ghost reader: { permit.count ≡ 1 },
 }
 
 #[partial]
@@ -38,39 +51,78 @@ pub struct RwLockWriteGuard<'a, T: Drop> {
     ghost full: { elim lease.value [ Some _ ↦ ⊤ | None ↦ ⊥ ] },
 }
 
-impl<T: Drop> RwLock<T> {
-    pub fn new(value: T) -> RwLock<T> {
-        RwLock { gate: Semaphore::new(READERS), value: Mutex::new(Value::Exclusive(Box::new(value))) }
-    }
-
-    #[partial]
-    fn share<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockReadGuard<'a, T>> {
-        let mut state = self.value.lock();
-        let value = match std::mem::replace(&mut *state, Value::Writing) {
+impl<T: Drop> Value<T> {
+    fn share(slot: &mut Exclusive<Value<T>>) -> Result<Arc<Box<T>>>
+        ensures key { slot.new.issued.name ≡ slot.old.issued.name }
+        ensures kept { slot.new.value ≡ slot.old.value }
+        ensures value { (v : T) → result ≡ Ok v → slot.old.value ≡ Some v }
+    {
+        let (value, share) = slot.take().ok_or(Error::InvalidData)?;
+        let shared = match value {
             Value::Shared(value) => value,
-            Value::Exclusive(value) => Arc::new(value),
-            Value::Writing => return Err(Error::InvalidData),
+            Value::Owned(value) => Arc::new(value),
         };
-        *state = Value::Shared(value.clone());
-        Ok(RwLockReadGuard { value, _permit: permit })
+        slot.put(Value::Shared(shared.clone()), share);
+        Ok(shared)
     }
 
-    #[partial]
-    fn claim<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockWriteGuard<'a, T>> {
-        let mut state = self.value.lock();
-        let value = match std::mem::replace(&mut *state, Value::Writing) {
-            Value::Exclusive(value) => value,
+    fn claim(slot: &mut Exclusive<Value<T>>) -> Result<(Box<T>, Share)>
+        ensures key { slot.new.issued.name ≡ slot.old.issued.name }
+        ensures kept { (e : _) → result ≡ Err e → slot.new.value ≡ slot.old.value }
+        ensures issued {
+            (v : _) (s : _) → result ≡ Ok (v, s) →
+            (slot.old.value ≡ Some v) × (s.name ≡ slot.old.issued.name)
+            × (s.part ≡ specs.permits.claim 1) × (slot.new.value ≡ None)
+        }
+    {
+        let (value, share) = slot.take().ok_or(Error::InvalidData)?;
+        let value = match value {
+            Value::Owned(value) => value,
             Value::Shared(shared) => match Arc::try_unwrap(shared) {
                 Ok(value) => value,
                 Err(shared) => {
-                    *state = Value::Shared(shared);
+                    slot.put(Value::Shared(shared), share);
                     return Err(Error::InvalidData);
                 }
             },
-            Value::Writing => return Err(Error::InvalidData),
         };
+        Ok((value, share))
+    }
+}
+
+impl<T: Drop> RwLock<T> {
+    pub fn new(value: T) -> RwLock<T> {
+        let value = KeyedMutex::new(Exclusive::new(Value::Owned(Box::new(value))));
+        RwLock { gate: Semaphore::new(READERS), value }
+    }
+
+    #[partial]
+    fn share<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockReadGuard<'a, T>>
+        requires access { (permit.owner.now ≡ self.now.gate) × (permit.count ≡ 1) }
+    {
+        let value = self.value.with(|slot|
+            ensures { slot.new.issued.name ≡ slot.old.issued.name }
+        {
+            Value::share(slot)
+        })?;
+        Ok(RwLockReadGuard { value, permit })
+    }
+
+    #[partial]
+    fn claim<'a>(&'a self, permit: Permit<'a>) -> Result<RwLockWriteGuard<'a, T>>
+        requires access { (permit.owner.now ≡ self.now.gate) × (permit.count ≡ 2 ^ 64 - 1) }
+    {
+        let value = self.value.with(|slot|
+            ensures key { slot.new.issued.name ≡ slot.old.issued.name }
+            ensures issued {
+                (v : _) (s : _) → result ≡ Ok (v, s) →
+                (s.name ≡ slot.old.issued.name) × (s.part ≡ specs.permits.claim 1)
+            }
+        {
+            Value::claim(slot)
+        })?;
         Ok(RwLockWriteGuard {
-            lease: WriteLease { value: Some(value), owner: self, _permit: permit },
+            lease: WriteLease { value: Some(value), owner: self, permit },
         })
     }
 
@@ -98,14 +150,22 @@ impl<T: Drop> RwLock<T> {
 impl<T: Drop> Drop for WriteLease<'_, T> {
     #[partial]
     fn drop(&mut self) {
-        if let Some(value) = self.value.take() {
-            *self.owner.value.lock() = Value::Exclusive(value);
+        if let Some((value, share)) = self.value.take() {
+            self.owner.value.with(move |slot|
+                requires { (share.name ≡ slot.old.issued.name) × (share.part ≡ specs.permits.claim 1) }
+                ensures { slot.new.issued.name ≡ slot.old.issued.name }
+                ensures returned { (slot.old.value ≡ None) × (slot.new.value ≡ Some value) }
+            {
+                slot.put(Value::Owned(value), share);
+            });
         }
     }
 }
 
 impl<T: Drop> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
+
+    ghost deref_gives = { λ guard value. guard ≡ value };
 
     fn deref(&self) -> &T {
         &self.value
@@ -115,18 +175,28 @@ impl<T: Drop> Deref for RwLockReadGuard<'_, T> {
 impl<T: Drop> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
+    ghost deref_gives = { λ guard value. guard ≡ Some value };
+
     fn deref(&self) -> &T {
-        self.lease.value.as_ref().unwrap()
+        &self.lease.value.as_ref().unwrap().0
     }
 }
 
 impl<T: Drop> DerefMut for RwLockWriteGuard<'_, T> {
+    ghost deref_mut_gives = { λ guard value. guard ≡ Some value };
+    ghost writes_back = { λ _ value after. after ≡ Some value };
+
     fn deref_mut(&mut self) -> &mut T {
-        self.lease.value.as_mut().unwrap()
+        &mut self.lease.value.as_mut().unwrap().0
     }
 }
 
-impl<'a, T: Drop> std::marker::Model for RwLockWriteGuard<'a, T> {
+impl<'a, T: Drop> Model for RwLockReadGuard<'a, T> {
+    ghost Value = { T };
+    ghost RwLockReadGuard = { λ value _. value };
+}
+
+impl<'a, T: Drop> Model for RwLockWriteGuard<'a, T> {
     ghost Value = { Option T };
-    ghost RwLockWriteGuard = { λ lease. lease.value };
+    ghost RwLockWriteGuard = { λ lease. elim lease.value [ Some v ↦ Some v.0 | None ↦ None ] };
 }

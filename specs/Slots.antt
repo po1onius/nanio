@@ -1,0 +1,55 @@
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from std.Bool use cond
+from native.List use length, get_elem?, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some, none
+from std.Path use refl, ◌≡◌
+
+pub from native.List use get_elem? as at
+
+mod _ {A : Type 0} (cost : A → ℕ) where
+  abbrev pub total : List A → ℕ
+  total [] = 0
+  total (x ∷ xs) = cost x + total xs
+
+  pub pushed : (xs : List A) (x : A) → total (xs ++ [ x ]) ≡ total xs + cost x
+  pushed [] x = omega
+  pushed (y ∷ ys) x = omega only (pushed ys x)
+
+  pub changed : (xs : List A) (i : ℕ) (x y : A) → get_elem? xs i ≡ some x
+      → total (set xs i y) + cost x ≡ total xs + cost y
+  changed [] _ _ _ eq = absurd (grind only eq)
+  changed (_ ∷ _) zero _ _ eq = grind only eq
+  changed (_ ∷ xs) (suc i) x y eq = omega only (changed xs i x y eq)
+
+  pub bounded : ((x : A) → cost x ≤ 1) → (xs : List A) → total xs ≤ length xs
+  bounded _ [] = omega
+  bounded small (x ∷ xs) = omega only (small x, bounded small xs)
+
+mod _ {A : Type 0} where
+  pub overwrite : (xs : List A) (i j : ℕ) (x : A) → i < length xs
+      → get_elem? (set xs i x) j ≡ cond (eqb i j) (some x) (get_elem? xs j)
+  overwrite [] _ _ _ h = absurd (omega only h)
+  overwrite (_ ∷ _) zero zero _ _ = refl
+  overwrite (_ ∷ _) zero (suc _) _ _ = grind
+  overwrite (_ ∷ _) (suc _) zero _ _ = grind
+  overwrite (_ ∷ xs) (suc i) (suc j) x h = grind only (overwrite xs i j x (omega only h))
+
+  pub extend : (xs : List A) (i : ℕ) (x : A)
+      → get_elem? (xs ++ [ x ]) i ≡ cond (eqb (length xs) i) (some x) (get_elem? xs i)
+  extend [] zero _ = refl
+  extend [] (suc _) _ = grind
+  extend (_ ∷ _) zero _ = grind
+  extend (_ ∷ xs) (suc i) x = grind only (extend xs i x)
+
+pub absent : {T : Type 0} (xs : List T) (i : ℕ) → get_elem? xs i ≡ none → length xs ≤ i
+absent [] _ _ = omega
+absent (_ ∷ _) zero e = absurd (grind only e)
+absent (_ ∷ xs) (suc i) e = omega only (absent xs i e)
+
+pub covers : {T : Type 0} (cost : T → ℕ) (xs : List T) (i : ℕ) (x : T) →
+    get_elem? xs i ≡ some x → cost x ≤ total cost xs
+covers _ [] _ _ h = absurd (grind only h)
+covers _ (_ ∷ _) zero _ h = grind only h
+covers c (_ ∷ xs) (suc i) x h = omega only (covers c xs i x h)

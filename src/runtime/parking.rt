@@ -1,0 +1,112 @@
+use super::{EXTERNAL, Runnable};
+use std::marker::Model;
+
+const RETAIN: usize = 1024;
+
+enum Slot<R> {
+    Free(usize),
+    Waiting(R),
+}
+
+impl<R: Drop> Drop for Slot<R> {
+    fn drop(&mut self)
+        total_if { (run : R) → self ≡ inr run → R-Drop.drop-total_if this-call run }
+        panics_only_if { (run : R) × (self ≡ inr run) × R-Drop.drop-allows this-call run panic };
+}
+
+impl<R> Model for Slot<R> {
+    ghost Value = { ℕ ⊎ R };
+    ghost Free = { inl };
+    ghost Waiting = { inr };
+}
+
+#[partial]
+#[derive(Drop)]
+pub(super) struct Table<R> {
+    slots: Vec<Slot<R>>,
+    free: usize,
+    waiting: usize,
+    ghost counted: { waiting ≡ specs.parking.count slots },
+    ghost reusable: { specs.parking.Reusable slots free },
+}
+
+pub(super) type Parking = Table<Runnable>;
+
+impl Parking {
+    pub(super) fn new() -> Parking
+        ensures { (result.slots ≡ []) × (result.waiting ≡ 0) }
+    {
+        Table { slots: Vec::new(), free: EXTERNAL, waiting: 0 }
+    }
+
+    pub(super) fn len(&self) -> usize
+        ensures { result ≡ specs.parking.count self.now.slots }
+    {
+        self.waiting
+    }
+
+    #[inline]
+    pub(super) fn position(&self) -> usize
+        ensures next { result ≡ min self.now.free (length self.now.slots) }
+        ensures vacant { specs.parking.lookup self.now.slots result ≡ None }
+    {
+        self.free.min(self.slots.len())
+    }
+
+    pub(super) fn insert(&mut self, pos: usize, run: Runnable)
+        requires next { pos ≡ min self.old.free (length self.old.slots) }
+        requires limit { pos < 2 ^ 53 - 1 }
+        requires vacant { specs.parking.lookup self.old.slots pos ≡ None }
+        ensures occupant { specs.parking.lookup self.new.slots pos ≡ Some run }
+        ensures count { self.new.waiting ≡ self.old.waiting + 1 }
+        ensures untouched {
+            (i : ℕ) → i ≢ pos → specs.parking.lookup self.new.slots i ≡ specs.parking.lookup self.old.slots i
+        }
+    {
+        if let Some(slot) = self.slots.get_mut(pos) {
+            let Slot::Free(next) = std::mem::replace(slot, Slot::Waiting(run)) else { unreachable!(); };
+            self.free = next;
+        } else {
+            self.slots.push(Slot::Waiting(run));
+        }
+        self.waiting += 1;
+    }
+
+    pub(super) fn take(&mut self, pos: usize, id: u64) -> Option<Runnable>
+        ensures matched {
+            (task : _) → result ≡ Some task →
+            (specs.parking.lookup self.old.slots pos ≡ Some task) × (task.control.id ≡ id)
+                × (specs.parking.lookup self.new.slots pos ≡ None)
+        }
+        ensures found {
+            (task : _) → specs.parking.lookup self.old.slots pos ≡ Some task → task.control.id ≡ id → result ≡ Some task
+        }
+        ensures missed { result ≡ None → self.new ≡ self.old }
+        ensures count { self.new.waiting + elim result [ Some _ ↦ 1 | None ↦ 0 ] ≡ self.old.waiting }
+        ensures untouched {
+            (i : ℕ) → i ≢ pos → specs.parking.lookup self.new.slots i ≡ specs.parking.lookup self.old.slots i
+        }
+    {
+        let slot = self.slots.get_mut(pos)?;
+        match &*slot {
+            Slot::Waiting(run) if run.control.id == id => {}
+            _ => return None,
+        }
+        let Slot::Waiting(run) = std::mem::replace(slot, Slot::Free(self.free)) else { unreachable!(); };
+        self.waiting -= 1;
+        self.free = pos;
+        Some(run)
+    }
+
+    pub(super) fn compact(&mut self)
+        ensures count { self.new.waiting ≡ self.old.waiting }
+        ensures unchanged {
+            (i : ℕ) → specs.parking.lookup self.new.slots i ≡ specs.parking.lookup self.old.slots i
+        }
+    {
+        if self.waiting == 0 && self.slots.len() > RETAIN {
+            self.slots = Vec::new();
+            self.free = EXTERNAL;
+        }
+    }
+}

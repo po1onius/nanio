@@ -1,14 +1,45 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-from Rattle.nanio.crate.needs use impl-std-fmt-Display-for-Error-fmt-returns-goal
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Holes use set_same
+from Rattle.std.contracts use sync-keyed_mutex-KeyedMutex-read-Hidden, sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden
+from Rattle.nanio.crate.needs use
+    impl-std-fmt-Display-for-Error-fmt-returns-goal,
+    io-read-await-rc-canceled-goal,
+    sync-oneshot-impl-Future-for-Receiver-T-poll-returns-goal,
+    runtime-completion-impl-Future-for-JoinHandle-T-P-poll-returns-goal
+from Rattle.nanio.specs use polled
+from Rattle.nanio.specs.Parking use empty as unoccupied, fits as capacity
+from Rattle.nanio.specs.Slots use changed, pushed, overwrite, extend
+from Rattle.nanio.specs.Waiters use empty, fits
+from native.List use get_elem?-eq-none, take-append-drop, lengths
+
+pub mod Job
+pub mod Combinators
+pub mod Control
+pub mod Word
+pub mod Free
+pub mod Order
+pub mod Grants
+pub mod Permits
+pub mod ParkingModel
+pub mod Parking
+pub mod Lane
+pub mod Requests
+pub mod HeapIndex
+pub mod HeapOrder
+pub mod Timers
 
 pub from Rattle.nanio.crate.proofs.Job use
     job-impl-Job-new-by_hand, job-impl-Job-advance-by_hand, job-impl-Drop-for-Job-drop-by_hand
 
 pub from Rattle.nanio.crate.proofs.Combinators use
+    task-impl-Stored-F-advance-returns-clause-preserves,
+    task-impl-Future-for-Join-A-B-poll-returns-then-pending,
+    task-impl-Future-for-Join-A-B-poll-returns-then-pending-2,
     task-impl-Future-for-Join-A-B-poll-returns-in-Some,
+    task-impl-Future-for-Join-A-B-poll-returns,
     task-impl-Future-for-Select-A-B-poll-returns-in-Ready,
     task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2,
     time-impl-Future-for-Timeout-F-poll-returns-then-not-pending,
@@ -16,11 +47,124 @@ pub from Rattle.nanio.crate.proofs.Combinators use
     time-impl-Future-for-Timeout-F-poll-returns-in-Ready,
     time-impl-Future-for-Timeout-F-poll-returns
 
-pub mod Combinators
-pub mod Job
+pub from Rattle.nanio.crate.proofs.Control use
+    runtime-control-request-returns-clause-flags,
+    runtime-control-request-returns-clause-merged,
+    runtime-control-request-returns-clause-transition,
+    runtime-control-request-returns-clause-legal,
+    runtime-control-request-returns-clause-preserved
+
+pub from Rattle.nanio.crate.proofs.Word use
+    runtime-control-word-Word-threads-by_hand,
+    runtime-control-word-impl-Word-new-by_hand,
+    runtime-control-word-Word-impl-Drop-drop-by_hand,
+    runtime-control-word-impl-Word-read-by_hand,
+    runtime-control-word-impl-Word-reset-by_hand,
+    runtime-control-word-impl-Word-finish-by_hand,
+    runtime-control-word-impl-Word-replace-by_hand
+
+pub from Rattle.nanio.crate.proofs.Order use
+    sync-waiters-impl-Waiters-unregister-returns-clause-first,
+    sync-waiters-impl-Waiters-one-returns-in_err-wake-clause-granted,
+    sync-waiters-impl-Waiters-has_waiting-returns-clause-head,
+    sync-waiters-impl-Waiters-has_waiting-returns-clause-present,
+    sync-waiters-impl-Waiters-assign-returns-in_err-node-clause-exhausted,
+    sync-waiters-impl-Waiters-assign-returns-else-node-clause-exhausted,
+    sync-waiters-impl-Waiters-compact-returns-clause-untouched,
+    sync-waiters-impl-Waiters-new-invariant_of-result-2,
+    sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty,
+    sync-waiters-impl-Waiters-register_with-invariant_of-self-2,
+    sync-waiters-impl-Waiters-register_with-returns-clause-added,
+    sync-waiters-impl-Waiters-unregister-invariant_of-self-2,
+    sync-waiters-impl-Waiters-unregister-returns-clause-removed,
+    sync-waiters-impl-Waiters-compact-returns-clause-kept,
+    sync-waiters-impl-Waiters-assign-invariant_of-self-2,
+    sync-waiters-impl-Waiters-assign-returns-clause-sent
+
+pub from Rattle.nanio.crate.proofs.Grants use
+    sync-waiters-impl-Waiters-broadcast-loop-self-init,
+    sync-waiters-impl-Waiters-broadcast-loop-self-preserved,
+    sync-semaphore-impl-State-distribute-returns-else-grant-clause-sent,
+    sync-semaphore-impl-State-distribute-returns-then-not-has_waiting-clause-sent,
+    sync-semaphore-impl-State-distribute-loop-self-init,
+    sync-semaphore-impl-State-distribute-loop-self-preserved
+
+pub from Rattle.nanio.crate.proofs.Permits use
+    sync-ledger-issue-split-balance-requires-clause-laws,
+    sync-ledger-repay-exchange-requires-clause-laws
+
+pub from Rattle.nanio.crate.proofs.Parking use
+    runtime-parking-impl-Parking-new-invariant_of-result,
+    runtime-parking-impl-Parking-compact-invariant_of-self,
+    runtime-parking-impl-Parking-position-returns-clause-vacant,
+    runtime-parking-impl-Parking-insert-invariant_of-self,
+    runtime-parking-impl-Parking-take-invariant_of-self-2
+
+pub from Rattle.nanio.crate.proofs.Lane use
+    runtime-queue-impl-Queue-take_half-unreachable!abort-allowed,
+    runtime-queue-impl-Queue-take_half-loop-left-preserved
+
+pub from Rattle.nanio.crate.proofs.Requests use
+    driver-registry-requests-impl-Requests-new-invariant_of-result,
+    driver-registry-requests-impl-Requests-reserve-unreachable!abort-allowed,
+    driver-registry-requests-impl-Requests-reserve-prepare-requires-clause-credit,
+    driver-registry-requests-impl-Requests-reserve-invariant_of-self,
+    driver-registry-requests-impl-Requests-release-overflow_sub-cached-2,
+    driver-registry-requests-impl-Requests-release-invariant_of-self,
+    driver-registry-requests-impl-Requests-complete-overflow_sub-pending,
+    driver-registry-requests-impl-Requests-complete-returns-clause-pending,
+    driver-registry-requests-impl-Requests-submit-overflow_add-pending,
+    driver-registry-requests-impl-Requests-end_timer-overflow_sub-pending,
+    driver-registry-requests-impl-Requests-end_timer-returns-clause-pending,
+    driver-registry-requests-impl-Requests-start_timer-overflow_add-pending
+
+pub from Rattle.nanio.crate.proofs.Timers use
+    driver-registry-timers-rise-put-requires-clause-timer,
+    driver-registry-timers-rise-loop-index-preserved,
+    driver-registry-timers-rise-returns-clause-valid,
+    driver-registry-timers-sink-put-requires-clause-timer,
+    driver-registry-timers-sink-loop-index-preserved,
+    driver-registry-timers-sink-returns-clause-valid,
+    driver-registry-timers-insert-rise-requires-clause-up,
+    driver-registry-timers-remove-unreachable!abort-allowed,
+    driver-registry-timers-remove-read-requires-clause-within,
+    driver-registry-timers-remove-returns-then-index-len-clause-valid,
+    driver-registry-timers-remove-rise-requires-clause-up,
+    driver-registry-timers-remove-sink-requires-clause-down,
+    driver-registry-timers-first-returns-clause-registered,
+    driver-registry-timers-first-returns-clause-minimum,
+    driver-registry-timers-deadline-returns-clause-minimum,
+    driver-registry-timers-expire-returns-clause-due,
+    driver-registry-impl-Registry-new-invariant_of-result,
+    driver-registry-timers-insert-returns-clause-valid
+
+pub ruleset default_tactic = (auto, polled, unoccupied, capacity, changed, pushed, empty, fits, get_elem?-eq-none, overwrite, extend, set_same)
 
 pub impl-std-fmt-Display-for-Error-fmt-returns {𝓁} : impl-std-fmt-Display-for-Error-fmt-returns-goal {𝓁}
 impl-std-fmt-Display-for-Error-fmt-returns known =
     let wrote = known.pad.ensures.value in
     (wrote.0, λ stated plain ok.
         let result = wrote.1 stated plain ok in (result.0, (_, tt, result.1)))
+
+pub runtime-completion-impl-Future-for-JoinHandle-T-P-poll-returns {𝓁} :
+    ⦃read : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄ →
+    ⦃kept : sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden {𝓁}⦄ →
+    runtime-completion-impl-Future-for-JoinHandle-T-P-poll-returns-goal {𝓁}
+runtime-completion-impl-Future-for-JoinHandle-T-P-poll-returns g k = record {
+    advances = grind;
+    can_finish = λ output ready. (k.args.self.old, grind);
+    waits = grind;
+}
+
+pub io-read-await-rc-canceled {𝓁} : io-read-await-rc-canceled-goal {𝓁}
+io-read-await-rc-canceled k =
+    let waiting = k.await-rc.polled k.into_buffer.result (grind) in
+    grind (auto, take-append-drop, lengths)
+
+pub sync-oneshot-impl-Future-for-Receiver-T-poll-returns {𝓁} :
+    sync-oneshot-impl-Future-for-Receiver-T-poll-returns-goal {𝓁}
+sync-oneshot-impl-Future-for-Receiver-T-poll-returns g k = record {
+    advances = grind;
+    can_finish = λ output ready. (k.args.self.old, grind);
+    waits = grind;
+}

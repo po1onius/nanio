@@ -95,8 +95,24 @@ async fn nested() -> Result<u32> {
 }
 
 #[partial]
+async fn delayed(value: u32) -> u32
+    ensures { result ≡ value }
+{
+    let _ = Twice(false).await;
+    value
+}
+
+#[partial]
+fn standard_result(rt: &Runtime, value: u32) -> Result<u32>
+    ensures returned { (v : _) → result ≡ Ok v → v ≡ value }
+{
+    rt.block_on_std(delayed(value))
+}
+
+#[partial]
 fn run() -> Result<()> {
     let rt = Runtime::with_depth(2, 2)?;
+    if standard_result(&rt, 73)? != 73 { return Err(Error::InvalidData); }
     if rt.block_on_std(Twice(false))? != 42 { return Err(Error::InvalidData); }
     let number = std::rc::Rc::new(8u32);
     let root = rt.block_on_std(async move { number.saturating_add(Twice(false).await) })?;

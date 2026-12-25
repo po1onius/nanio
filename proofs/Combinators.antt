@@ -1,61 +1,73 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Combinators {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.nanio.crate.needs {𝓁} as needs
-from std.Path use refl
+from RattleGenerated.Prelude use Poll, inl, inr
+from std.Option use none, some, none-ne-some, some-injective, Option
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.nanio.specs use Completed, Polling, Canceled, Stopped
+from Rattle.core.contracts use future-Future-Members, ops-Drop-Members
 
-pub task-impl-Future-for-Select-A-B-poll-returns-in-Ready : needs.task-impl-Future-for-Select-A-B-poll-returns-in-Ready-goal
-task-impl-Future-for-Select-A-B-poll-returns-in-Ready g k =
-    let left = k.poll.ensures.ready _ k.in-Ready.is in
-    let right = k.cancel.ensures.value in
+present : {T : Type 0} (slot : Option T) → (slot ≡ none → ⊥) → (x : T) × slot ≡ some x
+present none absent = absurd (absent refl)
+present (some x) _ = (x, refl)
+
+not_ready : {T : Type 0} (x : T) → Poll.Pending ≡ Poll.Ready x → ⊥
+not_ready x eq = subst (λ p. elim p [ Poll.Pending ↦ Unit {0} | Poll.Ready _ ↦ ⊥ ]) eq tt
+
+pub task-impl-Stored-F-advance-returns-clause-preserves : needs.task-impl-Stored-F-advance-returns-clause-preserves-goal
+task-impl-Stored-F-advance-returns-clause-preserves g k start stored before =
+    let poll = k.poll.ensures in
+    elim k.after-match-poll.branch [
+      | inl done ↦
+        let v = done.in-Ready.field-0 in
+        let is_ready = done.in-Ready.is in
+        let (x, is_x) = present k.args.task.old (λ e. not_ready v (sym (poll.inactive e).0 ∙ is_ready)) in
+        let (s, origin, reached) = before.2 x is_x in
+        let result = poll.completed s (x, is_x, reached) v is_ready in
+        let absent = λ (y : g.F.Value) (e : k.args.task.new ≡ some y). none-ne-some y (sym (poll.ready v is_ready) ∙ e) in
+        (λ _ e. none-ne-some v (sym e ∙ done.put.ensures.saved),
+            λ y e. absurd (absent y e), λ y e. absurd (absent y e),
+            λ w h. (
+              λ t p. subst (λ a. Completed g.F-Future g.F-Drop a w)
+                (some-injective s t (sym origin ∙ p))
+                (subst (Completed g.F-Future g.F-Drop s)
+                    (some-injective v w (sym done.put.ensures.saved ∙ h)) result),
+              λ p. absurd (none-ne-some s (sym p ∙ origin))))
+      | inr wait ↦
+        let eq = wait.in-Pending.is in
+        let had = λ (y : g.F.Value) (e : k.args.task.new ≡ some y). present k.args.task.old
+            (λ h. none-ne-some y (sym (poll.inactive h).1 ∙ e)) in
+        rw wait.end-self (
+          λ h. before.0 (poll.suspended eq h),
+          λ y e. before.1 (had y e).0 (had y e).1,
+          λ y e.
+            let (x, is_x) = had y e in
+            let (s, origin, reached) = before.2 x is_x in
+            let (z, is_z, next) = poll.pending_at s (x, is_x, reached) eq in
+            (s, origin, subst (λ u. g.F-Future.reaches s u Poll.Pending)
+                (some-injective z y (sym is_z ∙ e)) next),
+          before.3)
+    ]
+
+pub task-impl-Future-for-Join-A-B-poll-returns-then-pending : needs.task-impl-Future-for-Join-A-B-poll-returns-then-pending-goal
+task-impl-Future-for-Join-A-B-poll-returns-then-pending g k =
     rw k.end-self (record {
-        advances = λ _ _. record { lower = (left, right) };
-        can_finish = λ _ _. (k.args.self.old, record { lower = (left, right) });
+        advances = λ start h. (
+            k.advance.ensures.active h.0, k.advance-2.ensures.active h.1,
+            k.advance.ensures.preserves _ _ h.2, k.advance-2.ensures.preserves _ _ h.3,
+            λ e _. k.pending.ensures.running k.if-pending.is e);
+        can_finish = λ x e. absurd (not_ready x e);
         waits = λ _ _. refl;
     })
 
-pub task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 : needs.task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2-goal
-task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 g k =
-    let left = k.cancel-in-Ready.ensures.value in
-    let right = k.poll-2.ensures.ready _ k.in-Ready-poll.is in
+pub task-impl-Future-for-Join-A-B-poll-returns-then-pending-2 : needs.task-impl-Future-for-Join-A-B-poll-returns-then-pending-2-goal
+task-impl-Future-for-Join-A-B-poll-returns-then-pending-2 g k =
     rw k.end-self (record {
-        advances = λ _ _. record { lower = (left, right) };
-        can_finish = λ _ _. (k.args.self.old, record { lower = (left, right) });
-        waits = λ _ _. refl;
-    })
-
-pub time-impl-Future-for-Timeout-F-poll-returns-then-not-pending : needs.time-impl-Future-for-Timeout-F-poll-returns-then-not-pending-goal
-time-impl-Future-for-Timeout-F-poll-returns-then-not-pending g k =
-    let done = k.pending.ensures.value k.if-not-pending.is in
-    rw k.end-self (record {
-        advances = λ _ _. record { lower = done };
-        can_finish = λ _ _. (k.args.self.old, record { lower = done });
-        waits = λ _ _. refl;
-    })
-
-pub time-impl-Future-for-Timeout-F-poll-returns-then-is_none : needs.time-impl-Future-for-Timeout-F-poll-returns-then-is_none-goal
-time-impl-Future-for-Timeout-F-poll-returns-then-is_none g k =
-    let done = k.cancel.ensures.value in
-    rw k.end-self (record {
-        advances = λ _ _. record { lower = done };
-        can_finish = λ _ _. (k.args.self.old, record { lower = done });
-        waits = λ _ _. refl;
-    })
-
-pub time-impl-Future-for-Timeout-F-poll-returns-in-Ready : needs.time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal
-time-impl-Future-for-Timeout-F-poll-returns-in-Ready g k =
-    let done = k.poll.ensures.ready _ k.in-Ready.is in
-    rw k.end-self (record {
-        advances = λ _ _. record { lower = done };
-        can_finish = λ _ _. (k.args.self.old, record { lower = done });
-        waits = λ _ _. refl;
-    })
-
-pub time-impl-Future-for-Timeout-F-poll-returns : needs.time-impl-Future-for-Timeout-F-poll-returns-goal
-time-impl-Future-for-Timeout-F-poll-returns g k =
-    let done = k.cancel-2.ensures.value in
-    rw k.end-self (record {
-        advances = λ _ _. record { lower = done };
-        can_finish = λ _ _. (k.args.self.old, record { lower = done });
+        advances = λ start h. (
+            k.advance.ensures.active h.0, k.advance-2.ensures.active h.1,
+            k.advance.ensures.preserves _ _ h.2, k.advance-2.ensures.preserves _ _ h.3,
+            λ _ e. k.pending-2.ensures.running k.if-pending-2.is e);
+        can_finish = λ x e. absurd (not_ready x e);
         waits = λ _ _. refl;
     })
 
@@ -63,8 +75,110 @@ pub task-impl-Future-for-Join-A-B-poll-returns-in-Some : needs.task-impl-Future-
 task-impl-Future-for-Join-A-B-poll-returns-in-Some g k =
     let left = k.pending.ensures.value k.if-pending.is in
     let right = k.pending-2.ensures.value k.if-pending-2.is in
+    let first = k.take.ensures.taken in
+    let second = k.take-2.ensures.taken in
+    let a = k.in-Some.field-0 in
+    let b = k.in-Some-2.field-0 in
     rw k.end-self (record {
-        advances = λ _ _. record { lower = (left, right) };
-        can_finish = λ _ _. (k.args.self.old, record { lower = (left, right) });
+        advances = λ start h.
+            let one = k.advance.ensures.preserves _ _ h.2 in
+            let two = k.advance-2.ensures.preserves _ _ h.3 in
+            (left, right, first.1, second.1, one.3 a (sym first.0 ∙ k.in-Some.is),
+              two.3 b (sym second.0 ∙ k.in-Some-2.is));
+        can_finish = λ _ _. (
+            record { left = none; right = none; first = record { output = some a }; second = record { output = some b } },
+            (left, right, first.1, second.1,
+            (λ x e. absurd (none-ne-some x e), λ _. refl),
+            (λ x e. absurd (none-ne-some x e), λ _. refl)));
+        waits = λ _ _. refl;
+    })
+
+pub task-impl-Future-for-Join-A-B-poll-returns : needs.task-impl-Future-for-Join-A-B-poll-returns-goal
+task-impl-Future-for-Join-A-B-poll-returns g k = record {
+    advances = λ start h. absurd (elim k.not-in-Some.branch [
+      | inl missing ↦ (k.advance.ensures.preserves _ _ h.2).0 (k.pending.ensures.value k.if-pending.is)
+            (sym k.take.ensures.taken.0 ∙ missing.in-None.is)
+      | inr missing ↦ (k.advance-2.ensures.preserves _ _ h.3).0 (k.pending-2.ensures.value k.if-pending-2.is)
+            (sym k.take-2.ensures.taken.0 ∙ missing.in-None-2.is)
+    ]);
+    can_finish = λ x e. absurd (not_ready x e);
+    waits = λ _ _. refl;
+}
+
+mod _ {F T : Type 0} (f : future-Future-Members {𝓁, 𝓁} F T) (d : ops-Drop-Members {𝓁, 𝓁} F) where
+  stopped : {origin current : Option F} (s : F) → origin ≡ some s → Polling f s current
+      → ((x : F) → current ≡ some x → d.dropped x) → Stopped f d origin
+  stopped s src (x, at, reached) dropped t found =
+      subst (Canceled f d) (some-injective s t (sym src ∙ found)) (x, reached, dropped x at)
+
+pub task-impl-Future-for-Select-A-B-poll-returns-in-Ready : needs.task-impl-Future-for-Select-A-B-poll-returns-in-Ready-goal
+task-impl-Future-for-Select-A-B-poll-returns-in-Ready g k =
+    let poll = k.poll.ensures in
+    let left = poll.ready _ k.in-Ready.is in
+    let right = k.cancel.ensures.done in
+    let (s, yielded) = poll.witness _ k.in-Ready.is in
+    rw k.end-self (record {
+        advances = λ _ h. (left, right,
+            ((h.2.0, h.2.1, poll.completed _ h.2.2 _ k.in-Ready.is),
+             stopped g.B-Future g.B-Drop _ h.3.1 h.3.2 k.cancel.ensures.discarded));
+        can_finish = λ _ _. (record { left = some s; right = none },
+            (left, right, ((s, refl, yielded), λ x e. absurd (none-ne-some x e))));
+        waits = λ _ _. refl;
+    })
+
+pub task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 : needs.task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2-goal
+task-impl-Future-for-Select-A-B-poll-returns-in-Ready-2 g k =
+    let poll = k.poll-2.ensures in
+    let left = k.cancel-in-Ready.ensures.done in
+    let right = poll.ready _ k.in-Ready-poll.is in
+    let (s, yielded) = poll.witness _ k.in-Ready-poll.is in
+    rw k.end-self (record {
+        advances = λ _ h. (left, right,
+            (stopped g.A-Future g.A-Drop h.2.0 h.2.1
+               (k.poll.ensures.pending_at _ h.2.2 k.in-Pending.is) k.cancel-in-Ready.ensures.discarded,
+             (h.3.0, h.3.1, poll.completed _ h.3.2 _ k.in-Ready-poll.is)));
+        can_finish = λ _ _. (record { left = none; right = some s },
+            (left, right, (λ x e. absurd (none-ne-some x e), (s, refl, yielded))));
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns-then-not-pending : needs.time-impl-Future-for-Timeout-F-poll-returns-then-not-pending-goal
+time-impl-Future-for-Timeout-F-poll-returns-then-not-pending g k =
+    let done = k.pending.ensures.value k.if-not-pending.is in
+    rw k.end-self (record {
+        advances = λ _ h. absurd (none-ne-some _ (sym done ∙ h.1.2.1));
+        can_finish = λ _ _. (record { future = none; delay = k.args.self.old.delay },
+            (done, λ x e. absurd (none-ne-some x e)));
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns-then-is_none : needs.time-impl-Future-for-Timeout-F-poll-returns-then-is_none-goal
+time-impl-Future-for-Timeout-F-poll-returns-then-is_none g k =
+    let done = k.cancel.ensures.done in
+    rw k.end-self (record {
+        advances = λ _ h. (done, stopped g.F-Future g.F-Drop _ h.1.1 h.1.2 k.cancel.ensures.discarded);
+        can_finish = λ _ _. (record { future = none; delay = k.args.self.old.delay },
+            (done, λ x e. absurd (none-ne-some x e)));
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns-in-Ready : needs.time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal
+time-impl-Future-for-Timeout-F-poll-returns-in-Ready g k =
+    let done = k.poll.ensures.ready _ k.in-Ready.is in
+    let (s, yielded) = k.poll.ensures.witness _ k.in-Ready.is in
+    rw k.end-self (record {
+        advances = λ _ h. (done, (h.1.0, h.1.1, k.poll.ensures.completed _ h.1.2 _ k.in-Ready.is));
+        can_finish = λ _ _. (record { future = some s; delay = k.args.self.old.delay }, (done, (s, refl, yielded)));
+        waits = λ _ _. refl;
+    })
+
+pub time-impl-Future-for-Timeout-F-poll-returns : needs.time-impl-Future-for-Timeout-F-poll-returns-goal
+time-impl-Future-for-Timeout-F-poll-returns g k =
+    let done = k.cancel-2.ensures.done in
+    rw k.end-self (record {
+        advances = λ _ h. (done, stopped g.F-Future g.F-Drop h.1.0 h.1.1
+            (k.poll.ensures.pending_at _ h.1.2 k.in-Pending.is) k.cancel-2.ensures.discarded);
+        can_finish = λ _ _. (record { future = none; delay = k.args.self.old.delay },
+            (done, λ x e. absurd (none-ne-some x e)));
         waits = λ _ _. refl;
     })

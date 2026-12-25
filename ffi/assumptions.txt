@@ -1,0 +1,91 @@
+this verdict is conditional: the program's MIR keeps `main`'s contract if these axioms hold
+
+axiom nanio::ffi::nio_log, of the symbol `nio_log`
+    // Its type is `fn(core::slice::RefSlice<'0, u8>, u64, i32) -> ()`.
+    #[never_panics]
+    pub safe fn nio_log(message: &[u8], id: u64, status: i32);
+
+axiom nanio::ffi::nio_ring, of the symbol `nio_ring`
+    // Its type is `fn(u32, &'0 mut usize) -> i32`.
+    #[never_panics]
+    safe fn nio_ring(depth: u32, out: &mut usize) -> i32;
+
+axiom nanio::ffi::nio_exit, of the symbol `nio_exit`
+    // Its type is `fn(usize) -> ()`.
+    #[never_panics]
+    safe fn nio_exit(handle: usize);
+
+axiom nanio::ffi::nio_wait, of the symbol `nio_wait`
+    // Its type is `fn(usize, u64) -> i32`.
+    #[never_panics]
+    safe fn nio_wait(handle: usize, timeout: u64) -> i32;
+
+axiom nanio::ffi::nio_interrupt, of the symbol `nio_interrupt`
+    // Its type is `fn(usize) -> i32`.
+    #[never_panics]
+    safe fn nio_interrupt(handle: usize) -> i32;
+
+axiom nanio::ffi::nio_peek, of the symbol `nio_peek`
+    // Its type is `fn(usize, &'0 mut u64, &'1 mut i32) -> bool`.
+    #[never_panics]
+    safe fn nio_peek(handle: usize, id: &mut u64, result: &mut i32) -> bool;
+
+axiom nanio::ffi::nio_cancel, of the symbol `nio_cancel`
+    // Its type is `fn(usize, u64, u64) -> i32`.
+    #[never_panics]
+    safe fn nio_cancel(handle: usize, id: u64, tag: u64) -> i32;
+
+axiom nanio::ffi::nio_submit, of the symbol `nio_submit`
+    // Its type is `fn(usize, u64, &'0 nanio::ffi::Request, core::slice::RefSlice<'1, u8>, usize, &'2 mut usize, &'3 mut i32) -> i32`.
+    // It relies on `#[repr(C)] struct nanio::ffi::Request { kind: nanio::ffi::Operation, fd: i32, offset: u64, flags: u32 }`.
+    // It relies on `#[repr(u32)] enum nanio::ffi::Operation { SLEEP = 1, OPEN = 2, READ = 3, WRITE = 4, SYNC = 5, UNLINK = 6, MKDIR = 7, RENAME = 8, CONNECT = 9, ACCEPT = 10, SEND = 12, SHUTDOWN = 13, READABLE = 14 }`.
+    #[never_panics]
+    safe fn nio_submit(handle: usize, id: u64, request: &Request, data: &[u8], capacity: usize, out: &mut usize, result: &mut i32) -> i32;
+
+axiom nanio::ffi::nio_copy, of the symbol `nio_copy`
+    // Its type is `fn(usize, i32, core::slice::MutSlice<'0, u8>) -> i32`.
+    #[never_panics]
+    safe fn nio_copy(packet: usize, result: i32, dest: &mut [u8]) -> i32;
+
+axiom nanio::ffi::nio_release, of the symbol `nio_release`
+    // Its type is `fn(usize, i32) -> ()`.
+    #[never_panics]
+    safe fn nio_release(packet: usize, unclaimed: i32);
+
+axiom nanio::ffi::nio_close, of the symbol `nio_close`
+    // Its type is `fn(i32) -> ()`.
+    #[never_panics]
+    pub safe fn nio_close(fd: i32);
+
+axiom nanio::ffi::nio_socket, of the symbol `nio_socket`
+    // Its type is `fn(core::slice::RefSlice<'0, u8>, u16, i32) -> i32`.
+    #[never_panics]
+    pub safe fn nio_socket(ip: &[u8], port: u16, backlog: i32) -> i32;
+
+axiom nanio::ffi::nio_port, of the symbol `nio_port`
+    // Its type is `fn(i32, bool) -> i32`.
+    #[never_panics]
+    pub safe fn nio_port(fd: i32, peer: bool) -> i32;
+
+axiom nanio::ffi::nio_try_recv, of the symbol `nio_try_recv`
+    // Its type is `fn(i32, core::slice::MutSlice<'0, u8>) -> i32`.
+    #[never_panics]
+    pub safe fn nio_try_recv(fd: i32, data: &mut [u8]) -> i32;
+
+axiom nanio::ffi::nio_try_send, of the symbol `nio_try_send`
+    // Its type is `fn(i32, core::slice::RefSlice<'0, u8>) -> i32`.
+    #[never_panics]
+    pub safe fn nio_try_send(fd: i32, data: &[u8]) -> i32;
+
+axiom nanio::ffi::nio_nodelay, of the symbol `nio_nodelay`
+    // Its type is `fn(i32, bool) -> i32`.
+    #[never_panics]
+    pub safe fn nio_nodelay(fd: i32, on: bool) -> i32;
+
+axiom nanio::ffi::nio_clock, of the symbol `nio_clock`
+    // Its type is `fn(&'0 mut u64) -> i32`.
+    #[never_panics]
+    pub safe fn nio_clock(ns: &mut u64) -> i32;
+
+Each also says that what it gives is valid at its type, and that it doesn't exit unless it is unconfined.
+No theorem covers the executable. It also trusts the backend, the link, libc and all other code in the image.

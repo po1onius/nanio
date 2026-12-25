@@ -7,11 +7,41 @@ from RattleGenerated.Prelude use Poll
 from RattleOwnership.References use MutValue
 from RattleDescriptions.Futures use Future, Drop, AsyncClauses, Promises, Cancels
 from std.Bool use false≢true
+from RattleChecker.Async.Citations use WasPolled
 from std.Option use Option, some
 from std.Path use ◌≡◌
-pub from Rattle.nanio.specs.Job use job
 
 pub mod Job
+pub mod Progress
+pub mod Control
+pub mod Word
+pub mod Slots
+pub mod Order
+pub mod Free
+pub mod Waiters
+pub mod Permits
+pub mod Parking
+pub mod Lane
+pub mod Requests
+pub mod Heap
+
+pub from Rattle.core.specs.Numbers.Int.Duration use nanos
+pub from Rattle.core.specs.Threads.Algebra.Halves use count
+pub from Rattle.nanio.specs.Job use job, done
+pub from Rattle.nanio.specs.Word use control_word
+pub from Rattle.nanio.specs.Progress use
+    Answer, Received, Polling, Completed, Canceled, Branch, Source, Running, Produced, Stopped
+
+pub use Rattle.nanio.specs.Control as control
+pub use Rattle.nanio.specs.Slots as slots
+pub use Rattle.nanio.specs.Order as order
+pub use Rattle.nanio.specs.Free as free
+pub use Rattle.nanio.specs.Waiters as waiters
+pub use Rattle.nanio.specs.Permits as permits
+pub use Rattle.nanio.specs.Parking as parking
+pub use Rattle.nanio.specs.Lane as lane
+pub use Rattle.nanio.specs.Requests as requests
+pub use Rattle.nanio.specs.Heap as heap
 
 mod _ {𝓁} {F T : Type 0} (f : future-Future-Members {𝓁, 𝓁} F T)
     (d : ops-Drop-Members {𝓁, 𝓁} F) where
@@ -27,7 +57,7 @@ mod _ {𝓁} {F T : Type 0} (f : future-Future-Members {𝓁, 𝓁} F T)
   abbrev pub Active : Option F → Type 𝓁
   Active slot = (value : F) → slot ≡ some value → Safe value
 
-pub ready {𝓁} : {F T C : Type 0}
+pub async_ready {𝓁} : {F T C : Type 0}
     {f : Future {𝓁} F C (Poll T)} {d : Drop {𝓁} F} {clauses : AsyncClauses {𝓁} T} {start : F}
     → Promises Poll.Pending f clauses (λ x. Poll.Ready x) start
     → Cancels Poll.Pending f clauses d start
@@ -35,7 +65,13 @@ pub ready {𝓁} : {F T C : Type 0}
     → f.reaches start start Poll.Pending
       × ((call : _) (it : MutValue F) (cx : _) → f.reaches start it.old Poll.Pending → f.poll-allows call it cx panic → ⊥)
       × ((call : _) (it : F) (state : Poll T) → f.reaches start it state → d.drop-allows call it panic → ⊥)
-ready promises cancels calm =
+async_ready promises cancels calm =
     (promises.can_poll,
       (λ call it cx r cause. calm call ((promises.polls call it cx r).1 panic false≢true cause)),
       λ call it state r cause. calm call ((cancels.drops call it state r).1 panic false≢true cause))
+
+pub polled {𝓁} : {F P : Type 0} {r : F → F → P → Type 𝓁} {pending result : P} {first now : F}
+    → WasPolled r pending first now result → r first first pending → r first now result
+polled {first = first} step = step first
+
+pub ruleset ready = (async_ready, polled)

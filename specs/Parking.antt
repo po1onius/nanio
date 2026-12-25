@@ -1,0 +1,34 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.nanio.specs.Free use Stack, Links
+from Rattle.nanio.specs.Slots use total, bounded
+from native.List use length, get_elem?
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+
+mod _ {T : Type 0} where
+  abbrev pub occupied : ℕ ⊎ T → ℕ
+  occupied (inl _) = 0
+  occupied (inr _) = 1
+
+  abbrev pub count : List (ℕ ⊎ T) → ℕ
+  count = total occupied
+
+  abbrev pub lookup : List (ℕ ⊎ T) → ℕ → Option T
+  lookup xs i = elim (get_elem? xs i) [ some (inr v) ↦ some v | _ ↦ none ]
+
+  abbrev pub holes : List (ℕ ⊎ T) → Links
+  holes xs i = elim (get_elem? xs i) [ some (inl n) ↦ some n | _ ↦ none ]
+
+  abbrev pub Reusable : List (ℕ ⊎ T) → ℕ → Type 0
+  Reusable xs i = Stack (holes xs) i (length xs - count xs)
+
+  pub fits : (xs : List (ℕ ⊎ T)) → count xs ≤ length xs
+  fits = bounded occupied (elim [ inl _ ↦ omega | inr _ ↦ omega ])
+
+  pub empty : (xs : List (ℕ ⊎ T)) (i : ℕ) → count xs ≡ 0 → lookup xs i ≡ none
+  empty [] _ _ = grind
+  empty (inr _ ∷ _) _ h = absurd (omega only h)
+  empty (inl _ ∷ _) zero _ = grind
+  empty (inl _ ∷ xs) (suc i) h = empty xs i (omega only h)

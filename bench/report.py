@@ -294,7 +294,10 @@ def report(directory, meta, cases, table):
     columns = {"nanio": "nanio", "tokio": "Tokio"}
     if before:
         columns = {"before": "原版", **columns}
-        lines.extend(["", f"原版为 nanio 的 Git 提交 `{before[:12]}`。当前工作区和原版使用相同的 Rattle 测试入口。三种实现逐轮交错，读取测试另加入 Tokio 实验性 io_uring 构建。"])
+        current = "当前工作区"
+        if meta.get("revision") and meta.get("runtime_modified") is False:
+            current = f"提交 `{meta['revision'][:12]}`"
+        lines.extend(["", f"原版为 nanio 的 Git 提交 `{before[:12]}`。{current}和原版使用相同的 Rattle 测试入口。三种实现逐轮交错，读取测试另加入 Tokio 实验性 io_uring 构建。"])
     if tasks:
         lines += ["", "## 端到端吞吐量", "",
                   "表中吞吐量为各轮中位数，越高越好。M 表示百万。比值先按轮次计算 nanio ÷ 常规 Tokio，再取中位数及四分位区间。TCP 按每秒完整往返次数或请求方向的 MiB/s 计算。", ""]

@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Parking ⦃this_target : ThisTarget⦄ where
+use Rattle.nanio.crate.needs as needs
+from Rattle.nanio.crate.proofs.Free use allocate, recycle, missing
+from Rattle.nanio.specs.Free use Stack
+from Rattle.nanio.specs.Parking use fits, count, empty, holes
+from Rattle.nanio.specs.Slots use changed, pushed, overwrite, extend
+from native.List use get_elem?-eq-none, lengths, length
+from Prim.Native.Nat use ◌-◌
+
+ruleset table = (lengths, get_elem?-eq-none, overwrite, extend)
+ruleset counts = (table, fits, empty, changed, pushed)
+
+pub runtime-parking-impl-Parking-new-invariant_of-result {𝓁} : needs.runtime-parking-impl-Parking-new-invariant_of-result-goal {𝓁}
+unfolding Stack
+runtime-parking-impl-Parking-new-invariant_of-result k = record {
+    counted = grind;
+    reusable = grind;
+}
+
+pub runtime-parking-impl-Parking-position-returns-clause-vacant {𝓁} : needs.runtime-parking-impl-Parking-position-returns-clause-vacant-goal {𝓁}
+runtime-parking-impl-Parking-position-returns-clause-vacant k =
+    let q = k.args.self.now in
+    let last = missing (holes q.slots) q.free (length q.slots - count q.slots) k.ranges.self-invariant.reusable in
+    grind table
+
+pub runtime-parking-impl-Parking-insert-invariant_of-self {𝓁} : needs.runtime-parking-impl-Parking-insert-invariant_of-self-goal {𝓁}
+runtime-parking-impl-Parking-insert-invariant_of-self k = record {
+    counted = grind counts;
+    reusable =
+      let q = k.args.self.old in
+      let xs = k.after-match-get_mut.self-slots in
+      allocate (holes q.slots) (holes xs) q.free k.after-match-get_mut.self-free
+          (length q.slots - count q.slots) (length xs - count xs)
+          k.ranges.self-invariant.reusable (λ absent. grind counts) (λ j present. grind counts)
+          (λ i different. grind table);
+}
+
+pub runtime-parking-impl-Parking-take-invariant_of-self-2 {𝓁} : needs.runtime-parking-impl-Parking-take-invariant_of-self-2-goal {𝓁}
+runtime-parking-impl-Parking-take-invariant_of-self-2 k = record {
+    counted = grind counts;
+    reusable =
+      let q = k.args.self.old in
+      let xs = k.borrow-deref_mut.new in
+      recycle (holes q.slots) (holes xs) q.free k.args.pos (length q.slots - count q.slots)
+          (length xs - count xs) k.args.pos k.ranges.self-invariant.reusable (grind table)
+          (grind table) (grind table) (λ i different. grind table) (grind) (grind counts);
+}
+
+pub runtime-parking-impl-Parking-compact-invariant_of-self {𝓁} : needs.runtime-parking-impl-Parking-compact-invariant_of-self-goal {𝓁}
+unfolding Stack
+runtime-parking-impl-Parking-compact-invariant_of-self k = record {
+    counted = grind;
+    reusable = grind;
+}

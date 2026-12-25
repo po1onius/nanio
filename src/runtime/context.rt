@@ -1,0 +1,298 @@
+use super::{Control, Core, EXTERNAL, Handle, ThreadPark};
+use super::control::TaskControl;
+use crate::driver::Driver;
+use crate::{Error, Result, ffi};
+use std::cell::Cell;
+use std::marker::Model;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
+
+const BUDGET: usize = 128;
+
+#[derive(Clone, Drop)]
+pub(super) enum Destination<H> {
+    Root(Arc<ThreadPark<H>>),
+    Task(Arc<TaskControl<H>>),
+}
+
+pub(super) type Target = Destination<Handle>;
+
+#[derive(Clone, Drop)]
+pub struct Event<H>(pub(super) Destination<H>);
+
+pub type Signal = Event<Handle>;
+
+impl<H> Model for Destination<H> {
+    ghost Value = { Bool × ℕ };
+    ghost Root = { λ root. (true, root.id) };
+    ghost Task = { λ task. (false, task.id) };
+}
+
+impl<H> Model for Event<H> {
+    ghost Value = { Bool × ℕ };
+    ghost Event = { λ target. target };
+}
+
+#[derive(Drop)]
+struct Local {
+    signal: Cell<Option<Signal>>,
+    worker: Cell<usize>,
+    handoff: Cell<Option<(usize, u64)>>,
+    spare: Cell<Option<Arc<Control>>>,
+    yielded: Cell<bool>,
+    budget: Cell<usize>,
+    issued: Cell<usize>,
+    driver: Cell<Weak<Driver>>,
+}
+
+std::thread_local! {
+    static CURRENT: Local = const { Local {
+        signal: Cell::new(None), worker: Cell::new(EXTERNAL), handoff: Cell::new(None),
+        spare: Cell::new(None), yielded: Cell::new(false),
+        budget: Cell::new(0), issued: Cell::new(EXTERNAL), driver: Cell::new(Weak::new()),
+    } };
+}
+
+#[partial]
+pub fn current() -> Result<Signal> {
+    let signal = CURRENT.try_with(|local| {
+        let signal = local.signal.replace(None);
+        let copy = signal.clone();
+        local.signal.set(signal);
+        copy
+    });
+    match signal {
+        Ok(Some(signal)) => Ok(signal),
+        _ => Err(Error::OutsideRuntime),
+    }
+}
+
+#[partial]
+pub(super) fn local_worker(core: &Weak<Core>) -> usize {
+    CURRENT.try_with(|local| {
+        let signal = local.signal.replace(None);
+        let index = match &signal {
+            Some(active) if core.ptr_eq(&active.handle_ref().core) => local.worker.get(),
+            _ => EXTERNAL,
+        };
+        local.signal.set(signal);
+        index
+    }).unwrap_or(EXTERNAL)
+}
+
+#[partial]
+pub(super) fn defer(slot: usize, id: u64) -> bool {
+    CURRENT.try_with(|local| {
+        if local.handoff.get().is_some() { return false; }
+        local.handoff.set(Some((slot, id)));
+        true
+    }).unwrap_or(false)
+}
+
+#[partial]
+pub(super) fn set_driver(value: Weak<Driver>) {
+    let _ = CURRENT.try_with(|local| local.driver.set(value));
+}
+
+#[partial]
+pub(super) fn enter(signal: Option<Signal>, worker: usize) {
+    let _ = CURRENT.try_with(|local| {
+        local.worker.set(worker);
+        local.issued.set(if signal.is_some() { 0 } else { EXTERNAL });
+        local.budget.set(if signal.is_some() { BUDGET } else { 0 });
+        local.yielded.set(false);
+        local.signal.set(signal);
+    });
+}
+
+#[inline]
+#[partial]
+pub(crate) fn cooperate() -> bool {
+    CURRENT.try_with(|local| {
+        let left = local.budget.get();
+        if left != 0 {
+            local.budget.set(left - 1);
+            return true;
+        }
+        let signal = local.signal.replace(None);
+        let active = signal.is_some();
+        local.signal.set(signal);
+        if active {
+            local.budget.set(BUDGET);
+            local.yielded.set(true);
+        }
+        !active
+    }).unwrap_or(true)
+}
+
+#[partial]
+pub(super) fn replenish() -> bool {
+    CURRENT.try_with(|local| {
+        local.budget.set(BUDGET);
+        local.issued.set(0);
+        local.yielded.replace(false)
+    }).unwrap_or(false)
+}
+
+#[partial]
+pub(super) fn placement(owner: &Weak<Core>, id: u64, lanes: usize) -> usize
+    requires bounds { (0 < lanes) × (lanes ≤ 256) }
+    ensures valid { result < lanes }
+{
+    if lanes == 1 { return 0; }
+    let issued = CURRENT.try_with(|local| {
+        let issued = local.issued.get();
+        local.issued.set(issued.saturating_add(1));
+        issued
+    }).unwrap_or(EXTERNAL);
+    if issued < lanes * 2 {
+        let here = local_worker(owner);
+        if here < lanes {
+            return (here + issued) % lanes;
+        }
+    }
+    let stripe = if issued == EXTERNAL || issued < lanes * 2 {
+        id
+    } else if issued < lanes * 32 {
+        id >> 3
+    } else if issued < lanes * 128 {
+        id >> 5
+    } else {
+        id >> 7
+    };
+    (stripe as usize) % lanes
+}
+
+impl Signal {
+    fn handle_ref(&self) -> &Handle {
+        match &self.0 {
+            Target::Root(root) => &root.handle,
+            Target::Task(task) => &task.handle,
+        }
+    }
+
+    pub fn id(&self) -> u64
+        ensures { result ≡ self.now.1 }
+    {
+        match &self.0 {
+            Target::Root(root) => root.id,
+            Target::Task(task) => task.id,
+        }
+    }
+
+    #[partial]
+    pub fn wake(&self) {
+        self.notify(true);
+    }
+
+    #[partial]
+    pub(crate) fn wake_home(&self) {
+        self.notify(false);
+    }
+
+    #[partial]
+    fn notify(&self, local: bool) {
+        match &self.0 {
+            Target::Root(root) => root.wake(),
+            Target::Task(task) => { task.wake(local); }
+        }
+    }
+
+    #[partial]
+    pub(crate) fn driver(&self) -> Result<Arc<Driver>> {
+        let driver = CURRENT.try_with(|local| {
+            let driver = local.driver.replace(Weak::new());
+            let value = driver.upgrade();
+            local.driver.set(driver);
+            value
+        });
+        if let Ok(Some(driver)) = driver { return Ok(driver); }
+        let owner = &self.handle_ref().core;
+        let core = owner.upgrade().ok_or(Error::Closed)?;
+        let driver = core.io_driver(local_worker(owner))?;
+        set_driver(Arc::downgrade(&driver));
+        Ok(driver)
+    }
+
+    pub fn handle(&self) -> Handle {
+        self.handle_ref().clone()
+    }
+}
+
+#[derive(Drop)]
+pub struct Yield(bool);
+
+pub fn yield_now() -> Yield {
+    Yield(false)
+}
+
+impl Future for Yield {
+    type Output = Result<()>;
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if self.0 { return Poll::Ready(Ok(())); }
+        let local = CURRENT.try_with(|local| {
+            if local.worker.get() == EXTERNAL { return false; }
+            local.yielded.set(true);
+            true
+        }).unwrap_or(false);
+        if !local {
+            match current() {
+                Ok(signal) => signal.wake(),
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        self.0 = true;
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+#[partial]
+pub(super) fn current_handle() -> Result<Handle> {
+    let handle = CURRENT.try_with(|local| {
+        let signal = local.signal.replace(None);
+        let handle = signal.as_ref().map(|active| active.handle());
+        local.signal.set(signal);
+        handle
+    });
+    let Ok(Some(handle)) = handle else { return Err(Error::OutsideRuntime); };
+    Ok(handle)
+}
+
+#[partial]
+pub(super) fn spare() -> Option<Arc<Control>> {
+    CURRENT.try_with(|local| local.spare.take()).unwrap_or(None)
+}
+
+#[partial]
+pub(super) fn recycle(control: Arc<Control>) {
+    let _ = CURRENT.try_with(|local| local.spare.set(Some(control)));
+}
+
+#[partial]
+pub(super) fn handoff() -> Option<(usize, u64)> {
+    CURRENT.try_with(|local| local.handoff.take()).unwrap_or(None)
+}
+
+#[partial]
+pub(super) fn leave(id: u64) -> Option<(Arc<Control>, bool)>
+    ensures identity { (pair : _) → result ≡ Some pair → pair.0.id ≡ id }
+{
+    let Ok((Some(Event(Target::Task(control))), yielded)) = CURRENT.try_with(|local| {
+        local.worker.set(EXTERNAL);
+        local.issued.set(EXTERNAL);
+        local.budget.set(0);
+        (local.signal.take(), local.yielded.get())
+    }) else {
+        ffi::nio_log("工作线程丢失任务上下文".as_bytes(), id, 0);
+        return None;
+    };
+    if control.id != id {
+        ffi::nio_log("工作线程取回了其他任务的控制块".as_bytes(), id, 0);
+        return None;
+    }
+    Some((control, yielded))
+}

@@ -66,8 +66,38 @@ unsafe extern "C" {
     pub safe fn nio_clock(ns: &mut u64) -> i32;
 }
 
+pub enum Submission {
+    Waiting,
+    Immediate(i32),
+    Rejected(i32),
+}
+
+impl std::marker::Model for Submission {
+    ghost Value = { specs.requests.Submission };
+    ghost Waiting = { specs.requests.sent };
+    ghost Immediate = { specs.requests.immediate };
+    ghost Rejected = { specs.requests.rejected_code };
+}
+
+impl Submission {
+    fn classify(code: i32, value: i32) -> Submission
+        ensures rejected { code <ℤ pos 0 → result ≡ specs.requests.rejected_code code }
+        ensures complete { code ≡ pos 1 → result ≡ specs.requests.immediate value }
+        ensures queued { pos 0 ≤ℤ code → code ≢ pos 1 → result ≡ specs.requests.sent }
+    {
+        if code < 0 { return Submission::Rejected(code); }
+        if code == 1 { return Submission::Immediate(value); }
+        Submission::Waiting
+    }
+}
+
 pub struct Ring(usize);
 pub struct Packet(usize);
+
+impl std::marker::Model for Packet {
+    ghost Value = { ℕ };
+    ghost Packet = { λ handle. handle };
+}
 
 impl Ring {
     #[partial]
@@ -107,9 +137,13 @@ impl Ring {
     }
 
     #[partial]
-    pub fn submit(&self, id: u64, request: &Request, input: &[u8], capacity: usize,
-        packet: &mut Packet, result: &mut i32) -> i32 {
-        nio_submit(self.0, id, request, input, capacity, &mut packet.0, result)
+    pub fn issue(&self, id: u64, request: &Request, input: &[u8], capacity: usize,
+        packet: &mut Packet) -> Submission
+        requires valid { (2 ^ 32 ≤ id) × (id < 2 ^ 63) }
+    {
+        let mut value = 0;
+        let code = nio_submit(self.0, id, request, input, capacity, &mut packet.0, &mut value);
+        Submission::classify(code, value)
     }
 }
 
@@ -121,12 +155,16 @@ impl Drop for Ring {
 }
 
 impl Packet {
-    pub fn new() -> Packet {
+    pub fn new() -> Packet
+        ensures { result ≡ 0 }
+    {
         Packet(0)
     }
 
     #[partial]
-    pub fn release(&mut self, fd: i32) {
+    pub fn release(&mut self, fd: i32)
+        ensures { self.new ≡ 0 }
+    {
         let handle = std::mem::replace(&mut self.0, 0);
         if handle != 0 { nio_release(handle, fd); }
     }

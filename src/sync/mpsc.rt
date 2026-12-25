@@ -1,4 +1,5 @@
-use super::{Waiters, wake, wake_all};
+use super::{Ticket, Waiters, Wake};
+use super::waiters::Drained;
 use crate::{Error, Result, Signal, current};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -8,15 +9,24 @@ use std::task::{Context, Poll};
 struct State<T> {
     values: VecDeque<T>,
     capacity: usize,
-    senders: usize,
     reserved: usize,
     closed: bool,
     writers: Waiters,
     reader: Option<Signal>,
+    ghost bounded: { length values + reserved ≤ capacity },
+    ghost held: { reserved ≡ specs.waiters.assigned writers.line.slots },
+    ghost full: { 0 < specs.waiters.waiting writers.line.slots → length values + reserved ≡ capacity },
+    ghost quiet: { closed ≡ true → (reserved ≡ 0) × (specs.waiters.waiting writers.line.slots ≡ 0) },
 }
 
-pub struct Sender<T: Drop> {
+struct Producers<T: Drop> {
     state: Arc<Mutex<State<T>>>,
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct Sender<T: Drop> {
+    producers: Arc<Producers<T>>,
 }
 
 pub struct Receiver<T: Drop> {
@@ -29,107 +39,194 @@ pub fn channel<T: Drop>(capacity: usize) -> Result<(Sender<T>, Receiver<T>)> {
     let state = Arc::new(Mutex::new(State {
         values: VecDeque::new(),
         capacity,
-        senders: 1,
         reserved: 0,
         closed: false,
         writers: Waiters::new(),
         reader: None,
     }));
-    Ok((Sender { state: state.clone() }, Receiver { state }))
+    let producers = Arc::new(Producers { state: state.clone() });
+    Ok((Sender { producers }, Receiver { state }))
 }
 
 impl<T: Drop> Clone for Sender<T> {
-    #[partial]
     fn clone(&self) -> Sender<T> {
-        let mut state = self.state.lock();
-        state.senders = state.senders.saturating_add(1);
-        Sender { state: self.state.clone() }
+        Sender { producers: self.producers.clone() }
     }
 }
 
-impl<T: Drop> Drop for Sender<T> {
+impl<T: Drop> Drop for Producers<T> {
     #[partial]
     fn drop(&mut self) {
-        let mut state = self.state.lock();
-        state.senders = state.senders.saturating_sub(1);
-        if state.senders == 0 {
-            let reader = state.reader.take();
-            drop(state);
-            wake(reader);
-        }
+        disconnect(&self.state);
     }
+}
+
+#[partial]
+fn disconnect<T: Drop>(shared: &Mutex<State<T>>) {
+    let (writers, reader) = shared.lock().close();
+    reader.send();
+    writers.wake_all();
 }
 
 impl<T: Drop> State<T> {
-    fn available(&self) -> bool {
-        self.values.len() < self.capacity.saturating_sub(self.reserved)
+    fn available(&self) -> bool
+        ensures { result ≡ ltb (length self.now.values + self.now.reserved) self.now.capacity }
+    {
+        self.values.len() < self.capacity - self.reserved
     }
 
-    fn next_writer(&mut self) -> Option<Signal> {
-        if !self.writers.has_waiting() || !self.available() { return None; }
-        let signal = self.writers.assign(true)?;
-        self.reserved = self.reserved.saturating_add(1);
-        Some(signal)
-    }
-
-    fn release(&mut self, ticket: &mut Option<usize>) {
-        if self.writers.unregister(ticket).is_some() {
-            self.reserved = self.reserved.saturating_sub(1);
+    fn handoff(writers: &mut Waiters, reserved: &mut usize) -> Wake
+        requires room { reserved.old < 2 ^ 64 - 1 }
+        requires held { reserved.old ≡ specs.waiters.assigned writers.old.line.slots }
+        ensures held { reserved.new ≡ specs.waiters.assigned writers.new.line.slots }
+        ensures granted {
+            (n : ℕ) (s : _) → specs.waiters.request writers.old.line writers.old.line.first ≡ Some (n, s) →
+            (result ≡ Some s) × (specs.waiters.award writers.new.line.slots writers.old.line.first ≡ Some (Some n))
         }
+        ensures reserved { reserved.new ≡ reserved.old + elim result [ Some _ ↦ 1 | None ↦ 0 ] }
+        ensures waiting {
+            specs.waiters.waiting writers.new.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+                ≡ specs.waiters.waiting writers.old.line.slots
+        }
+        ensures idle { result ≡ None → specs.waiters.waiting writers.old.line.slots ≡ 0 }
+    {
+        if !writers.has_waiting() { return Wake(None); }
+        let Some(signal) = writers.one() else { unreachable!(); };
+        *reserved += 1;
+        Wake(Some(signal))
     }
 
-    fn ended(&self) -> bool {
-        self.closed || self.senders == 0
+    fn cancel(&mut self, ticket: &mut Ticket) -> Wake
+        ensures buffered { self.new.values ≡ self.old.values }
+        ensures cleared { ticket.new ≡ specs.order.end }
+        ensures reserved {
+            self.new.reserved + elim (specs.waiters.award self.old.writers.line.slots ticket.old) [ Some _ ↦ 1 | None ↦ 0 ]
+                ≡ self.old.reserved + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+        }
+        ensures successor {
+            (n : ℕ) (s : _) → specs.waiters.award self.old.writers.line.slots ticket.old ≢ None →
+            specs.waiters.request self.old.writers.line self.old.writers.line.first ≡ Some (n, s) →
+            (result ≡ Some s) × (specs.waiters.award self.new.writers.line.slots self.old.writers.line.first ≡ Some (Some n))
+        }
+    {
+        if self.writers.unregister(ticket).is_none() { return Wake(None); }
+        self.reserved -= 1;
+        Self::handoff(&mut self.writers, &mut self.reserved)
+    }
+
+    fn admitted(&self, ticket: &Ticket) -> bool
+        ensures fresh {
+            ticket.now ≡ specs.order.end →
+            (result ≡ ltb (length self.now.values + self.now.reserved) self.now.capacity)
+        }
+        ensures held {
+            ticket.now ≢ specs.order.end → result ≡ true → specs.waiters.award self.now.writers.line.slots ticket.now ≢ None
+        }
+    {
+        if ticket.empty() { self.available() } else { self.writers.assigned(ticket).is_some() }
+    }
+
+    fn close(&mut self) -> (Drained, Wake)
+        ensures reader { (result.1 ≡ self.old.reader) × (self.new.reader ≡ None) }
+        ensures buffered { self.new.values ≡ self.old.values }
+        ensures closed { (self.new.closed ≡ true) × (self.new.reserved ≡ 0) × (self.new.writers.line.slots ≡ []) }
+    {
+        self.closed = true;
+        self.reserved = 0;
+        (self.writers.drain(), Wake(self.reader.take()))
+    }
+
+    fn push(&mut self, ticket: &mut Ticket, value: T) -> Wake
+        requires open { self.old.closed ≡ false }
+        requires room { ticket.old ≡ specs.order.end → length self.old.values + self.old.reserved < self.old.capacity }
+        requires held { ticket.old ≢ specs.order.end → specs.waiters.award self.old.writers.line.slots ticket.old ≢ None }
+        ensures cleared { ticket.new ≡ specs.order.end }
+        ensures first { ticket.old ≡ specs.order.end → specs.waiters.waiting self.old.writers.line.slots ≡ 0 }
+        ensures buffered { self.new.values ≡ self.old.values ++ [ value ] }
+        ensures wake { (result ≡ self.old.reader) × (self.new.reader ≡ None) }
+        ensures reserved { self.new.reserved + cond (eqb ticket.old specs.order.end) 0 1 ≡ self.old.reserved }
+    {
+        if !ticket.empty() {
+            self.writers.unregister(ticket);
+            self.reserved -= 1;
+        }
+        self.values.push_back(value);
+        Wake(self.reader.take())
+    }
+
+    fn pop(&mut self) -> Option<(T, Wake)>
+        ensures first {
+            elim result [ Some pair ↦ Some pair.0 | None ↦ None ] ≡ specs.slots.at self.old.values 0
+        }
+        ensures rest { self.new.values ≡ drop 1 self.old.values }
+        ensures successor {
+            (n : ℕ) (s : _) (pair : _) → result ≡ Some pair →
+            specs.waiters.request self.old.writers.line self.old.writers.line.first ≡ Some (n, s) →
+            (pair.1 ≡ Some s) × (specs.waiters.award self.new.writers.line.slots self.old.writers.line.first ≡ Some (Some n))
+        }
+    {
+        let value = self.values.pop_front()?;
+        self.reader = None;
+        Some((value, Self::handoff(&mut self.writers, &mut self.reserved)))
     }
 }
 
 impl<T: Drop> Sender<T> {
-    pub fn send(&self, value: T) -> Sending<'_, T> {
-        Sending { sender: self, value: Some(value), ticket: None }
+    pub fn send(&self, value: T) -> Sending<'_, T>
+        ensures pending { (result.sender ≡ self) × (result.value ≡ Some value) × (result.ticket ≡ specs.order.end) }
+    {
+        Sending { sender: self, value: Some(value), ticket: Ticket::new() }
     }
 
     #[partial]
-    pub fn try_send(&self, value: T) -> std::result::Result<(), (Error, T)> {
-        let mut state = self.state.lock();
+    pub fn try_send(&self, value: T) -> std::result::Result<(), (Error, T)>
+        ensures returned { (e : _) (item : T) → result ≡ Err (e, item) → item ≡ value }
+    {
+        let mut state = self.producers.state.lock();
         if state.closed { return Err((Error::Closed, value)); }
         if !state.available() {
             return Err((Error::WouldBlock, value));
         }
-        state.values.push_back(value);
-        let reader = state.reader.take();
+        let reader = state.push(&mut Ticket::new(), value);
         drop(state);
-        wake(reader);
+        reader.send();
         Ok(())
     }
 
     #[partial]
     pub fn is_closed(&self) -> bool {
-        self.state.lock().closed
+        self.producers.state.lock().closed
     }
 }
 
 pub struct Sending<'a, T: Drop> {
     sender: &'a Sender<T>,
     value: Option<T>,
-    ticket: Option<usize>,
+    ticket: Ticket,
 }
 
 impl<T: Drop> Future for Sending<'_, T> {
     type Output = Result<()>;
 
+    ghost reaches = {
+        λ start now status. Lift (
+            (now.sender ≡ start.sender) × elim status [
+                Poll.Ready (Ok _) ↦ (start.value ≢ None) × (now.value ≡ None) × (now.ticket ≡ specs.order.end)
+                | _ ↦ now.value ≡ start.value
+            ])
+    };
+
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
+        if self.ticket.empty() && !crate::runtime::cooperate() { return Poll::Pending; }
         if self.value.is_none() { return Poll::Ready(Err(Error::Consumed)); }
-        let mut state = self.sender.state.lock();
+        let mut state = self.sender.producers.state.lock();
         if state.closed { return Poll::Ready(Err(Error::Closed)); }
-        if state.available() || state.writers.assigned(self.ticket) {
+        if state.admitted(&self.ticket) {
             let Some(value) = self.value.take() else { return Poll::Ready(Err(Error::Consumed)); };
-            if self.ticket.is_some() { state.release(&mut self.ticket); }
-            state.values.push_back(value);
-            let reader = state.reader.take();
+            let reader = state.push(&mut self.ticket, value);
             drop(state);
-            wake(reader);
+            reader.send();
             return Poll::Ready(Ok(()));
         }
         let signal = match current() {
@@ -149,12 +246,11 @@ impl<T: Drop> Future for Sending<'_, T> {
 impl<T: Drop> Drop for Sending<'_, T> {
     #[partial]
     fn drop(&mut self) {
-        if self.ticket.is_some() {
-            let mut state = self.sender.state.lock();
-            state.release(&mut self.ticket);
-            let next = state.next_writer();
+        if !self.ticket.empty() {
+            let mut state = self.sender.producers.state.lock();
+            let next = state.cancel(&mut self.ticket);
             drop(state);
-            wake(next);
+            next.send();
         }
     }
 }
@@ -162,23 +258,17 @@ impl<T: Drop> Drop for Sending<'_, T> {
 impl<T: Drop> Receiver<T> {
     #[partial]
     pub fn close(&mut self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        state.reserved = 0;
-        let writers = state.writers.drain();
-        drop(state);
-        wake_all(writers);
+        disconnect(&self.state);
     }
 
     #[partial]
     pub fn try_recv(&mut self) -> Result<Option<T>> {
         let mut state = self.state.lock();
-        if let Some(value) = state.values.pop_front() {
-            let writer = state.next_writer();
+        if let Some((value, writer)) = state.pop() {
             drop(state);
-            wake(writer);
+            writer.send();
             Ok(Some(value))
-        } else if state.ended() {
+        } else if state.closed {
             Ok(None)
         } else {
             Err(Error::WouldBlock)
@@ -189,14 +279,12 @@ impl<T: Drop> Receiver<T> {
     fn poll_recv(&mut self) -> Poll<Result<Option<T>>> {
         if !crate::runtime::cooperate() { return Poll::Pending; }
         let mut state = self.state.lock();
-        if let Some(value) = state.values.pop_front() {
-            state.reader = None;
-            let writer = state.next_writer();
+        if let Some((value, writer)) = state.pop() {
             drop(state);
-            wake(writer);
+            writer.send();
             return Poll::Ready(Ok(Some(value)));
         }
-        if state.ended() {
+        if state.closed {
             state.reader = None;
             return Poll::Ready(Ok(None));
         }
@@ -217,8 +305,12 @@ impl<T: Drop> Receiver<T> {
 impl<T: Drop> Drop for Receiver<T> {
     #[partial]
     fn drop(&mut self) {
-        self.close();
-        let discarded = std::mem::replace(&mut self.state.lock().values, VecDeque::new());
+        let mut state = self.state.lock();
+        let (writers, reader) = state.close();
+        let discarded = std::mem::replace(&mut state.values, VecDeque::new());
+        drop(state);
+        reader.send();
+        writers.wake_all();
         drop(discarded);
     }
 }

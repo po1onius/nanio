@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Control ⦃this_target : ThisTarget⦄ where
+use Rattle.nanio.crate.needs as needs
+from Prim.Native.Nat use zero, suc, ℕ, bit_or, ◌+◌, ◌-◌, ◌%◌, ◌^◌
+from native.Bits use bit_or-add-bit_and, bit_and-two-pow-sub-one
+from std.Path use ◌≡◌
+from Rattle.nanio.specs.Control use Further, Preserved, Legal, Requested
+from std.Bool use Bool
+from std.Logic use inr
+
+mask : (x k : ℕ) → bit_or x (2 ^ k - 1) + x % 2 ^ k ≡ x + (2 ^ k - 1)
+mask x k = omega only (bit_or-add-bit_and x (2 ^ k - 1), bit_and-two-pow-sub-one k x)
+
+pub runtime-control-request-returns-clause-flags {𝓁} :
+    needs.runtime-control-request-returns-clause-flags-goal {𝓁}
+runtime-control-request-returns-clause-flags k = grind (mask k.args.before 1, mask k.args.before 2)
+
+pub runtime-control-request-returns-clause-merged {𝓁} :
+    needs.runtime-control-request-returns-clause-merged-goal {𝓁}
+runtime-control-request-returns-clause-merged k = grind (mask k.args.before 1, mask k.args.before 2)
+
+pub runtime-control-request-returns-clause-legal {𝓁} :
+    needs.runtime-control-request-returns-clause-legal-goal {𝓁}
+runtime-control-request-returns-clause-legal k = grind (mask k.args.before 1, mask k.args.before 2)
+
+persist : (before : ℕ) (cancel : Bool) (after : ℕ) → Legal before →
+    Requested before cancel after → Preserved before cancel after
+unfolding Further
+persist before cancel after legal changed zero last e = grind
+persist before cancel after legal changed (suc n) last (prev, later, tail, step) =
+    let held = persist before cancel after legal changed n prev tail in
+    grind
+
+pub runtime-control-request-returns-clause-preserved {𝓁} :
+    needs.runtime-control-request-returns-clause-preserved-goal {𝓁}
+runtime-control-request-returns-clause-preserved k =
+    persist k.args.before k.args.cancel _ k.requires.legal (runtime-control-request-returns-clause-flags k)
+
+pub runtime-control-request-returns-clause-transition {𝓁} :
+    needs.runtime-control-request-returns-clause-transition-goal {𝓁}
+runtime-control-request-returns-clause-transition k =
+    inr (k.args.cancel, runtime-control-request-returns-clause-flags k, runtime-control-request-returns-clause-preserved k)

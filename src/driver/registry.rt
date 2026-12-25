@@ -1,0 +1,265 @@
+mod requests;
+mod timers;
+
+use super::{CACHE_UNIT, READABLE, Transfer};
+use crate::{Error, Result, Signal, checked, ffi};
+use requests::{Arrival, Ledger, Release, Requests, Status};
+use std::marker::Model;
+use timers::Alarm;
+
+#[derive(Drop)]
+pub(super) enum Started {
+    Ready(i32),
+    Waiting(u64),
+}
+
+impl Model for Started {
+    ghost Value = { ℤ ⊎ ℕ };
+    ghost Ready = { inl };
+    ghost Waiting = { inr };
+}
+
+pub(super) enum Withdrawal {
+    Submit,
+    Timer,
+    Ignore,
+}
+
+impl Model for Withdrawal {
+    ghost Value = { Option Bool };
+    ghost Submit = { Some true };
+    ghost Timer = { Some false };
+    ghost Ignore = { None };
+}
+
+#[partial]
+#[derive(Drop)]
+pub(super) struct Index<H> {
+    requests: Ledger<H>,
+    timers: Vec<Alarm>,
+    ghost valid: { specs.heap.Valid (specs.heap.view timers requests.slots) },
+}
+
+pub(super) type Registry = Index<crate::Handle>;
+
+impl Registry {
+    pub(super) fn new() -> Registry
+        ensures empty { (result.requests.pending ≡ 0) × (result.timers ≡ []) }
+    {
+        Registry { requests: Requests::new(), timers: Vec::new() }
+    }
+
+    pub(super) fn pending(&self) -> usize
+        ensures { result ≡ specs.requests.pending self.now.requests.slots }
+    {
+        self.requests.pending
+    }
+
+    pub(super) fn timers(&self) -> usize
+        ensures { result ≡ length self.now.timers }
+    {
+        self.timers.len()
+    }
+
+    pub(super) fn deadline(&self) -> u64
+        ensures minimum {
+            (id i at : ℕ) → specs.requests.position self.now.requests.slots id ≡ Some (i, at) → result ≤ at
+        }
+    {
+        timers::deadline(&self.timers, &self.requests)
+    }
+
+    pub(super) fn in_flight(&self, id: u64) -> bool
+        ensures live { result ≡ specs.requests.live self.now.requests.slots id }
+        ensures valid { result ≡ true → (2 ^ 32 ≤ id) × (id < 2 ^ 63) }
+    {
+        self.requests.in_flight(id)
+    }
+
+    #[partial]
+    pub(super) fn start(&mut self, ring: &ffi::Ring, timer: Option<u64>, signal: Signal, io: &mut Transfer<'_>, stage: bool) -> Result<Started>
+        ensures pending {
+            self.new.requests.pending ≡ self.old.requests.pending
+                + elim result [ Ok (inr _) ↦ 1 | _ ↦ 0 ]
+        }
+        ensures untouched { (id : ℕ) → result ≡ Ok (inr id) → io.new ≡ io.old }
+        ensures immediate { (v : ℤ) → result ≡ Ok (inl v) → pos 0 ≤ℤ v }
+        ensures started {
+            (id : ℕ) → result ≡ Ok (inr id) → (2 ^ 32 ≤ id) × (id < 2 ^ 63)
+                × elim timer [
+                    Some at ↦ (i : ℕ) × specs.requests.Deadline self.new.requests.slots id i at signal
+                    | None ↦ (file : _) × (specs.requests.phase self.new.requests.slots id ≡ Some (specs.requests.waiting signal file))
+                ]
+        }
+    {
+        let capacity = match &io.output {
+            Some(slice) => slice.len(),
+            None => 0,
+        };
+        let charge = if timer.is_some() || matches!(io.request.kind, READABLE) {
+            0
+        } else {
+            io.input.len().max(capacity).max(CACHE_UNIT)
+        };
+        let id = self.requests.reserve(charge)?;
+        if let Some(at) = timer {
+            timers::insert(&mut self.timers, &mut self.requests, id, at, signal);
+            ffi::nio_log("登记定时器".as_bytes(), id, i32::try_from(io.request.flags).unwrap_or(-1));
+            return Ok(Started::Waiting(id));
+        }
+        let mut request = io.request;
+        if stage && matches!(request.kind, READABLE) { request.flags = 1; }
+        let submitted = self.requests.submit(id, ring, &request, io.input, capacity, io.file, signal);
+        match submitted {
+            ffi::Submission::Rejected(code) => {
+                self.requests.release(id, Release::Rejected);
+                ffi::nio_log("异步操作提交失败".as_bytes(), id, code);
+                Err(Error::Os(code.saturating_neg()))
+            }
+            ffi::Submission::Immediate(value) => {
+                let result = self.receive(id, value, io);
+                ffi::nio_log("提交时操作已完成".as_bytes(), id, value);
+                Ok(Started::Ready(result?))
+            }
+            ffi::Submission::Waiting => {
+                ffi::nio_log(io.operation().as_bytes(), id, io.request.fd);
+                Ok(Started::Waiting(id))
+            }
+        }
+    }
+
+    #[partial]
+    fn receive(&mut self, id: u64, value: i32, io: &mut Transfer<'_>) -> Result<i32>
+        ensures checked { (v : ℤ) → result ≡ Ok v → pos 0 ≤ℤ v }
+        requires ready {
+            (file : _) × (specs.requests.phase self.old.requests.slots id ≡ Some (specs.requests.ready value file))
+        }
+        ensures consumed { specs.requests.lookup self.new.requests.slots id ≡ None }
+        ensures pending { self.new.requests.pending ≡ self.old.requests.pending }
+    {
+        let Some(slot) = self.requests.slot(id) else { unreachable!(); };
+        let result = io.copy_result(&slot.packet, value);
+        if result.is_ok() {
+            self.requests.release(id, Release::Delivered);
+        } else {
+            self.requests.release(id, Release::Discarded);
+        }
+        result
+    }
+
+    #[partial]
+    pub(super) fn check(&mut self, id: u64, signal: Signal, io: &mut Transfer<'_>) -> Result<Option<i32>>
+        ensures pending { self.new.requests.pending ≡ self.old.requests.pending }
+        ensures untouched { result ≡ Ok None → io.new ≡ io.old }
+        ensures checked { (v : ℤ) → result ≡ Ok (Some v) → pos 0 ≤ℤ v }
+        ensures consumed { (v : _) → result ≡ Ok (Some v) → specs.requests.lookup self.new.requests.slots id ≡ None }
+        ensures stale { specs.requests.lookup self.old.requests.slots id ≡ None → self.new ≡ self.old }
+    {
+        let slot = self.requests.slot(id).ok_or(Error::Consumed)?;
+        match &slot.status {
+            Status::Timer(_, _, _) | Status::Waiting(_, _) => {
+                self.requests.refresh(id, signal);
+                Ok(None)
+            }
+            Status::Elapsed(code) => {
+                let value = *code;
+                self.requests.release(id, Release::Expired);
+                Ok(Some(checked(value.ok_or(Error::Closed)?)?))
+            }
+            Status::Ready(value, _) => {
+                let ready = *value;
+                Ok(Some(self.receive(id, ready, io)?))
+            }
+            _ => Err(Error::Consumed),
+        }
+    }
+
+    #[partial]
+    pub(super) fn cancel(&mut self, id: u64) -> Withdrawal
+        ensures action {
+            result ≡ elim (specs.requests.phase self.old.requests.slots id) [
+                Some (specs.requests.waiting _ _) ↦ Some true
+                | Some (specs.requests.timer _ _ _) ↦ Some false
+                | _ ↦ None
+            ]
+        }
+        ensures pending {
+            self.new.requests.pending + elim (specs.requests.position self.old.requests.slots id) [
+                Some _ ↦ 1 | None ↦ 0
+            ] ≡ self.old.requests.pending
+        }
+        ensures held { specs.requests.Abandon self.old.requests.slots self.new.requests.slots id }
+        ensures stale { specs.requests.lookup self.old.requests.slots id ≡ None → self.new ≡ self.old }
+        ensures removed {
+            specs.requests.position self.old.requests.slots id ≢ None → specs.requests.lookup self.new.requests.slots id ≡ None
+        }
+    {
+        let Some(slot) = self.requests.slot(id) else { return Withdrawal::Ignore; };
+        match &slot.status {
+            Status::Timer(index, _, _) => {
+                let pos = *index;
+                timers::remove(&mut self.timers, &mut self.requests, id, pos, None);
+                self.requests.release(id, Release::Expired);
+                ffi::nio_log("撤销定时器".as_bytes(), id, 0);
+                return Withdrawal::Timer;
+            }
+            Status::Elapsed(_) => self.requests.release(id, Release::Expired),
+            Status::Ready(_, _) => self.requests.release(id, Release::Discarded),
+            Status::Waiting(_, _) => {
+                self.requests.abandon(id);
+                return Withdrawal::Submit;
+            }
+            _ => {}
+        }
+        Withdrawal::Ignore
+    }
+
+    #[partial]
+    pub(super) fn complete(&mut self, id: u64, value: i32) -> Option<Signal>
+        ensures pending {
+            self.new.requests.pending + cond (specs.requests.live self.old.requests.slots id) 1 0
+                ≡ self.old.requests.pending
+        }
+        ensures stale { specs.requests.live self.old.requests.slots id ≡ false → self.new ≡ self.old }
+        ensures tag { 2 ^ 63 ≤ id → self.new ≡ self.old }
+        ensures notified {
+            (signal file : _) →
+            specs.requests.phase self.old.requests.slots id ≡ Some (specs.requests.waiting signal file) →
+            (result ≡ Some signal) × (specs.requests.phase self.new.requests.slots id ≡ Some (specs.requests.ready value file))
+        }
+        ensures recycled {
+            (file : _) → specs.requests.phase self.old.requests.slots id ≡ Some (specs.requests.abandoned file) →
+            (result ≡ None) × (specs.requests.lookup self.new.requests.slots id ≡ None)
+        }
+        ensures others { specs.requests.Except self.old.requests.slots self.new.requests.slots (specs.requests.index id) }
+    {
+        match self.requests.complete(id, value) {
+            Arrival::Notify(signal) => Some(signal),
+            Arrival::Stale => None,
+            Arrival::Discard => {
+                self.requests.release(id, Release::Discarded);
+                None
+            }
+        }
+    }
+
+    pub(super) fn expire(&mut self, now: u64, value: Option<i32>) -> Option<(u64, Signal)>
+        ensures due {
+            (id : ℕ) (signal : _) → result ≡ Some (id, signal) →
+            (at : ℕ) × specs.requests.Deadline self.old.requests.slots id 0 at signal
+                × ((code : ℤ) → value ≡ Some code → pos 0 ≤ℤ code → at ≤ now)
+        }
+        ensures pending { self.new.requests.pending + elim result [ Some _ ↦ 1 | None ↦ 0 ] ≡ self.old.requests.pending }
+    {
+        timers::expire(&mut self.timers, &mut self.requests, now, value)
+    }
+
+    #[partial]
+    pub(super) fn close(&self, cancellations: &mut std::collections::VecDeque<super::Cancellation>) {
+        for slot in &self.requests.slots {
+            if matches!(slot.status, Status::Waiting(_, _)) {
+                cancellations.push_back(super::Cancellation::Submit(slot.id));
+            }
+        }
+    }
+}

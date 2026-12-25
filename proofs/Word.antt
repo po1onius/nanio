@@ -1,0 +1,462 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Word {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.alloc.specs.Lemmas.ScalarDrops {𝓁} use atomic_to_drop, drops_atomic
+use Rattle.nanio.contracts {𝓁} as contracts
+use Rattle.nanio.crate.goals {𝓁} as goals
+use Rattle.nanio.crate.src
+from Rattle.nanio.specs.Word {𝓁} use words, control_word, legal, word_kind
+from Rattle.nanio.specs.Control use Legal
+use Rattle.nanio.types {𝓁} as types
+use Rattle.core.contracts {𝓁} as core
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use
+    asking_only, calls_down, nth_pointer, nth_number, naming_size, passing_in, rewriting_latest, scalar_owned, scalars,
+    the_callee, with_plain, plain_result
+from Rattle.core.specs.Lemmas.Steps.Entering {𝓁} use entered, passed_on
+from Rattle.core.specs.Lemmas.Steps.Invoking use invoking
+from Rattle.core.specs.Lemmas.Steps.Unlimited {𝓁} use implementing_plain
+from Rattle.core.specs.Lemmas.Steps.Wrappers {𝓁} use
+    known_start, known_struct, owned_in, starred_fact, the_row, without_parameters, without_starred
+from Rattle.core.specs.Lemmas.Threads.AtomicSharing {𝓁} use keeping_each, look_under, wrapping
+from Rattle.core.specs.Lemmas.Threads.AtomicTypes {𝓁} use a_usize as word_alignment, is_usize
+from Rattle.core.specs.Lemmas.Threads.Cells {𝓁} use struct_fields
+from Rattle.core.specs.Lemmas.Threads.Threadless {𝓁} use in_shared_under
+use Rattle.core.specs.Lemmas.Written
+from Rattle.core.specs.Lemmas.Written use fact_among, with_clause, asked_possible
+from Rattle.core.specs.Threads.Atomic use
+    Access, Comparison, loads, swaps, stores, exchanges, any_operation, before,
+    one_step_row, comparison_row, matches, if_written, new_content
+from Rattle.core.specs.Threads.AtomicWord use
+    IsJustA, WrapsAnAtomic, as_number, only_field
+use Rattle.core.types {𝓁} as core_types
+from RattleAssertions.Assertion {𝓁} use Resources, emp, ◌at◌, ◌∗◌
+from RattleAssertions.Shares use whole
+from RattleContracts.Steps {𝓁, 𝓁} use leaving
+from RattleContracts.Witness {𝓁} use unpinned
+from RattleDescriptions.Linking.HostFacts {𝓁} use SupportsAtomicPointers
+from RattleDescriptions.Rows {𝓁} use calls_rows
+from RattleDescriptions.Use {𝓁} use lower_rank, of_the_host
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, to_args, witness_of
+from RattleLanguage.Value use Value, ptr, aggregate, to_values
+from RattleMachine.History use View
+from RattleOwnership.Builtin {𝓁} use Scalar
+from RattleOwnership.Formula {𝓁} use ftrue
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use left_of, nil
+from RattleOwnership.Name {𝓁} use concrete_of
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Proofs.Lifetime use ⊑_static, ⊑_trans
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Source {𝓁} use unsigned_source
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Values use field_pointer, hides_niche, usize_type, a_usize
+from RattleSep.Derived {𝓁} use acquire
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Fields {𝓁} use points_fields, rooms_room
+from RattleSep.Places.Laws {𝓁} use points_place, points_typed
+from RattleSep.Statements.Effects {𝓁} use addressing, known_variant
+from RattleSep.Statements.Steps {𝓁} use assigning, returning, switching
+from RattleSep.Statements.Copies {𝓁} use past_copies
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, alone, along, first, second, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleStatements.Proofs.Calls {𝓁} use known_by
+from RattleStatements.Use {𝓁} use calls_function
+from RattleTypes.Builtin.Shared {𝓁} use ref_out
+from RattleTypes.Lifetime use meet_left, ⊑_meet
+from RattleTypes.Rules.Threadless {𝓁} use by_shape, in_some
+from RattleTyping.Givens {𝓁} use use_among
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from std.Bool use Bool, false, true, cond
+
+abbrev atomic_type : ⦃D : Declarations⦄ → Concrete
+atomic_type ⦃D⦄ = concrete_of (core_types.sync-atomic-plain-Atomic-name (Scalar (Ty.int (unsigned_word D.target))))
+
+abbrev word_type : Concrete
+word_type = concrete_of types.runtime-control-word-Word-name
+
+pub runtime-control-word-Word-threads-by_hand : goals.runtime-control-word-Word-threads
+runtime-control-word-Word-threads-by_hand D _ _ =
+    let instance declarations = D in
+    (hlevel by_shape,
+      λ κ _ p. in_some _ _ λ _. in_shared_under words κ p (hlevel by_shape) (hlevel by_shape),
+      hlevel by_shape)
+
+zero_legal : Legal 0
+zero_legal = grind
+
+split {j} : {A : Type j} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+split true t _ = t refl
+split false _ f = f refl
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  on_read : (old : ℕ) (W : View)
+      → mean (before loads legal old W) ∗ emp
+        ⇛ mean (legal old) at W ∗ emp ∗ mean (legal old)
+  on_read old W = by do
+    begin [ "input", "_" ]
+    ok ← learn [ "input" ] (acquire W)
+    finish [ "input" ] (first _ ⨾ alone ⨾ mono itself (add_emp ⨾ mono itself (give ok)))
+
+  on_reset : (old : ℕ) (W : View)
+      → mean (before (swaps 0) legal old W) ∗ emp
+        ⇛ mean (legal old) at W ∗ mean (legal 0) ∗ mean (legal old)
+  on_reset old W = by do
+    begin [ "input", "_" ]
+    ok ← learn [ "input" ] (acquire W)
+    finish [ "input" ] (first _ ⨾ alone ⨾ mono itself (add_emp ⨾ mono (give zero_legal) (give ok)))
+
+  pub runtime-control-word-impl-Word-new-by_hand : goals.runtime-control-word-impl-Word-new
+  runtime-control-word-impl-Word-new-by_hand G B x uses _ _ =
+      let all = goals.runtime-control-word-impl-Word-new-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let t_word = unsigned_word S.declarations.target in
+      let new = core.sync-atomic-plain-impl-Atomic-usize-new-contract in
+      implementing_plain src.runtime-control-word-impl-Word-new [] contracts.runtime-control-word-impl-Word-new-contract none B x K refl
+        refl
+        λ no_limit g τ t _ suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          v ←
+              invoking τ t (the_callee G B new (record {}) (has (calls_function new) refl) (tt, tt))
+                (scalars [ a_usize 0 ]) [] "word" refl ⊑_static (passed_on B t _ suits)
+                (calls_down B 1)
+                (scalar_owned G (Ty.int t_word) (a_usize 0)
+                  ⨾ alone
+                  ⨾ without_starred (asking_only B.wanted tt))
+          made ← obtain "word" (
+              starred_fact _ _ _
+                λ u. IsJustA usize_type atomic_type × (only_field (only_field u) ≡ a_usize 0))
+          let variants = known_struct {types = [ atomic_type ]} K word_type refl
+          let layout : WrapsAnAtomic word_type = (atomic_type,
+              record {
+                hides = hides_niche word_type;
+                variants = variants;
+                at_start = known_start K variants refl refl;
+              },
+              made.0)
+          let means =
+              without_parameters types.runtime-control-word-Word-head control_word (has contracts.runtime-control-word-Word-ownership refl)
+          assigning refl
+          returning refl
+          leaving [] refl (
+              choosing _ nil (
+                add_emp
+                ⨾ mono itself (give (subst Legal (sym (ap as_number made.1)) zero_legal))
+                ⨾ give layout
+                ⨾ owned_in means word_type nil (wrapping word_type v)
+                ⨾ with_plain λ _. tt))
+
+  pub runtime-control-word-Word-impl-Drop-drop-by_hand : goals.runtime-control-word-Word-impl-Drop-drop
+  runtime-control-word-Word-impl-Drop-drop-by_hand G B x uses _ _ =
+      let all = goals.runtime-control-word-Word-impl-Drop-drop-uses in
+      let has = use_among G B.callees all uses in
+      let K = known_by G B.callees all uses in
+      implementing_plain src.runtime-control-word-Word-impl-Drop-drop [] contracts.runtime-control-word-Word-impl-Drop-drop-contract none B
+        x K refl refl
+        λ no_limit g τ t _ suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let t_word = unsigned_word S.declarations.target
+          let p = nth_pointer g.0.values 0
+          let only = known_variant {types = [ atomic_type ]} K word_type 0 refl
+          v ←
+              obtain "pre" (
+                first _ ⨾ first _ ⨾ unpinned _ _ _ p (has contracts.runtime-control-word-Word-ownership refl) λ _. refl)
+          typed ← learn [ "pre" ] (first _ ⨾ points_typed _ _ _ v)
+          is_place ← learn [ "pre" ] (first _ ⨾ points_place _ _ _ v)
+          let field = struct_fields (known_struct {types = [ atomic_type ]} K word_type refl) typed
+          have [ "pre" ] [ "word", "padding" ] (
+              first _
+              ⨾ along (points word_type whole p) (sym field.1)
+              ⨾ points_fields whole p only (field.0.0, tt))
+          addressing refl is_place
+          let w = witness_of _ (to_args [ usize_type ])
+          let q = field_pointer word_type 0 0 p
+          _ ←
+              invoking τ t
+                (drops_atomic G B (unsigned_source t_word) w all uses (record { lower = (refl, refl) })
+                  (refl, refl))
+                (passing_in [] [ nil ] [ ptr q ]) [ "word" ] "word" refl (⊑_meet ⊑_static ⊑_static)
+                (passed_on B t _ suits) (calls_down B 2)
+                (atomic_to_drop G B (unsigned_source t_word) w q field.0.0
+                  (has core.sync-atomic-plain-Atomic-ownership refl) refl)
+          _ ← obtain "word" itself
+          have [ "word", "padding" ] [ "room" ]
+              (mono (first _ ⨾ first _) itself ⨾ rooms_room p only)
+          returning refl
+          leaving [ "room" ] refl (
+              choosing _ nil
+                (alone ⨾ mono itself (scalar_owned G _ Value.unit) ⨾ with_clause λ _. tt))
+
+  pub runtime-control-word-impl-Word-read-by_hand : goals.runtime-control-word-impl-Word-read
+  runtime-control-word-impl-Word-read-by_hand G B x uses _ _ =
+      let all = goals.runtime-control-word-impl-Word-read-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let fact = fact_among G B.callees all uses in
+      let f = core.sync-atomic-plain-impl-Atomic-usize-load-contract in
+      let rows = core.sync-atomic-plain-impl-Atomic-usize-load-rows in
+      implementing_plain src.runtime-control-word-impl-Word-read [] contracts.runtime-control-word-impl-Word-read-contract none B x K refl
+        refl
+        λ no_limit g τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let κ = g.0.ghost.0 0
+          let is_within = ⊑_trans lasts (meet_left κ B.witnesses.during)
+          let p = nth_pointer g.0.values 0
+          let access : Access = record {
+            action = loads;
+            lifetime = κ;
+            address = p;
+            order = 2;
+            is_order = omega;
+          }
+          have [ "pre" ] [ "word" ]
+              (first _ ⨾ first _ ⨾ ref_out ⦃B = G.runtime.builtins⦄ κ types.runtime-control-word-Word-name _ _)
+          update [ "word", "alive" ] [ "word", "alive" ] (
+              look_under is_usize
+                (word_alignment (fact (of_the_host 1 SupportsAtomicPointers) refl)).aligned word_type
+                (λ _. words) τ (left_of g.0.models) p
+                (without_parameters types.runtime-control-word-Word-head control_word
+                  (has contracts.runtime-control-word-Word-ownership refl))
+                (λ _. itself) is_within)
+          is_place ← obtain "word" itself
+          addressing refl is_place
+          rewriting_latest refl (
+              ap ptr (
+                known_start K (known_struct {types = [ atomic_type ]} K word_type refl) refl refl
+                  is_place.has_layout p))
+          assigning refl
+          keeping_each "law" legal (loads) ftrue legal on_read
+          have [] [ "nothing" ] itself
+          _ ←
+              invoking τ t
+                (the_row G B f rows (record {}) (has (calls_rows lower_rank f rows) refl) (tt, tt)
+                  (one_step_row is_usize access _ _ ftrue legal refl
+                    (any_operation legal)))
+                tt [ "word", "law", "nothing" ] "found" refl is_within (passed_on B t _ suits)
+                (calls_down B 1) itself
+          found ← obtain "found" itself
+          valid ← obtain "found" itself
+          rewriting_latest refl (sym found.1)
+          returning refl
+          leaving [] refl (Written.plain_result G (Ty.int (unsigned_word S.declarations.target)) _ (a_usize found.0) λ _. valid)
+
+  pub runtime-control-word-impl-Word-reset-by_hand : goals.runtime-control-word-impl-Word-reset
+  runtime-control-word-impl-Word-reset-by_hand G B x uses _ _ =
+      let all = goals.runtime-control-word-impl-Word-reset-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let fact = fact_among G B.callees all uses in
+      let f = core.sync-atomic-plain-impl-Atomic-usize-swap-contract in
+      let rows = core.sync-atomic-plain-impl-Atomic-usize-swap-rows in
+      implementing_plain src.runtime-control-word-impl-Word-reset [] contracts.runtime-control-word-impl-Word-reset-contract none B x K refl
+        refl
+        λ no_limit g τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let κ = g.0.ghost.0 0
+          let is_within = ⊑_trans lasts (meet_left κ B.witnesses.during)
+          let p = nth_pointer g.0.values 0
+          let access : Access = record {
+            action = swaps 0;
+            lifetime = κ;
+            address = p;
+            order = 3;
+            is_order = omega;
+          }
+          have [ "pre" ] [ "word" ]
+              (first _ ⨾ first _ ⨾ ref_out ⦃B = G.runtime.builtins⦄ κ types.runtime-control-word-Word-name _ _)
+          update [ "word", "alive" ] [ "word", "alive" ] (
+              look_under is_usize
+                (word_alignment (fact (of_the_host 1 SupportsAtomicPointers) refl)).aligned word_type
+                (λ _. words) τ (left_of g.0.models) p
+                (without_parameters types.runtime-control-word-Word-head control_word
+                  (has contracts.runtime-control-word-Word-ownership refl))
+                (λ _. itself) is_within)
+          is_place ← obtain "word" itself
+          addressing refl is_place
+          rewriting_latest refl (
+              ap ptr (
+                known_start K (known_struct {types = [ atomic_type ]} K word_type refl) refl refl
+                  is_place.has_layout p))
+          assigning refl
+          keeping_each "law" legal (swaps 0) ftrue legal on_reset
+          have [] [ "nothing" ] itself
+          _ ←
+              invoking τ t
+                (the_row G B f rows (record {}) (has (calls_rows lower_rank f rows) refl) (tt, tt)
+                  (one_step_row is_usize access _ _ ftrue legal refl
+                    (any_operation legal)))
+                tt [ "word", "law", "nothing" ] "found" refl is_within (passed_on B t _ suits)
+                (calls_down B 1) itself
+          found ← obtain "found" itself
+          valid ← obtain "found" itself
+          rewriting_latest refl (sym found.1)
+          returning refl
+          leaving [] refl (Written.plain_result G (Ty.int (unsigned_word S.declarations.target)) _ (a_usize found.0) λ _. valid)
+
+  on_finish : (old : ℕ) (W : View)
+      → mean (before (stores 4) legal old W) ∗ emp
+        ⇛ mean (legal old) at W ∗ mean (legal 4) ∗ emp
+  on_finish old W = by do
+    begin [ "input", "_" ]
+    let closed : Legal 4 = grind
+    finish [ "input" ] (first _ ⨾ alone ⨾ mono itself (give closed ⨾ alone))
+
+  pub runtime-control-word-impl-Word-finish-by_hand : goals.runtime-control-word-impl-Word-finish
+  runtime-control-word-impl-Word-finish-by_hand G B x uses _ _ =
+      let all = goals.runtime-control-word-impl-Word-finish-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let fact = fact_among G B.callees all uses in
+      let f = core.sync-atomic-plain-impl-Atomic-usize-store-contract in
+      let rows = core.sync-atomic-plain-impl-Atomic-usize-store-rows in
+      implementing_plain src.runtime-control-word-impl-Word-finish [] contracts.runtime-control-word-impl-Word-finish-contract none B x K refl
+        refl
+        λ no_limit g τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let κ = g.0.ghost.0 0
+          let is_within = ⊑_trans lasts (meet_left κ B.witnesses.during)
+          let p = nth_pointer g.0.values 0
+          let access : Access = record {
+            action = stores 4;
+            lifetime = κ;
+            address = p;
+            order = 1;
+            is_order = omega;
+          }
+          have [ "pre" ] [ "word" ]
+              (first _ ⨾ first _ ⨾ ref_out ⦃B = G.runtime.builtins⦄ κ types.runtime-control-word-Word-name _ _)
+          update [ "word", "alive" ] [ "word", "alive" ] (
+              look_under is_usize
+                (word_alignment (fact (of_the_host 1 SupportsAtomicPointers) refl)).aligned word_type
+                (λ _. words) τ (left_of g.0.models) p
+                (without_parameters types.runtime-control-word-Word-head control_word
+                  (has contracts.runtime-control-word-Word-ownership refl))
+                (λ _. itself) is_within)
+          is_place ← obtain "word" itself
+          addressing refl is_place
+          rewriting_latest refl (
+              ap ptr (
+                known_start K (known_struct {types = [ atomic_type ]} K word_type refl) refl refl
+                  is_place.has_layout p))
+          assigning refl
+          keeping_each "law" legal (stores 4) ftrue (λ _. ftrue) on_finish
+          have [] [ "nothing" ] itself
+          _ ← invoking τ t
+              (the_row G B f rows (record {}) (has (calls_rows lower_rank f rows) refl) (tt, tt)
+                (one_step_row is_usize access _ _ ftrue (λ _. ftrue) refl (any_operation legal)))
+              tt [ "word", "law", "nothing" ] "found" refl is_within (passed_on B t _ suits)
+              (calls_down B 1) itself
+          _ ← obtain "found" itself
+          returning refl
+          leaving [] refl (plain_result G _ _ Value.unit λ _. tt)
+
+  on_replace : (expected new : ℕ) → Legal new → (old : ℕ) (W : View)
+      → mean (before (exchanges expected new) legal old W) ∗ emp
+        ⇛ mean (legal old) at W
+          ∗ mean (if_written (new_content (exchanges expected new) old) legal) ∗ mean (legal old)
+  on_replace expected new allowed old W = by do
+    begin [ "input", "_" ]
+    ok ← learn [ "input" ] (acquire W)
+    have [ "input" ] [ "input" ] (first _)
+    e ← split (matches old expected) λ e. do
+      finish [ "input" ]
+          (alone ⨾ mono itself (add_emp ⨾ mono
+            (give allowed ⨾ along (λ b. mean (if_written (cond b (some new) none) legal)) (sym e))
+            (give ok)))
+    finish [ "input" ]
+        (alone ⨾ mono itself (add_emp ⨾ mono
+          (along (λ b. mean (if_written (cond b (some new) none) legal)) (sym e))
+          (give ok)))
+
+  pub runtime-control-word-impl-Word-replace-by_hand : goals.runtime-control-word-impl-Word-replace
+  runtime-control-word-impl-Word-replace-by_hand G B x uses _ _ =
+      let all = goals.runtime-control-word-impl-Word-replace-uses in
+      let K = known_by G B.callees all uses in
+      let has = use_among G B.callees all uses in
+      let fact = fact_among G B.callees all uses in
+      let f = core.sync-atomic-updates-impl-Atomic-usize-2-compare_exchange-contract in
+      let rows = core.sync-atomic-updates-impl-Atomic-usize-2-compare_exchange-rows in
+      implementing_plain src.runtime-control-word-impl-Word-replace [] contracts.runtime-control-word-impl-Word-replace-contract none B x K refl
+        refl
+        λ no_limit g τ t lasts suits. do
+          let instance unlimited = no_limit
+          let instance calm = entered B t suits
+          let κ = g.0.ghost.0 0
+          let is_within = ⊑_trans lasts (meet_left κ B.witnesses.during)
+          let p = nth_pointer g.0.values 0
+          let expected = nth_number g.0.models 1
+          let new = nth_number g.0.models 2
+          let access : Comparison = record {
+            expected = expected;
+            new = new;
+            lifetime = κ;
+            address = p;
+            success = 3;
+            failure = 2;
+            are_orders = (omega, omega);
+          }
+          allowed ← learn [ "pre" ] (second _ ⨾ asked_possible _)
+          have [ "pre" ] [ "word", "numbers" ] (first _)
+          _ ← naming_size _ _ G 1 "numbers" refl
+          _ ← naming_size _ _ G 2 "numbers" refl
+          have [ "word" ] [ "word" ] (ref_out ⦃B = G.runtime.builtins⦄ κ types.runtime-control-word-Word-name _ _)
+          update [ "word", "alive" ] [ "word", "alive" ] (
+              look_under is_usize
+                (word_alignment (fact (of_the_host 1 SupportsAtomicPointers) refl)).aligned word_type
+                (λ _. words) τ (left_of g.0.models) p
+                (without_parameters types.runtime-control-word-Word-head control_word
+                  (has contracts.runtime-control-word-Word-ownership refl))
+                (λ _. itself) is_within)
+          is_place ← obtain "word" itself
+          past_copies refl
+          addressing refl is_place
+          rewriting_latest refl (
+              ap ptr (
+                known_start K (known_struct {types = [ atomic_type ]} K word_type refl) refl refl
+                  is_place.has_layout p))
+          assigning refl
+          assigning refl
+          keeping_each "law" legal (exchanges expected new) ftrue legal (on_replace expected new allowed.1.0.valid)
+          have [] [ "nothing" ] itself
+          _ ← invoking τ t
+              (the_row G B f rows (record {}) (has (calls_rows lower_rank f rows) refl) (tt, tt)
+                (comparison_row is_usize access _ _ ftrue legal refl (any_operation legal)))
+              tt [ "word", "law", "nothing" ] "found" refl is_within (passed_on B t _ suits)
+              (calls_down B 1) itself
+          found ← obtain "found" itself
+          valid ← obtain "found" itself
+          let size = Scalar (Ty.int (unsigned_word S.declarations.target))
+          let result = concrete_of (core_types.result-Result-name size size)
+          let answer : Bool → Value = λ b. aggregate result (cond b 0 1) (to_values [ a_usize found.0 ])
+          e ← split (matches found.0 expected) λ e. do
+            rewriting_latest refl (sym found.1 ∙ ap answer e)
+            past_copies refl
+            assigning refl
+            switching refl
+            past_copies refl
+            assigning refl
+            past_copies refl
+            returning refl
+            leaving [] refl (Written.plain_result G (Ty.int (unsigned_word S.declarations.target)) _ (a_usize found.0) λ _. valid)
+          rewriting_latest refl (sym found.1 ∙ ap answer e)
+          past_copies refl
+          assigning refl
+          switching refl
+          past_copies refl
+          assigning refl
+          past_copies refl
+          returning refl
+          leaving [] refl (Written.plain_result G (Ty.int (unsigned_word S.declarations.target)) _ (a_usize found.0) λ _. valid)

@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Progress ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.contracts use future-Future-Members, ops-Drop-Members
+from RattleGenerated.Prelude use Poll, Result, Ok, Err
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+
+mod _ {𝓁} {F T : Type 0} (f : future-Future-Members {𝓁, 𝓁} F T) where
+  abbrev pub Polling : F → Option F → Type 𝓁
+  Polling start slot = (now : F) × (slot ≡ some now) × f.reaches start now Poll.Pending
+
+  abbrev pub Running : Option F → Option F → Type 𝓁
+  Running start current = (s : F) × (start ≡ some s) × Polling s current
+
+  mod _ (d : ops-Drop-Members {𝓁, 𝓁} F) where
+    abbrev pub Completed : F → T → Type 𝓁
+    Completed start value = (last : F) × f.reaches start last (Poll.Ready value) × d.dropped last
+
+    abbrev pub Canceled : F → Type 𝓁
+    Canceled start = (last : F) × f.reaches start last Poll.Pending × d.dropped last
+
+    abbrev pub Produced : Option F → T → Type 𝓁
+    Produced start value = (s : F) × (start ≡ some s) × Completed s value
+
+    abbrev pub Stopped : Option F → Type 𝓁
+    Stopped start = (s : F) → start ≡ some s → Canceled s
+
+    abbrev pub Source : Option F → Option T → T → Type 𝓁
+    Source start stored value =
+      ((s : F) → start ≡ some s → Completed s value)
+      × (start ≡ none → stored ≡ some value)
+
+    abbrev pub Branch : Option F → Option T → Option F → Option T → Type 𝓁
+    Branch start stored current output =
+      (current ≡ none → output ≡ none → ⊥)
+      × ((x : F) → current ≡ some x → output ≡ none)
+      × ((x : F) → current ≡ some x → (s : F) × (start ≡ some s) × f.reaches s x Poll.Pending)
+      × ((v : T) → output ≡ some v → Source start stored v)
+
+abbrev pub Answer {𝓁} : {T E : Type 0} → (T → Type 𝓁) → Poll (Result T E) → Type 𝓁
+Answer _ Poll.Pending = Unit
+Answer _ (Poll.Ready (Err _)) = Unit
+Answer accepts (Poll.Ready (Ok v)) = accepts v
+
+abbrev pub Received : {T E : Type 0} → ℕ → ℕ → Poll (Result T E) → Type 0
+Received before after (Poll.Ready (Ok _)) = (before ≡ 0) × (after ≡ 1)
+Received _ _ _ = Unit

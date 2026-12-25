@@ -3,12 +3,15 @@ ROUNDS ?= 1
 export BUILD_DIR ROUNDS
 
 .NOTPARALLEL:
-.PHONY: all verify check test release dev sanitize stress echo clean faults
+.PHONY: all verify check proof-check test release dev sanitize stress echo clean faults
 
 all: verify
 
 verify:
 	bash tools/build.sh verify
+
+proof-check:
+	PYTHON="$(PYTHON)" bash tools/build.sh verify proof-check
 
 check test:
 	bash tools/build.sh verify suite

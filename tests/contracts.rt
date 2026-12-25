@@ -1,0 +1,218 @@
+use crate::require;
+use std::task::{Context, Poll, Waker};
+use nanio::{Either, Error, Result, Runtime, join, select, yield_now};
+use nanio::time::{Duration, timeout};
+use nanio::sync::{Mutex, MutexGuard, Permit, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, oneshot};
+
+#[partial]
+async fn delayed(value: u8, pause: bool) -> u8
+    ensures { result ≡ value }
+{
+    if pause { let _ = yield_now().await; }
+    value
+}
+
+#[partial]
+fn pair(rt: &Runtime, a: u8, b: u8, first: bool) -> Result<(u8, u8)>
+    ensures { (v : _) → result ≡ Ok v → v ≡ (a, b) }
+{
+    rt.block_on(join(delayed(a, first), delayed(b, !first)))
+}
+
+#[partial]
+async fn nested(a: u8, b: u8) -> (u8, u8)
+    ensures { result ≡ (a, b) }
+{
+    join(delayed(a, false), delayed(b, true)).await
+}
+
+#[partial]
+async fn assign(place: &mut u8, value: u8, pause: bool) -> u8
+    ensures { (result ≡ value) × (place.new ≡ value) }
+    canceled { place.new ≡ place.old }
+{
+    if pause { let _ = yield_now().await; }
+    *place = value;
+    value
+}
+
+#[partial]
+fn race(rt: &Runtime, a: &mut u8, b: &mut u8, first: bool) -> Result<Either<u8, u8>>
+    ensures {
+        elim result [
+            | Ok side ↦ elim side [
+                | inl v ↦ (v ≡ 31) × (a.new ≡ 31) × (b.new ≡ b.old)
+                | inr v ↦ (v ≡ 72) × (a.new ≡ a.old) × (b.new ≡ 72)
+            ]
+            | Err _ ↦ (a.new ≡ a.old) × (b.new ≡ b.old)
+        ]
+    }
+{
+    rt.block_on(select(assign(a, 31, first), assign(b, 72, false)))
+}
+
+#[partial]
+fn interrupted(rt: &Runtime, a: &mut u8, b: &mut u8, left: bool, right: bool) -> Result<Either<(u8, u8), u8>>
+    ensures progress {
+        elim result [
+            | Ok side ↦ elim side [
+                | inl pair ↦ (pair ≡ (13, 56)) × (a.new ≡ 13) × (b.new ≡ 56)
+                | inr v ↦ (v ≡ 7) × ((a.new ≡ 13) ⊎ (a.new ≡ a.old))
+                    × ((b.new ≡ 56) ⊎ (b.new ≡ b.old)) × ((a.new ≡ a.old) ⊎ (b.new ≡ b.old))
+            ]
+            | Err _ ↦ (a.new ≡ a.old) × (b.new ≡ b.old)
+        ]
+    }
+{
+    let both = join(assign(a, 13, left), assign(b, 56, right));
+    rt.block_on(select(both, delayed(7, false)))
+}
+
+#[partial]
+fn bounded(rt: &Runtime, place: &mut u8, duration: Duration) -> Result<Result<u8>>
+    ensures {
+        elim result [
+            | Ok answer ↦ elim answer [
+                | Ok v ↦ (v ≡ 19) × (place.new ≡ 19)
+                | Err _ ↦ place.new ≡ place.old
+            ]
+            | Err _ ↦ place.new ≡ place.old
+        ]
+    }
+{
+    rt.block_on(timeout(duration, assign(place, 19, false)))
+}
+
+#[partial]
+fn submitted(rt: &Runtime, value: u8) -> Result<u8>
+    ensures output { (v : _) → result ≡ Ok v → v ≡ value }
+{
+    rt.spawn_tracked(delayed(value, true))?.join()
+}
+
+#[partial]
+async fn children(owner: nanio::Handle, a: u8, b: u8) -> Result<(u8, u8)>
+    ensures outputs { (values : _) → result ≡ Ok values → values ≡ (a, b) }
+{
+    let left = owner.spawn_tracked(delayed(a, true))?;
+    let right = nanio::spawn_tracked(delayed(b, false))?;
+    let (x, y) = join(left, right).await;
+    Ok((x?, y?))
+}
+
+#[partial]
+fn read_twice(task: nanio::JoinHandle<u8>) -> (bool, bool)
+    ensures once { result.0 ≡ true → result.1 ≡ false }
+{
+    let mut task = Box::pin(task);
+    let mut cx = Context::from_waker(Waker::noop());
+    let first = matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(_)));
+    let second = matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(_)));
+    (first, second)
+}
+
+#[partial]
+fn try_twice(mut receiver: oneshot::Receiver<u8>) -> (bool, bool)
+    ensures single { result.0 ≡ true → result.1 ≢ true }
+{
+    (receiver.try_recv().is_ok(), receiver.try_recv().is_ok())
+}
+
+#[partial]
+pub async fn file_race(file: &nanio::fs::File, bytes: &mut [u8]) -> Either<Result<usize>, u8>
+    ensures settled {
+        elim result [
+            inl read ↦ (n : ℕ) → read ≡ Ok n → n ≤ length bytes.old
+            | inr _ ↦ bytes.new ≡ bytes.old
+        ]
+    }
+{
+    select(file.read_at(0, bytes), delayed(0, false)).await
+}
+
+fn update(guard: &mut MutexGuard<'_, u8>, value: u8) -> u8
+    ensures written { (guard.new ≡ Some value) × (result ≡ value) }
+{
+    **guard = value;
+    **guard
+}
+
+fn write(guard: &mut RwLockWriteGuard<'_, u8>, value: u8) -> u8
+    ensures written { (guard.new ≡ Some value) × (result ≡ value) }
+{
+    **guard = value;
+    **guard
+}
+
+fn observe(guard: &RwLockReadGuard<'_, u8>) -> u8
+    ensures value { result ≡ guard.now }
+{
+    **guard
+}
+
+#[partial]
+async fn permit<'a>(gate: &'a Semaphore, count: usize) -> Result<Permit<'a>>
+    ensures origin {
+        (part : _) → result ≡ Ok part → (part.owner ≡ gate) × (part.count ≡ count) × (0 < count)
+    }
+{
+    gate.acquire_many(count).await
+}
+
+#[partial]
+fn configured(workers: usize, depth: u32) -> Result<usize>
+    ensures width {
+        (n : _) → result ≡ Ok n → (n ≡ workers) × (0 < n) × (n ≤ 256) × (2 ≤ depth) × (depth ≤ 32768)
+    }
+{
+    Ok(Runtime::with_depth(workers, depth)?.metrics().workers)
+}
+
+#[partial]
+pub fn run() -> Result<()> {
+    let (tx, rx) = oneshot::channel::<u8>();
+    require(tx.send(17).is_ok() && try_twice(rx) == (true, false))?;
+    let mutex = Mutex::new(0u8);
+    require(update(&mut mutex.try_lock()?, 73) == 73)?;
+    require(*mutex.try_lock()? == 73)?;
+    let lock = RwLock::new(0u8);
+    require(write(&mut lock.try_write()?, 46) == 46)?;
+    require(observe(&lock.try_read()?) == 46)?;
+    require(configured(2, 2)? == 2)?;
+    require(configured(0, 2) == Err(Error::InvalidInput))?;
+    let rt = Runtime::new(1)?;
+    let gate = Semaphore::new(3);
+    let held = rt.block_on(permit(&gate, 2))??;
+    require(gate.available_permits() == 1)?;
+    drop(held);
+    require(gate.available_permits() == 3)?;
+    require(submitted(&rt, 83)? == 83)?;
+    let task = rt.spawn(delayed(21, false))?;
+    while !task.is_finished() { std::thread::yield_now(); }
+    require(read_twice(task) == (true, false))?;
+    require(rt.block_on(children(rt.handle(), 17, 32))?? == (17, 32))?;
+    require(pair(&rt, 37, 5, true)? == (37, 5))?;
+    require(pair(&rt, 3, 71, false)? == (3, 71))?;
+    require(rt.block_on(nested(95, 21))? == (95, 21))?;
+    let mut a = 0;
+    let mut b = 0;
+    require(matches!(race(&rt, &mut a, &mut b, false)?, Either::Left(31)))?;
+    require(a == 31 && b == 0)?;
+    a = 9;
+    require(matches!(race(&rt, &mut a, &mut b, true)?, Either::Right(72)))?;
+    require(a == 9 && b == 72)?;
+    let mut x = 1;
+    let mut y = 2;
+    require(matches!(interrupted(&rt, &mut x, &mut y, true, true)?, Either::Right(7)))?;
+    require((x, y) == (1, 2))?;
+    require(matches!(interrupted(&rt, &mut x, &mut y, false, true)?, Either::Right(7)))?;
+    require((x, y) == (13, 2))?;
+    x = 3;
+    require(matches!(interrupted(&rt, &mut x, &mut y, true, false)?, Either::Right(7)))?;
+    require((x, y) == (3, 56))?;
+    require(matches!(interrupted(&rt, &mut x, &mut y, false, false)?, Either::Left((13, 56))))?;
+    require((x, y) == (13, 56))?;
+    let invalid = Duration::from_secs(u64::MAX);
+    require(bounded(&rt, &mut a, invalid)? == Err(Error::InvalidInput) && a == 9)?;
+    require(bounded(&rt, &mut a, Duration::ZERO)?? == 19 && a == 19)
+}

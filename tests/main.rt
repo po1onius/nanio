@@ -2,6 +2,7 @@
 #![never_panics]
 #![targets("x86_64-linux")]
 
+mod contracts;
 mod io;
 mod scheduling;
 mod primitives;
@@ -24,6 +25,8 @@ fn require(ok: bool) -> Result<()> {
 #[partial]
 #[unconfined]
 fn run() -> Result<()> {
+    let _ = writeln!(std::io::stderr(), "正在验证跨轮询的结果与取消契约");
+    contracts::run()?;
     let _ = writeln!(std::io::stderr(), "正在验证多线程调度、定时与取消");
     scheduling::run()?;
     let _ = writeln!(std::io::stderr(), "正在验证同步原语和通道背压");

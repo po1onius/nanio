@@ -1,0 +1,423 @@
+use crate::{Error, Result, Signal};
+use std::marker::Model;
+
+const NONE: usize = usize::MAX;
+const RETAIN: usize = 256;
+
+#[derive(Drop)]
+pub(super) struct Ticket(usize);
+
+impl Ticket {
+    pub(super) fn new() -> Ticket
+        ensures { result ≡ 2 ^ 64 - 1 }
+    {
+        Ticket(NONE)
+    }
+
+    pub(super) fn empty(&self) -> bool
+        ensures { result ≡ eqb self.now (2 ^ 64 - 1) }
+    {
+        self.0 == NONE
+    }
+}
+
+impl Model for Ticket {
+    ghost Value = { ℕ };
+    ghost Ticket = { λ id. id };
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Grant {
+    One(usize),
+    Broadcast,
+}
+
+impl Model for Grant {
+    ghost Value = { Option ℕ };
+    ghost One = { λ count. Some count };
+    ghost Broadcast = { None };
+}
+
+#[derive(Drop)]
+enum Node<S> {
+    Free(usize),
+    Waiting { previous: usize, next: usize, count: usize, signal: S },
+    Assigned(Grant),
+}
+
+impl<S> Model for Node<S> {
+    ghost Value = { specs.waiters.Slot S };
+    ghost Free = { λ next. specs.waiters.free next };
+    ghost Waiting = { λ previous next count signal. specs.waiters.wait previous next count signal };
+    ghost Assigned = { λ grant. specs.waiters.held grant };
+}
+
+#[derive(Drop)]
+pub(super) struct Waiters {
+    line: Queue<Signal>,
+    ghost ordered: { specs.waiters.OrderedQueue line },
+    ghost reusable: { specs.waiters.Reusable line },
+    ghost counted: { line.live ≡ specs.waiters.live line.slots },
+}
+
+#[derive(Drop)]
+struct Queue<S> {
+    slots: Vec<Node<S>>,
+    first: usize,
+    last: usize,
+    free: usize,
+    live: usize,
+}
+
+impl<S> Model for Queue<S> {
+    ghost Value = { specs.waiters.Queue S };
+    ghost Queue = {
+        λ slots first last free live. record { slots = slots; first = first; last = last; free = free; live = live }
+    };
+}
+
+pub(super) struct Broadcast(Vec<Signal>);
+
+impl Model for Broadcast {
+    ghost Value = { List (Bool × ℕ) };
+    ghost Broadcast = { λ signals. signals };
+}
+
+impl Broadcast {
+    #[partial]
+    pub(super) fn send(self) {
+        for signal in self.0 { signal.wake_home(); }
+    }
+}
+
+pub(super) struct Drained(Vec<Node<Signal>>);
+
+impl Drained {
+    #[partial]
+    pub(super) fn wake_all(self) {
+        for node in self.0 {
+            if let Node::Waiting { signal, .. } = node { signal.wake_home(); }
+        }
+    }
+}
+
+impl Waiters {
+    pub(super) fn new() -> Waiters
+        ensures { result.line.slots ≡ [] }
+        ensures endpoints { (result.line.first ≡ specs.order.end) × (result.line.last ≡ specs.order.end) }
+    {
+        Waiters { line: Queue { slots: Vec::new(), first: NONE, last: NONE, free: NONE, live: 0 } }
+    }
+
+    pub(super) fn has_waiting(&self) -> bool
+        ensures head { result ≡ elim (specs.waiters.request self.now.line self.now.line.first) [ Some _ ↦ true | None ↦ false ] }
+        ensures present { result ≡ ltb 0 (specs.waiters.waiting self.now.line.slots) }
+        ensures { result ≡ not (eqb self.now.line.first (2 ^ 64 - 1)) }
+    {
+        self.line.first != NONE
+    }
+
+    pub(super) fn occupied(&self) -> bool
+        ensures { result ≡ ltb 0 (specs.waiters.live self.now.line.slots) }
+    {
+        self.line.live != 0
+    }
+
+    pub(super) fn register(&mut self, ticket: &mut Ticket, signal: Signal) -> Result<()>
+        ensures count {
+            specs.waiters.waiting self.new.line.slots ≡ specs.waiters.waiting self.old.line.slots
+                + elim result [ Ok _ ↦ cond (eqb ticket.old specs.order.end) 1 0 | Err _ ↦ 0 ]
+        }
+        ensures assigned { specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots }
+        ensures units { specs.waiters.reserved self.new.line.slots ≡ specs.waiters.reserved self.old.line.slots }
+    {
+        self.register_with(ticket, signal, 1)
+    }
+
+    pub(super) fn register_with(&mut self, ticket: &mut Ticket, signal: Signal, count: usize) -> Result<()>
+        ensures count {
+            specs.waiters.waiting self.new.line.slots ≡ specs.waiters.waiting self.old.line.slots
+                + elim result [ Ok _ ↦ cond (eqb ticket.old specs.order.end) 1 0 | Err _ ↦ 0 ]
+        }
+        ensures appended_request {
+            ticket.old ≡ specs.order.end → result ≡ Ok tt →
+            specs.waiters.request self.new.line ticket.new ≡ Some (count, signal)
+        }
+        ensures updated {
+            (n : ℕ) (old : _) → specs.waiters.request self.old.line ticket.old ≡ Some (n, old) →
+            result ≡ Ok tt → (ticket.new ≡ ticket.old) × (specs.waiters.request self.new.line ticket.new ≡ Some (n, signal))
+        }
+        ensures untouched {
+            (i : ℕ) → i ≢ ticket.new →
+            (specs.waiters.request self.new.line i ≡ specs.waiters.request self.old.line i)
+            × (specs.waiters.award self.new.line.slots i ≡ specs.waiters.award self.old.line.slots i)
+        }
+        ensures added {
+            specs.waiters.OrderedQueue self.old.line → ticket.old ≡ specs.order.end → result ≡ Ok tt →
+            specs.waiters.Adds self.old.line self.new.line ticket.new
+        }
+        ensures refreshed { (ticket.old ≡ specs.order.end → ⊥) → specs.waiters.Same self.old.line self.new.line }
+        ensures assigned { specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots }
+        ensures units { specs.waiters.reserved self.new.line.slots ≡ specs.waiters.reserved self.old.line.slots }
+    {
+        let line = &mut self.line;
+        if !ticket.empty() {
+            let Some(Node::Waiting { signal: old, .. }) = line.slots.get_mut(ticket.0) else {
+                return Err(Error::InvalidData);
+            };
+            *old = signal;
+            return Ok(());
+        }
+        let node = Node::Waiting { previous: line.last, next: NONE, count, signal };
+        let index = line.free;
+        let index = if let Some(free) = line.slots.get_mut(index) {
+            let Node::Free(next) = &*free else { return Err(Error::InvalidData); };
+            line.free = *next;
+            *free = node;
+            index
+        } else {
+            let index = line.slots.len();
+            line.slots.push(node);
+            index
+        };
+        if let Some(Node::Waiting { next, .. }) = line.slots.get_mut(line.last) {
+            *next = index;
+        } else {
+            line.first = index;
+        }
+        line.last = index;
+        line.live += 1;
+        ticket.0 = index;
+        Ok(())
+    }
+
+    pub(super) fn unregister(&mut self, ticket: &mut Ticket) -> Option<Grant>
+        ensures removed {
+            (specs.waiters.view self.old.line ticket.old).active ≡ true →
+            ticket.old ≢ specs.order.end → specs.waiters.Removes self.old.line self.new.line ticket.old
+        }
+        ensures kept {
+            (specs.waiters.view self.old.line ticket.old).active ≡ false →
+            specs.waiters.Same self.old.line self.new.line
+        }
+        ensures gone {
+            (specs.waiters.request self.new.line ticket.old ≡ None)
+            × (specs.waiters.award self.new.line.slots ticket.old ≡ None)
+        }
+        ensures untouched {
+            (i : ℕ) → i ≢ ticket.old →
+            (specs.waiters.request self.new.line i ≡ specs.waiters.request self.old.line i)
+            × (specs.waiters.award self.new.line.slots i ≡ specs.waiters.award self.old.line.slots i)
+        }
+        ensures waiting {
+            specs.waiters.waiting self.new.line.slots + elim (specs.waiters.request self.old.line ticket.old)
+                [ Some _ ↦ 1 | None ↦ 0 ] ≡ specs.waiters.waiting self.old.line.slots
+        }
+        ensures grant { result ≡ specs.waiters.award self.old.line.slots ticket.old }
+        ensures first {
+            result ≢ None → (self.new.line.first ≡ self.old.line.first)
+                × (specs.waiters.request self.new.line self.new.line.first ≡ specs.waiters.request self.old.line self.old.line.first)
+        }
+        ensures cleared { ticket.new ≡ 2 ^ 64 - 1 }
+        ensures assigned {
+            specs.waiters.assigned self.new.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+                ≡ specs.waiters.assigned self.old.line.slots
+        }
+        ensures units {
+            specs.waiters.reserved self.new.line.slots + specs.waiters.refund result
+                ≡ specs.waiters.reserved self.old.line.slots
+        }
+    {
+        let line = &mut self.line;
+        let index = std::mem::replace(&mut ticket.0, NONE);
+        let node = line.slots.get_mut(index)?;
+        if matches!(node, Node::Free(_)) { return None; }
+        let old = std::mem::replace(node, Node::Free(line.free));
+        line.free = index;
+        line.live -= 1;
+        let grant = match old {
+            Node::Waiting { previous, next, .. } => {
+                line.unlink(previous, next);
+                None
+            }
+            Node::Assigned(grant) => Some(grant),
+            Node::Free(_) => None,
+        };
+        self.compact();
+        grant
+    }
+
+    fn compact(&mut self)
+        ensures untouched {
+            (i : ℕ) → (specs.waiters.request self.new.line i ≡ specs.waiters.request self.old.line i)
+                × (specs.waiters.award self.new.line.slots i ≡ specs.waiters.award self.old.line.slots i)
+        }
+        ensures kept { specs.waiters.Same self.old.line self.new.line }
+        ensures waiting { specs.waiters.waiting self.new.line.slots ≡ specs.waiters.waiting self.old.line.slots }
+        ensures assigned { specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots }
+        ensures units { specs.waiters.reserved self.new.line.slots ≡ specs.waiters.reserved self.old.line.slots }
+    {
+        if self.line.live == 0 && self.line.slots.len() > RETAIN { *self = Waiters::new(); }
+    }
+
+    pub(super) fn assigned(&self, ticket: &Ticket) -> Option<Grant>
+        ensures { result ≡ specs.waiters.award self.now.line.slots ticket.now }
+    {
+        match self.line.slots.get(ticket.0)? {
+            Node::Assigned(grant) => Some(*grant),
+            _ => None,
+        }
+    }
+
+    pub(super) fn reserve(&mut self, available: usize) -> Option<(usize, Signal)>
+        ensures sent {
+            (n : ℕ) (s : _) → result ≡ Some (n, s) → specs.waiters.Sent false self.old.line self.new.line s
+        }
+        ensures granted {
+            (n : ℕ) (s : _) → specs.waiters.request self.old.line self.old.line.first ≡ Some (n, s) →
+            n ≤ available → (result ≡ Some (n, s)) ×
+            (specs.waiters.award self.new.line.slots self.old.line.first ≡ Some (Some n))
+        }
+        ensures kept { result ≡ None → self.new ≡ self.old }
+        ensures units {
+            specs.waiters.reserved self.new.line.slots ≡ specs.waiters.reserved self.old.line.slots
+                + elim result [ Some pair ↦ pair.0 | None ↦ 0 ]
+        }
+        ensures head {
+            (n : ℕ) (s : _) → result ≡ Some (n, s) → (p : ℕ) × (q : ℕ) ×
+                (specs.slots.at self.old.line.slots self.old.line.first ≡ Some (specs.waiters.wait p q n s))
+        }
+        ensures fits { (n : ℕ) (s : _) → result ≡ Some (n, s) → n ≤ available }
+        ensures waiting {
+            specs.waiters.waiting self.new.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ] ≡ specs.waiters.waiting self.old.line.slots
+        }
+        ensures assigned {
+            specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+        }
+    {
+        self.assign(available, false)
+    }
+
+    pub(super) fn one(&mut self) -> Option<Signal>
+        ensures granted {
+            (n : ℕ) (s : _) → specs.waiters.request self.old.line self.old.line.first ≡ Some (n, s) →
+            (result ≡ Some s) × (specs.waiters.award self.new.line.slots self.old.line.first ≡ Some (Some n))
+        }
+        ensures exhausted { result ≡ None → specs.waiters.waiting self.old.line.slots ≡ 0 }
+        ensures waiting {
+            specs.waiters.waiting self.new.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+                ≡ specs.waiters.waiting self.old.line.slots
+        }
+        ensures head {
+            (s : _) → result ≡ Some s → (count : _) ×
+                (specs.waiters.request self.old.line self.old.line.first ≡ Some (count, s))
+                × (specs.waiters.award self.new.line.slots self.old.line.first ≡ Some (Some count))
+        }
+        ensures assigned {
+            specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots
+                + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+        }
+    {
+        let (_, wake) = self.assign(usize::MAX, false)?;
+        Some(wake)
+    }
+
+    fn assign(&mut self, available: usize, broadcast: bool) -> Option<(usize, Signal)>
+        ensures exhausted { available ≡ specs.order.end → result ≡ None → specs.waiters.waiting self.old.line.slots ≡ 0 }
+        ensures sent {
+            (n : ℕ) (s : _) → result ≡ Some (n, s) →
+            specs.waiters.Sent broadcast self.old.line self.new.line s
+        }
+        ensures granted {
+            (n : ℕ) (s : _) → specs.waiters.request self.old.line self.old.line.first ≡ Some (n, s) →
+            n ≤ available → (result ≡ Some (n, s)) ×
+            (specs.waiters.award self.new.line.slots self.old.line.first ≡ Some (cond broadcast None (Some n)))
+        }
+        ensures untouched {
+            (i : ℕ) → i ≢ self.old.line.first →
+            (specs.waiters.request self.new.line i ≡ specs.waiters.request self.old.line i)
+            × (specs.waiters.award self.new.line.slots i ≡ specs.waiters.award self.old.line.slots i)
+        }
+        ensures kept { result ≡ None → self.new ≡ self.old }
+        ensures units {
+            specs.waiters.reserved self.new.line.slots ≡ specs.waiters.reserved self.old.line.slots
+                + cond broadcast 0 (elim result [ Some pair ↦ pair.0 | None ↦ 0 ])
+        }
+        ensures head {
+            (n : ℕ) (s : _) → result ≡ Some (n, s) → (p : ℕ) × (q : ℕ) ×
+                (specs.slots.at self.old.line.slots self.old.line.first ≡ Some (specs.waiters.wait p q n s))
+        }
+        ensures fits { (n : ℕ) (s : _) → result ≡ Some (n, s) → n ≤ available }
+        ensures waiting {
+            specs.waiters.waiting self.new.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ] ≡ specs.waiters.waiting self.old.line.slots
+        }
+        ensures assigned {
+            specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+        }
+    {
+        let line = &mut self.line;
+        let node = line.slots.get_mut(line.first)?;
+        let Node::Waiting { count, .. } = &*node else { return None; };
+        if *count > available { return None; }
+        let grant = if broadcast { Grant::Broadcast } else { Grant::One(*count) };
+        let old = std::mem::replace(node, Node::Assigned(grant));
+        let Node::Waiting { next, count, signal, .. } = old else { return None; };
+        line.first = next;
+        if let Some(Node::Waiting { previous, .. }) = line.slots.get_mut(next) {
+            *previous = NONE;
+        } else {
+            line.last = NONE;
+        }
+        Some((count, signal))
+    }
+
+    pub(super) fn broadcast(&mut self) -> Broadcast
+        ensures sent { specs.waiters.Batch true self.old.line self.new.line result }
+        ensures empty { specs.waiters.waiting self.new.line.slots ≡ 0 }
+        ensures units { specs.waiters.reserved self.new.line.slots ≡ specs.waiters.reserved self.old.line.slots }
+        ensures assigned {
+            specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots + length result
+        }
+        ensures signals { length result ≡ specs.waiters.waiting self.old.line.slots }
+    {
+        let mut wakes = Vec::new();
+        while let Some((_, signal)) = self.assign(usize::MAX, true) { wakes.push(signal); }
+        Broadcast(wakes)
+    }
+
+    pub(super) fn drain(&mut self) -> Drained
+        ensures { self.new.line.slots ≡ [] }
+    {
+        Drained(std::mem::replace(self, Waiters::new()).line.slots)
+    }
+}
+
+impl Queue<Signal> {
+    fn unlink(&mut self, previous: usize, next: usize)
+        ensures untouched {
+            (i : ℕ) → (specs.waiters.request self.new i ≡ specs.waiters.request self.old i)
+                × (specs.waiters.award self.new.slots i ≡ specs.waiters.award self.old.slots i)
+        }
+        ensures stitched {
+            specs.order.Stitched (specs.waiters.view self.old) (specs.waiters.view self.new) previous next
+        }
+        ensures links { (i : ℕ) → specs.waiters.holes self.new i ≡ specs.waiters.holes self.old i }
+        ensures length_same { length self.new.slots ≡ length self.old.slots }
+        ensures free { self.new.free ≡ self.old.free }
+        ensures waiting { specs.waiters.waiting self.new.slots ≡ specs.waiters.waiting self.old.slots }
+        ensures assigned { specs.waiters.assigned self.new.slots ≡ specs.waiters.assigned self.old.slots }
+        ensures units { specs.waiters.reserved self.new.slots ≡ specs.waiters.reserved self.old.slots }
+        ensures same { self.new.live ≡ self.old.live }
+    {
+        if let Some(Node::Waiting { next: after, .. }) = self.slots.get_mut(previous) {
+            *after = next;
+        } else {
+            self.first = next;
+        }
+        if let Some(Node::Waiting { previous: before, .. }) = self.slots.get_mut(next) {
+            *before = previous;
+        } else {
+            self.last = previous;
+        }
+    }
+}

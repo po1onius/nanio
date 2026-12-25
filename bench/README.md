@@ -1,12 +1,12 @@
 # nanio 与 Tokio 的性能对比
 
-当前套件覆盖 28 种负载。[Rattle](mixed.rt) 和 [Tokio](tokio/src/mixed.rs) 的混合负载让发送方在计算和发送消息期间同时等待 TCP 连接，考察有在途 I/O 时能否利用多个工作线程。报告同时列出独立测量的每次操作 CPU 时间、主动上下文切换和平均使用核数。复跑本次改动前的基线可用 `make bench-compare BENCH_REV=b2dfb7a`。
+当前套件覆盖 28 种负载。[Rattle](mixed.rt) 和 [Tokio](tokio/src/mixed.rs) 的混合负载让发送方在计算和发送消息期间同时等待 TCP 连接，考察有在途 I/O 时能否利用多个工作线程。报告同时列出独立测量的每次操作 CPU 时间、主动上下文切换和平均使用核数。复跑证明架构重构前的基线可用 `make bench-compare BENCH_REV=efbf1e2`。
 
-[本轮报告](extended/report.md) · [逐轮数据](extended/rounds.csv) · [统计汇总](extended/summary.csv) · [环境与工作量](extended/environment.json) · [CPU 测量](extended/cpu.csv) · [亲和性对照](extended/affinity.csv)
+[重构前报告](extended/report.md) · [逐轮数据](extended/rounds.csv) · [统计汇总](extended/summary.csv) · [环境与工作量](extended/environment.json) · [CPU 测量](extended/cpu.csv) · [亲和性对照](extended/affinity.csv)
 
-## 本轮对照
+## 重构前的对照
 
-在 AMD Ryzen 7 H 255 上交错运行 `b2dfb7a`、本次工作区和 Tokio 1.55.0。文件读取另测同一 Tokio 版本的实验性 io_uring 构建。两份 nanio 使用相同的 [Rattle 入口](main.rt)和[混合负载模块](mixed.rt)。环境记录中的 `revision` 是测量时的 HEAD，`runtime_modified` 表明工作区有改动。构建记录分别保存源码、负载、脚本和二进制的 SHA-256 摘要。
+在 AMD Ryzen 7 H 255 上交错运行 `b2dfb7a`、当时的工作区和 Tokio 1.55.0。文件读取另测同一 Tokio 版本的实验性 io_uring 构建。两份 nanio 使用相同的 [Rattle 入口](main.rt)和[混合负载模块](mixed.rt)。环境记录中的 `revision` 是测量时的 HEAD，`runtime_modified` 表明工作区有改动。构建记录分别保存源码、负载、脚本和二进制的 SHA-256 摘要。
 
 28 种负载分别使用 1 和 4 个工作线程，每组 24 轮，共 4,224 个主测试进程样本。下表选取 4 个工作线程的结果，倍数为同一轮内当前版吞吐除以 `b2dfb7a` 吞吐后取中位数。区间为第一和第三四分位数。
 

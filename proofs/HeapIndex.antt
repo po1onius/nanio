@@ -1,0 +1,50 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌
+from Rattle.nanio.specs.Heap use Alarm, Heap, Linked, Open, Tracked, fill, Removed, Inserted
+from std.Option use some
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+pub different : (h : Heap) (p q : ℕ) → Linked h → p < h.size → q < h.size → p ≢ q →
+    (h.read p).id ≢ (h.read q).id
+unfolding Linked
+different h p q linked pi qi diff = grind only (linked.0 p pi, linked.0 q qi, diff)
+
+pub shift : (h : Heap) (p q : ℕ) (a x : Alarm) → Open h p a →
+    q < h.size → p ≢ q → h.read q ≡ x →
+    Open (fill h p x) q a
+unfolding Linked
+shift h p q a x (pi, track, linked) qi diff read =
+    let apart : a.id ≢ x.id = grind only (different (fill h p a) p q linked pi qi diff, diff, read) in
+    (qi, (track.0, grind only (track.1, apart)),
+      (λ i lt. grind only (linked.0, pi, qi, lt, diff, apart, read),
+       λ id i at there. grind only (linked.1 id i at, linked.0 q qi, there, pi, qi, diff, apart, read)))
+
+pub tracked : (h : Heap) (p q : ℕ) (a x : Alarm) → Open h p a →
+    q < h.size → p ≢ q → h.read q ≡ x → Tracked h x
+unfolding Linked
+tracked h p q a x (pi, track, linked) qi diff read =
+    let apart = different (fill h p a) p q linked pi qi diff in
+    (q, grind only (linked.0 q qi, diff, read, apart))
+
+pub append : (h t : Heap) (a : Alarm) → Linked h → Inserted h t a → Open t h.size a
+unfolding Linked
+append h t a linked added =
+    (grind, (h.size, grind),
+      (λ i lt. grind, λ id i at there. grind))
+
+pub truncate : (h t : Heap) (a : Alarm) → Linked h → Removed h t t.size a → Linked t
+unfolding Linked
+truncate h t a linked cut = (λ i lt.
+    let apart = different h i t.size linked (omega) (omega) (grind) in
+    grind, λ id i at there. grind)
+
+pub shorten : (h t : Heap) (p : ℕ) (a : Alarm) →
+    Linked h → Removed h t p a → p < t.size → Open t p a
+unfolding Linked
+shorten h t p a linked cut before =
+    let apart = different h p t.size linked (omega) (omega) (grind) in
+    (before, (t.size, grind),
+      (λ i lt.
+         let fresh = λ (e : i ≢ p). different h i p linked (omega) (omega) e in
+         grind,
+       λ id i at there. grind))

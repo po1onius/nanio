@@ -1,0 +1,33 @@
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌/◌
+from native.List use length
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+pub record Config : Type 0 where
+  pub depth : ℕ
+  pub workers : ℕ
+
+pub data Activity : Type 0 where
+  idle running condvar ring signaled : Activity
+
+pub data Notice : Type 0 where
+  quiet notify interrupt : Notice
+
+abbrev pub signal : Activity → Notice
+signal condvar = notify
+signal ring = interrupt
+signal _ = quiet
+
+abbrev pub notified : Activity → Activity
+notified condvar = idle
+notified ring = signaled
+notified other = other
+
+abbrev pub amount : ℕ → ℕ
+amount n = min ((n + 1) / 2) 32
+
+abbrev pub Moved : {R : Type 0} → List R → List R → List R → List R → ℕ → Type 0
+Moved source target leftover received n =
+    (source ++ target ≡ leftover ++ received)
+    × (length leftover + n ≡ length source)
+    × (length target + n ≡ length received)

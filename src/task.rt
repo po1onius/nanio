@@ -15,6 +15,8 @@ impl<F> std::marker::Model for Active<F> {
 }
 
 impl<F: Drop> Drop for Active<F> {
+    ghost dropped = { λ slot. (f : F) → slot ≡ Some f → F-Drop.dropped f };
+
     #[partial]
     fn drop(&pin mut self)
         panics_only_if { (f : F) × (self ≡ Some f) × F-Drop.drop-allows this-call f panic };
@@ -31,6 +33,7 @@ impl<F: Work> Active<F> {
 
     pub fn pending(&self) -> bool
         ensures { result ≡ false → self.now ≡ None }
+        ensures running { result ≡ true → self.now ≡ None → ⊥ }
         total_if { ⊤ }
         panics_only_if { ⊥ }
     {
@@ -39,7 +42,8 @@ impl<F: Work> Active<F> {
 
     #[partial]
     pub fn cancel(&pin mut self)
-        ensures { self.new ≡ None }
+        ensures discarded { (f : F) → self.old ≡ Some f → F-Drop.dropped f }
+        ensures done { self.new ≡ None }
         panics_only_if { specs.Active F-Future F-Drop self.old → ⊥ }
     {
         *self = Active::Done;
@@ -47,6 +51,18 @@ impl<F: Work> Active<F> {
 
     #[partial]
     pub fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<F::Output>
+        ensures pending_at {
+            (s : F) → specs.Polling F-Future s self.old → result ≡ Poll.Pending → specs.Polling F-Future s self.new
+        }
+        ensures completed {
+            (s : F) → specs.Polling F-Future s self.old → (v : _) → result ≡ Poll.Ready v →
+            specs.Completed F-Future F-Drop s v
+        }
+        ensures witness {
+            (v : _) → result ≡ Poll.Ready v → (s : F) × specs.Completed F-Future F-Drop s v
+        }
+        ensures suspended { result ≡ Poll.Pending → self.new ≡ None → self.old ≡ None }
+        ensures inactive { self.old ≡ None → (result ≡ Poll.Pending) × (self.new ≡ None) }
         ensures next { specs.Active F-Future F-Drop self.old → specs.Active F-Future F-Drop self.new }
         ensures ready { (v : _) → result ≡ Poll.Ready v → self.new ≡ None }
         panics_only_if { specs.Active F-Future F-Drop self.old → ⊥ }
@@ -68,6 +84,12 @@ pub enum Either<L, R> {
     Right(R),
 }
 
+impl<L, R> std::marker::Model for Either<L, R> {
+    ghost Value = { L ⊎ R };
+    ghost Left = { λ v. inl v };
+    ghost Right = { λ v. inr v };
+}
+
 pub struct Select<A: Work, B: Work> {
     pin left: Active<A>,
     pin right: Active<B>,
@@ -76,8 +98,11 @@ pub struct Select<A: Work, B: Work> {
 pub fn select<A: Work, B: Work>(left: A, right: B) -> Select<A, B>
     requires left_ready { specs.SafeAt A-Future A-Drop left left }
     requires right_ready { specs.SafeAt B-Future B-Drop right right }
+    ensures initialized { (result.left ≡ Some left) × (result.right ≡ Some right) }
     ensures left_live { specs.Active A-Future A-Drop result.left }
     ensures right_live { specs.Active B-Future B-Drop result.right }
+    ensures left_pending { specs.Running A-Future result.left result.left }
+    ensures right_pending { specs.Running B-Future result.right result.right }
     total_if { ⊤ }
     panics_only_if { ⊥ }
 {
@@ -85,6 +110,11 @@ pub fn select<A: Work, B: Work>(left: A, right: B) -> Select<A, B>
 }
 
 impl<A: Work, B: Work> Drop for Select<A, B> {
+    ghost dropped = {
+        λ x. ((a : A) → x.left ≡ Some a → A-Drop.dropped a)
+            × ((b : B) → x.right ≡ Some b → B-Drop.dropped b)
+    };
+
     #[partial]
     fn drop(&pin mut self)
         panics_only_if { (specs.Active A-Future A-Drop self.left × specs.Active B-Future B-Drop self.right) → ⊥ };
@@ -94,9 +124,13 @@ impl<A: Work, B: Work> Future for Select<A, B> {
     type Output = Either<A::Output, B::Output>;
 
     ghost reaches = {
-        λ _ now status. elim status [
+        λ start now status. elim status [
             | Poll.Pending ↦ specs.Active A-Future A-Drop now.left × specs.Active B-Future B-Drop now.right
-            | Poll.Ready _ ↦ Lift ((now.left ≡ None) × (now.right ≡ None))
+                × specs.Running A-Future start.left now.left × specs.Running B-Future start.right now.right
+            | Poll.Ready side ↦ (now.left ≡ None) × (now.right ≡ None) × elim side [
+                | inl v ↦ specs.Produced A-Future A-Drop start.left v × specs.Stopped B-Future B-Drop start.right
+                | inr v ↦ specs.Stopped A-Future A-Drop start.left × specs.Produced B-Future B-Drop start.right v
+            ]
         ]
     };
 
@@ -128,12 +162,29 @@ struct Stored<F: Work> {
 impl<F: Work> Stored<F> {
     #[partial]
     fn put(&mut self, value: F::Output)
+        ensures saved { self.new.output ≡ Some value }
         panics_only_if { ⊥ }
     {
         self.output = Some(value);
     }
 
+    #[partial]
+    fn advance(&mut self, task: &pin mut Active<F>, cx: &mut Context<'_>)
+        ensures preserves {
+            (start : Option F) (stored : Option F-Output) →
+            specs.Branch F-Future F-Drop start stored task.old self.old.output →
+            specs.Branch F-Future F-Drop start stored task.new self.new.output
+        }
+        ensures active { specs.Active F-Future F-Drop task.old → specs.Active F-Future F-Drop task.new }
+        panics_only_if { specs.Active F-Future F-Drop task.old → ⊥ }
+    {
+        if let Poll::Ready(value) = task.poll(cx) {
+            self.put(value);
+        }
+    }
+
     fn take(&mut self) -> Option<F::Output>
+        ensures taken { (result ≡ self.old.output) × (self.new.output ≡ None) }
         ensures { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
         total_if { ⊤ }
         panics_only_if { ⊥ }
@@ -159,8 +210,14 @@ pub fn join<A: Work, B: Work>(left: A, right: B) -> Join<A, B>
     requires right_ready { specs.SafeAt B-Future B-Drop right right }
     requires left_safe { (call : _) (it : _) → A-Output-Drop.drop-allows call it panic → ⊥ }
     requires right_safe { (call : _) (it : _) → B-Output-Drop.drop-allows call it panic → ⊥ }
+    ensures initialized {
+        (result.left ≡ Some left) × (result.right ≡ Some right)
+        × (result.first.output ≡ None) × (result.second.output ≡ None)
+    }
     ensures left_live { specs.Active A-Future A-Drop result.left }
     ensures right_live { specs.Active B-Future B-Drop result.right }
+    ensures left_pending { specs.Branch A-Future A-Drop result.left None result.left None }
+    ensures right_pending { specs.Branch B-Future B-Drop result.right None result.right None }
     total_if { ⊤ }
     panics_only_if { ⊥ }
 {
@@ -171,6 +228,11 @@ pub fn join<A: Work, B: Work>(left: A, right: B) -> Join<A, B>
 }
 
 impl<A: Work, B: Work> Drop for Join<A, B> {
+    ghost dropped = {
+        λ x. ((a : A) → x.left ≡ Some a → A-Drop.dropped a)
+            × ((b : B) → x.right ≡ Some b → B-Drop.dropped b)
+    };
+
     #[partial]
     fn drop(&pin mut self)
         panics_only_if { (specs.Active A-Future A-Drop self.left × specs.Active B-Future B-Drop self.right) → ⊥ };
@@ -180,9 +242,16 @@ impl<A: Work, B: Work> Future for Join<A, B> {
     type Output = (A::Output, B::Output);
 
     ghost reaches = {
-        λ _ now status. elim status [
+        λ start now status. elim status [
             | Poll.Pending ↦ specs.Active A-Future A-Drop now.left × specs.Active B-Future B-Drop now.right
-            | Poll.Ready _ ↦ Lift ((now.left ≡ None) × (now.right ≡ None))
+                × specs.Branch A-Future A-Drop start.left start.first.output now.left now.first.output
+                × specs.Branch B-Future B-Drop start.right start.second.output now.right now.second.output
+                × (now.left ≡ None → now.right ≡ None → ⊥)
+            | Poll.Ready pair ↦
+                (now.left ≡ None) × (now.right ≡ None)
+                × (now.first.output ≡ None) × (now.second.output ≡ None)
+                × specs.Source A-Future A-Drop start.left start.first.output pair.0
+                × specs.Source B-Future B-Drop start.right start.second.output pair.1
         ]
     };
 
@@ -190,12 +259,8 @@ impl<A: Work, B: Work> Future for Join<A, B> {
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output>
         panics_only_if { (specs.Active A-Future A-Drop self.old.left × specs.Active B-Future B-Drop self.old.right) → ⊥ }
     {
-        if let Poll::Ready(value) = self.left.poll(cx) {
-            self.first.put(value);
-        }
-        if let Poll::Ready(value) = self.right.poll(cx) {
-            self.second.put(value);
-        }
+        self.first.advance(&pin mut self.left, cx);
+        self.second.advance(&pin mut self.right, cx);
         if self.left.pending() { return Poll::Pending; }
         if self.right.pending() { return Poll::Pending; }
         if let (Some(left), Some(right)) = (self.first.take(), self.second.take()) {

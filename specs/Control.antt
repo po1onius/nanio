@@ -1,0 +1,54 @@
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌/◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, true
+from std.Logic use ◌≢◌, ◌⊎◌, ◌↔◌
+from std.Path use ◌≡◌
+
+pub data Route : Type 0 where
+  finished coalesced standard : Route
+  restore : ℕ → ℕ → Route
+
+abbrev pub Legal : ℕ → Type 0
+Legal word =
+    (word < 12 ⊎ 2048 ≤ word)
+    × word % 4 ≢ 2
+    × (4 ≤ word % 8 → word < 8)
+
+abbrev pub route : ℕ → Route
+route word =
+    cond (leb 4 (word % 8)) finished (
+      cond (eqb (word % 2) 1) coalesced (
+        cond (eqb word 0) coalesced (
+          cond (eqb word 8) standard (restore (word / 8 % 256) (word / 2048 - 1)))))
+
+abbrev pub Requested : ℕ → Bool → ℕ → Type 0
+Requested before cancel after =
+    (after / 4 ≡ before / 4)
+    × (after % 2 ≡ 1)
+    × (after % 4 ≡ 3 ↔ (cancel ≡ true ⊎ 2 ≤ before % 4))
+
+abbrev pub cancelled : ℕ → Bool
+cancelled word = leb 2 (word % 4)
+
+abbrev pub Parked : ℕ → Type 0
+Parked key = (key % 8 ≡ 0) × (key ≡ 8 ⊎ 2048 ≤ key)
+
+unfoldable pub Further : ℕ → ℕ → ℕ → Type 0
+Further start last zero = last ≡ start
+Further start last (suc n) =
+    (prev : ℕ) × (cancel : Bool) × Further start prev n × Requested prev cancel last
+
+abbrev pub Latched : ℕ → Bool → ℕ → Type 0
+Latched before cancel last =
+    Legal last × (last ≢ 0) × (last / 4 ≡ before / 4)
+    × ((cancel ≡ true ⊎ cancelled before ≡ true) → cancelled last ≡ true)
+    × (route last ≡ cond (leb 4 (before % 8)) finished coalesced)
+
+abbrev pub Preserved : ℕ → Bool → ℕ → Type 0
+Preserved before cancel after =
+    (n last : ℕ) → Further after last n → Latched before cancel last
+
+abbrev pub Change : ℕ → ℕ → Type 0
+Change before after =
+    ((before ≡ 0) × Parked after)
+    ⊎ ((cancel : Bool) × Requested before cancel after × Preserved before cancel after)

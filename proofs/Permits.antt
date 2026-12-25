@@ -1,0 +1,65 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Permits {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Threads.Algebra.Parts use IsAlgebra, IsValid, invalid
+from RattleOwnership.Model use Model, number, number_of, pair
+from Rattle.nanio.specs.Permits use claim, combine, collect, accounting
+use Rattle.nanio.crate.needs {𝓁} as needs
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+commutes : (a b : Model) → combine a b ≡ combine b a
+commutes (number zero) (number zero) = refl
+commutes (number zero) (number (suc _)) = refl
+commutes (number zero) (pair _ _) = refl
+commutes (number (suc _)) (number zero) = refl
+commutes (number (suc x)) (number (suc y)) = ap claim (omega)
+commutes (number (suc _)) (pair _ _) = refl
+commutes (pair _ _) (number zero) = refl
+commutes (pair _ _) (number (suc _)) = refl
+commutes (pair _ _) (pair _ _) = refl
+
+collect_twice : (n x y : ℕ) → combine (collect n x) (claim y) ≡ collect n (x + y)
+collect_twice n x y = grind
+
+two_balances : (n x : ℕ) (a b : Model) → combine (collect n x) (pair a b) ≡ invalid
+two_balances n x a b = grind
+
+invalid_right : (a : Model) → combine a invalid ≡ invalid
+invalid_right (number zero) = refl
+invalid_right (number (suc _)) = refl
+invalid_right (pair _ _) = refl
+
+invalid_left : (a : Model) → combine invalid a ≡ invalid
+invalid_left a = commutes invalid a ∙ invalid_right a
+
+associates : (a b c : Model) → combine (combine a b) c ≡ combine a (combine b c)
+associates (number zero) b c = ap (λ x. combine x c) (invalid_left b) ∙ invalid_left c ∙ sym (invalid_left (combine b c))
+associates a (number zero) c = ap (λ x. combine x c) (invalid_right a) ∙ invalid_left c
+    ∙ sym (ap (combine a) (invalid_left c) ∙ invalid_right a)
+associates a b (number zero) = invalid_right (combine a b) ∙ sym (ap (combine a) (invalid_right b) ∙ invalid_right a)
+associates (number (suc x)) (number (suc y)) (number (suc z)) = ap claim (omega)
+associates (number (suc x)) (number (suc y)) (pair z _) =
+    ap (collect (number_of z)) (omega) ∙ sym (collect_twice (number_of z) y x) ∙ commutes (collect (number_of z) y) (claim x)
+associates (number (suc x)) (pair y _) (number (suc z)) = collect_twice (number_of y) x z
+    ∙ ap (collect (number_of y)) (omega) ∙ sym (collect_twice (number_of y) z x) ∙ commutes (collect (number_of y) z) (claim x)
+associates (number (suc x)) (pair y _) (pair a b) = two_balances (number_of y) x a b
+associates (pair x _) (number (suc y)) (number (suc z)) = collect_twice (number_of x) y z
+associates (pair x a) (number (suc y)) (pair z b) = two_balances (number_of x) y z b
+    ∙ sym (commutes (pair x a) (collect (number_of z) y) ∙ two_balances (number_of z) y x a)
+associates (pair x a) (pair y b) (number (suc z)) = sym (commutes (pair x a) (collect (number_of y) z) ∙ two_balances (number_of y) z x a)
+associates (pair _ _) (pair _ _) (pair _ _) = refl
+
+valid_right : (a b : Model) → IsValid (combine a b) → IsValid b
+valid_right a (number zero) eq = subst IsValid (invalid_right a) eq
+valid_right _ (number (suc _)) _ = refl
+valid_right _ (pair _ _) _ = refl
+
+laws : IsAlgebra accounting
+laws = (commutes, associates, valid_right)
+
+pub sync-ledger-issue-split-balance-requires-clause-laws : needs.sync-ledger-issue-split-balance-requires-clause-laws-goal
+sync-ledger-issue-split-balance-requires-clause-laws _ = laws
+
+pub sync-ledger-repay-exchange-requires-clause-laws : needs.sync-ledger-repay-exchange-requires-clause-laws-goal
+sync-ledger-repay-exchange-requires-clause-laws _ = laws

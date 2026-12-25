@@ -4,7 +4,10 @@ use crate::driver::{Io, SLEEP};
 use crate::{Error, Result, checked, ffi};
 pub use std::time::Duration;
 
-fn nanos(duration: Duration) -> Result<u64> {
+fn nanos(duration: Duration) -> Result<u64>
+    ensures precise { (n : ℕ) → result ≡ Ok n → (n ≡ specs.nanos duration) × (n < 2 ^ 63) }
+    ensures supported { specs.nanos duration < 2 ^ 63 → result ≡ Ok (specs.nanos duration) }
+{
     let value = u64::try_from(duration.as_nanos()).map_err(|_| Error::InvalidInput)?;
     if value > i64::MAX as u64 { Err(Error::InvalidInput) } else { Ok(value) }
 }
@@ -39,17 +42,29 @@ pub async fn sleep_until(deadline: Duration) -> Result<()> {
 pub struct Interval {
     next: Duration,
     period: Duration,
+    ghost positive: { 0 < specs.nanos period },
 }
 
 #[partial]
-pub fn interval(period: Duration) -> Result<Interval> {
+pub fn interval(period: Duration) -> Result<Interval>
+    ensures step { (it : _) → result ≡ Ok it → (it.period ≡ period) × (0 < specs.nanos period) }
+{
     if period.is_zero() { return Err(Error::InvalidInput); }
     Ok(Interval { next: now()?, period })
 }
 
 impl Interval {
     #[partial]
-    pub async fn tick(&mut self) -> Result<Duration> {
+    pub async fn tick(&mut self) -> Result<Duration>
+        ensures period { self.new.period ≡ self.old.period }
+        ensures scheduled {
+            (at : _) → result ≡ Ok at → (at ≡ self.old.next)
+                × (specs.nanos self.new.next ≡ specs.nanos at + specs.nanos self.old.period)
+                × (specs.nanos at < specs.nanos self.new.next)
+        }
+        ensures failed { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        canceled { self.new ≡ self.old }
+    {
         let deadline = self.next;
         sleep_until(deadline).await?;
         self.next = deadline.checked_add(self.period).ok_or(Error::Exhausted)?;
@@ -64,7 +79,8 @@ pub struct Timeout<F: Work> {
 
 pub fn timeout<F: Work>(duration: Duration, future: F) -> Timeout<F>
     requires ready { specs.SafeAt F-Future F-Drop future future }
-    ensures { specs.Active F-Future F-Drop result.future }
+    ensures initial { result.future ≡ Some future }
+    ensures live { specs.Active F-Future F-Drop result.future }
     total_if { ⊤ }
     panics_only_if { ⊥ }
 {
@@ -76,6 +92,8 @@ pub fn timeout<F: Work>(duration: Duration, future: F) -> Timeout<F>
 }
 
 impl<F: Work> Drop for Timeout<F> {
+    ghost dropped = { λ x. (f : F) → x.future ≡ Some f → F-Drop.dropped f };
+
     #[partial]
     fn drop(&pin mut self) panics_only_if { specs.Active F-Future F-Drop self.future → ⊥ };
 }
@@ -83,9 +101,12 @@ impl<F: Work> Drop for Timeout<F> {
 impl<F: Work> Future for Timeout<F> {
     type Output = Result<F::Output>;
     ghost reaches = {
-        λ _ now status. elim status [
-            | Poll.Pending ↦ specs.Active F-Future F-Drop now.future
-            | Poll.Ready _ ↦ Lift (now.future ≡ None)
+        λ start now status. elim status [
+            | Poll.Pending ↦ specs.Active F-Future F-Drop now.future × specs.Running F-Future start.future now.future
+            | Poll.Ready value ↦ (now.future ≡ None) × elim value [
+                | Ok v ↦ specs.Produced F-Future F-Drop start.future v
+                | Err _ ↦ specs.Stopped F-Future F-Drop start.future
+            ]
         ]
     };
 

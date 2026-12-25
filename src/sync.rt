@@ -1,7 +1,9 @@
+mod ledger;
 mod mutex;
 mod rwlock;
 mod notify;
 mod semaphore;
+mod waiters;
 pub mod mpsc;
 pub mod oneshot;
 
@@ -10,159 +12,21 @@ pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub use notify::{Notified, Notify};
 pub use semaphore::{Acquire, Permit, Semaphore};
 
-use crate::{Error, Result, Signal};
+use crate::Signal;
+use waiters::{Grant, Ticket, Waiters};
 
-const NONE: usize = usize::MAX;
+struct Wake(Option<Signal>);
 
-#[derive(Drop)]
-enum Notice {
-    Waiting(Signal),
-    Assigned(bool),
-    Vacant,
+impl std::marker::Model for Wake {
+    ghost Value = { Option (Bool × ℕ) };
+    ghost Wake = { λ next. next };
 }
 
-#[derive(Drop)]
-struct Node<T> {
-    request: T,
-    previous: usize,
-    next: usize,
-    notice: Notice,
-}
-
-#[derive(Drop)]
-struct Waiters<T = ()> {
-    slots: Vec<Node<T>>,
-    first: usize,
-    live: usize,
-    last: usize,
-    free: usize,
-}
-
-impl Waiters {
-    fn register(&mut self, ticket: &mut Option<usize>, signal: Signal) -> Result<()> {
-        self.register_with(ticket, signal, ())
-    }
-}
-
-impl<T: Drop> Waiters<T> {
-    fn new() -> Waiters<T> {
-        Waiters { slots: Vec::new(), first: NONE, live: 0, last: NONE, free: NONE }
-    }
-
-    fn has_waiting(&self) -> bool {
-        self.first != NONE
-    }
-
-    fn turn(&self, ticket: Option<usize>) -> bool {
-        !self.has_waiting() || ticket == Some(self.first)
-    }
-
-    fn register_with(&mut self, ticket: &mut Option<usize>, signal: Signal, request: T) -> Result<()> {
-        if let Some(index) = *ticket {
-            let node = self.slots.get_mut(index).ok_or(Error::InvalidData)?;
-            if !matches!(node.notice, Notice::Waiting(_)) { return Err(Error::InvalidData); }
-            node.notice = Notice::Waiting(signal);
-            return Ok(());
-        }
-        let node = Node { request, previous: self.last, next: NONE, notice: Notice::Waiting(signal) };
-        let index = if let Some(free) = self.slots.get_mut(self.free) {
-            let index = self.free;
-            self.free = free.next;
-            *free = node;
-            index
-        } else {
-            let index = self.slots.len();
-            self.slots.push(node);
-            index
-        };
-        if let Some(last) = self.slots.get_mut(self.last) {
-            last.next = index;
-        } else {
-            self.first = index;
-        }
-        self.last = index;
-        self.live = self.live.saturating_add(1);
-        *ticket = Some(index);
-        Ok(())
-    }
-
-    fn unlink(&mut self, previous: usize, next: usize) {
-        if let Some(node) = self.slots.get_mut(previous) {
-            node.next = next;
-        } else {
-            self.first = next;
-        }
-        if let Some(node) = self.slots.get_mut(next) {
-            node.previous = previous;
-        } else {
-            self.last = previous;
-        }
-    }
-
-    fn unregister(&mut self, ticket: &mut Option<usize>) -> Option<bool> {
-        let index = ticket.take()?;
-        let node = self.slots.get_mut(index)?;
-        if matches!(node.notice, Notice::Vacant) { return None; }
-        let previous = node.previous;
-        let next = node.next;
-        let notice = std::mem::replace(&mut node.notice, Notice::Vacant);
-        node.next = self.free;
-        self.free = index;
-        self.live = self.live.saturating_sub(1);
-        let assigned = match notice {
-            Notice::Waiting(_) => {
-                self.unlink(previous, next);
-                None
-            }
-            Notice::Assigned(one) => Some(one),
-            Notice::Vacant => None,
-        };
-        if self.live == 0 && self.slots.len() > 256 { *self = Waiters::new(); }
-        assigned
-    }
-
-    fn assigned(&self, ticket: Option<usize>) -> bool {
-        if let Some(index) = ticket {
-            if let Some(node) = self.slots.get(index) {
-                return matches!(node.notice, Notice::Assigned(_));
-            }
-        }
-        false
-    }
-
-    fn assign(&mut self, one: bool) -> Option<Signal> {
-        let node = self.slots.get_mut(self.first)?;
-        let previous = node.previous;
-        let next = node.next;
-        let notice = std::mem::replace(&mut node.notice, Notice::Assigned(one));
-        self.unlink(previous, next);
-        match notice {
-            Notice::Waiting(signal) => Some(signal),
-            _ => None,
-        }
-    }
-
-    fn head(&self) -> Option<Signal> {
-        match &self.slots.get(self.first)?.notice {
-            Notice::Waiting(signal) => Some(signal.clone()),
-            _ => None,
-        }
-    }
-
-    fn drain(&mut self) -> Vec<Node<T>> {
-        std::mem::replace(self, Waiters::new()).slots
-    }
-}
-
-#[partial]
-#[inline]
-fn wake(signal: Option<Signal>) {
-    if let Some(signal) = signal { signal.wake(); }
-}
-
-#[partial]
-fn wake_all<T: Drop>(queue: Vec<Node<T>>) {
-    for node in queue {
-        if let Notice::Waiting(signal) = node.notice { signal.wake_home(); }
+impl Wake {
+    #[inline]
+    #[partial]
+    fn send(self) {
+        let Wake(next) = self;
+        if let Some(signal) = next { signal.wake(); }
     }
 }

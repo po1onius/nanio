@@ -1,0 +1,101 @@
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.nanio.specs.Requests use Entry, position
+from std.List use List
+from std.Bool use cond
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from native.Bool use eqb
+from native.List use length, get_elem?
+
+pub record Alarm : Type 0 where
+  pub at : ℕ
+  pub id : ℕ
+
+abbrev pub Le : Alarm → Alarm → Type 0
+Le a b = (a.at ≤ b.at) × (a.at ≡ b.at → a.id ≤ b.id)
+
+abbrev pub Lt : Alarm → Alarm → Type 0
+Lt a b = a.at < b.at ⊎ (a.at ≡ b.at × a.id < b.id)
+
+abbrev pub parent : ℕ → ℕ
+parent i = (i - 1) / 2
+
+pub record Heap : Type 0 where
+  pub size : ℕ
+  pub read : ℕ → Alarm
+  pub locate : ℕ → Option (ℕ × ℕ)
+
+abbrev pub alarm : List Alarm → ℕ → Alarm
+alarm xs i = elim (get_elem? xs i) [ some a ↦ a | none ↦ record { at = 0; id = 0 } ]
+
+abbrev pub view : List Alarm → List Entry → Heap
+view xs slots = record { size = length xs; read = alarm xs; locate = position slots }
+
+abbrev pub fill : Heap → ℕ → Alarm → Heap
+fill h p a = record {
+    size = h.size;
+    read = λ i. cond (eqb p i) a (h.read i);
+    locate = λ id. cond (eqb a.id id) (some (p, a.at)) (h.locate id);
+}
+
+abbrev pub Tracked : Heap → Alarm → Type 0
+Tracked h a = (i : ℕ) × (h.locate a.id ≡ some (i, a.at))
+
+abbrev pub Child : ℕ → ℕ → Type 0
+Child p i = (0 < i) × (parent i ≡ p)
+
+abbrev pub Edge : Heap → ℕ → Type 0
+Edge h i = 0 < i → i < h.size → Le (h.read (parent i)) (h.read i)
+
+abbrev pub Bridge : Heap → ℕ → Type 0
+Bridge h p = (i : ℕ) → 0 < p → i < h.size → Child p i → Le (h.read (parent p)) (h.read i)
+
+unfoldable pub Ordered : Heap → Type 0
+Ordered h = (i : ℕ) → Edge h i
+
+unfoldable pub Linked : Heap → Type 0
+Linked h =
+    ((i : ℕ) → i < h.size → h.locate (h.read i).id ≡ some (i, (h.read i).at))
+    × ((id i at : ℕ) → h.locate id ≡ some (i, at) →
+        (i < h.size) × ((h.read i).id ≡ id) × ((h.read i).at ≡ at))
+
+abbrev pub Valid : Heap → Type 0
+Valid h = Linked h × Ordered h
+
+unfoldable pub Damaged : Heap → ℕ → Type 0
+Damaged h p = Bridge h p × ((i : ℕ) → i ≢ p → parent i ≢ p → Edge h i)
+
+unfoldable pub Rising : Heap → ℕ → Type 0
+Rising h p = Bridge h p × ((i : ℕ) → i ≢ p → Edge h i)
+
+unfoldable pub Sinking : Heap → ℕ → Type 0
+Sinking h p = Bridge h p × ((i : ℕ) → parent i ≢ p → Edge h i)
+
+abbrev pub Open : Heap → ℕ → Alarm → Type 0
+Open h p a = (p < h.size) × Tracked h a × Linked (fill h p a)
+
+abbrev pub Up : Heap → ℕ → Alarm → Type 0
+Up h p a = Open h p a × Rising (fill h p a) p
+
+abbrev pub Down : Heap → ℕ → Alarm → Type 0
+Down h p a = Open h p a × Sinking (fill h p a) p
+
+abbrev pub Smallest : Heap → ℕ → ℕ → Type 0
+Smallest h p c =
+    (c < h.size) × Child p c × ((i : ℕ) → i < h.size → Child p i → Le (h.read c) (h.read i))
+
+abbrev pub OldPrefix : Heap → Heap → Type 0
+OldPrefix old new = (i : ℕ) → i < old.size → new.read i ≡ old.read i
+
+abbrev pub Inserted : Heap → Heap → Alarm → Type 0
+Inserted old new a =
+    (new.size ≡ old.size + 1) × (new.read old.size ≡ a)
+    × (old.locate a.id ≡ none) × (new.locate a.id ≡ some (old.size, a.at))
+    × ((id : ℕ) → id ≢ a.id → new.locate id ≡ old.locate id) × OldPrefix old new
+
+abbrev pub Removed : Heap → Heap → ℕ → Alarm → Type 0
+Removed old new p a =
+    (old.size ≡ new.size + 1) × (old.read new.size ≡ a)
+    × (p < old.size) × (new.locate (old.read p).id ≡ none)
+    × ((id : ℕ) → id ≢ (old.read p).id → new.locate id ≡ old.locate id) × OldPrefix new old

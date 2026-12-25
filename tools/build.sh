@@ -120,9 +120,8 @@ link_app() (
         }
         n++
     } END { if (!n) exit 1; printf "已核对 %d 条外部无 panic 假设\n", n }' "$target.axioms"
-    if ! diff -u <(printf '%s\n' "${trusted[@]}" | sort) \
-        <(sed -En 's/^axiom nanio::ffi::(nio_[a-z_0-9]+),.*/\1/p' "$target.axioms" | sort); then
-        echo "外部假设集合与审查清单不一致" >&2
+    if ! diff -u "$project/ffi/assumptions.txt" "$target.axioms"; then
+        echo "外部假设与已审查的完整声明不一致，请核对符号、类型、布局和契约" >&2
         exit 1
     fi
     printf '已生成 %s\n' "$target"
@@ -140,10 +139,17 @@ fi
 add_interface "$RATTLE_LIB/core"
 add_interface "$RATTLE_LIB/std"
 compile_crate dispatch "$project/dispatch" "$project/dispatch/src/lib.rt"
+trial=("${args[@]}" "${common[@]}" "${interfaces[@]}" "${contracts[@]}")
 compile_crate nanio "$project" "$project/src/lib.rt"
 "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -isystem "$uring/include" "${cflags[@]}" -c "$project/ffi/uring.c" -o "$out/uring.o"
 case ${2:-} in
     '') ;;
+    proof-check)
+        [[ $mode == verify ]] || { echo "反例检查需要完整的库和入口证明" >&2; exit 2; }
+        link_app tests/main.rt proof-test
+        link_app tests/standard.rt proof-standard std
+        "${PYTHON:-python3}" -B "$project/tests/proof_check.py" "$project" "$out" "${trial[@]}"
+        ;;
     suite)
         link_app tests/main.rt test
         link_app tests/standard.rt standard std

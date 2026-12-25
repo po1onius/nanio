@@ -1,0 +1,183 @@
+use super::requests::Requests;
+use crate::Signal;
+use std::marker::Model;
+
+#[derive(Clone, Copy)]
+pub(super) struct Alarm {
+    at: u64,
+    id: u64,
+}
+
+impl Model for Alarm {
+    ghost Value = { specs.heap.Alarm };
+    ghost Alarm = { λ at id. record { at = at; id = id } };
+}
+
+impl Alarm {
+    fn before(self, other: Alarm) -> bool
+        ensures earlier { result ≡ true → specs.heap.Lt self other }
+        ensures later { result ≡ false → specs.heap.Le other self }
+    {
+        self.at < other.at || (self.at == other.at && self.id < other.id)
+    }
+}
+
+fn read(heap: &Vec<Alarm>, index: usize) -> Alarm
+    requires within { index < length heap.now }
+    ensures { result ≡ specs.heap.alarm heap.now index }
+{
+    let Some(&item) = heap.get(index) else { unreachable!(); };
+    item
+}
+
+fn put(heap: &mut Vec<Alarm>, requests: &mut Requests, index: usize, item: Alarm)
+    requires within { index < length heap.old }
+    requires timer { specs.heap.Tracked (specs.heap.view heap.old requests.old.slots) item }
+    ensures placed {
+        specs.heap.view heap.new requests.new.slots ≡
+            specs.heap.fill (specs.heap.view heap.old requests.old.slots) index item
+    }
+    ensures pending { requests.new.pending ≡ requests.old.pending }
+    ensures stable { specs.requests.Stable requests.old.slots requests.new.slots }
+    ensures size { length heap.new ≡ length heap.old }
+{
+    let Some(place) = heap.get_mut(index) else { unreachable!(); };
+    *place = item;
+    requests.move_timer(item.id, index);
+}
+
+fn rise(heap: &mut Vec<Alarm>, requests: &mut Requests, mut index: usize, item: Alarm)
+    requires up { specs.heap.Up (specs.heap.view heap.old requests.old.slots) index item }
+    ensures valid { specs.heap.Valid (specs.heap.view heap.new requests.new.slots) }
+    ensures pending { requests.new.pending ≡ requests.old.pending }
+    ensures stable { specs.requests.Stable requests.old.slots requests.new.slots }
+    ensures size { length heap.new ≡ length heap.old }
+{
+    while index > 0 {
+        let parent = (index - 1) >> 1;
+        let above = read(heap, parent);
+        if !item.before(above) { break; }
+        put(heap, requests, index, above);
+        index = parent;
+    }
+    put(heap, requests, index, item);
+}
+
+fn smaller(heap: &Vec<Alarm>, index: usize) -> (usize, Alarm)
+    requires has_child { index < length heap.now / 2 }
+    ensures minimum { specs.heap.Smallest (specs.heap.view heap.now []) index result.0 }
+    ensures selected { result.1 ≡ specs.heap.alarm heap.now result.0 }
+{
+    let left = index * 2 + 1;
+    let first = read(heap, left);
+    let right = left + 1;
+    if right < heap.len() {
+        let second = read(heap, right);
+        if second.before(first) { return (right, second); }
+    }
+    (left, first)
+}
+
+fn sink(heap: &mut Vec<Alarm>, requests: &mut Requests, mut index: usize, item: Alarm)
+    requires down { specs.heap.Down (specs.heap.view heap.old requests.old.slots) index item }
+    ensures valid { specs.heap.Valid (specs.heap.view heap.new requests.new.slots) }
+    ensures pending { requests.new.pending ≡ requests.old.pending }
+    ensures stable { specs.requests.Stable requests.old.slots requests.new.slots }
+    ensures size { length heap.new ≡ length heap.old }
+{
+    while index < heap.len() >> 1 {
+        let (child, next) = smaller(heap, index);
+        if !next.before(item) { break; }
+        put(heap, requests, index, next);
+        index = child;
+    }
+    put(heap, requests, index, item);
+}
+
+pub(super) fn insert(heap: &mut Vec<Alarm>, requests: &mut Requests, id: u64, at: u64, signal: Signal)
+    requires valid { specs.heap.Valid (specs.heap.view heap.old requests.old.slots) }
+    requires vacant { specs.requests.phase requests.old.slots id ≡ Some specs.requests.prepared }
+    ensures valid { specs.heap.Valid (specs.heap.view heap.new requests.new.slots) }
+    ensures scheduled { (i : ℕ) × specs.requests.Deadline requests.new.slots id i at signal }
+    ensures pending { requests.new.pending ≡ requests.old.pending + 1 }
+    ensures size { length heap.new ≡ length heap.old + 1 }
+{
+    let index = heap.len();
+    let alarm = Alarm { at, id };
+    requests.start_timer(id, index, at, signal);
+    heap.push(alarm);
+    if index != 0 && alarm.before(read(heap, (index - 1) >> 1)) {
+        rise(heap, requests, index, alarm);
+    }
+}
+
+pub(super) fn remove(heap: &mut Vec<Alarm>, requests: &mut Requests, id: u64, index: usize, value: Option<i32>) -> Signal
+    requires valid { specs.heap.Valid (specs.heap.view heap.old requests.old.slots) }
+    requires present { (at : ℕ) × (specs.requests.position requests.old.slots id ≡ Some (index, at)) }
+    ensures valid { specs.heap.Valid (specs.heap.view heap.new requests.new.slots) }
+    ensures wake { (at : ℕ) × specs.requests.Deadline requests.old.slots id index at result }
+    ensures origin {
+        (at : ℕ) → specs.requests.position requests.old.slots id ≡ Some (index, at) →
+        specs.requests.Deadline requests.old.slots id index at result
+    }
+    ensures elapsed { specs.requests.phase requests.new.slots id ≡ Some (specs.requests.elapsed value) }
+    ensures pending { requests.new.pending + 1 ≡ requests.old.pending }
+    ensures size { length heap.new + 1 ≡ length heap.old }
+{
+    let signal = requests.end_timer(id, value);
+    let Some(tail) = heap.pop() else { unreachable!(); };
+    if index == heap.len() { return signal; }
+    if index != 0 && tail.before(read(heap, (index - 1) >> 1)) {
+        rise(heap, requests, index, tail);
+    } else {
+        sink(heap, requests, index, tail);
+    }
+    signal
+}
+
+fn first(heap: &Vec<Alarm>, requests: &Requests) -> Option<Alarm>
+    requires valid { specs.heap.Valid (specs.heap.view heap.now requests.now.slots) }
+    ensures empty { result ≡ None → length heap.now ≡ 0 }
+    ensures vacant { length heap.now ≡ 0 → result ≡ None }
+    ensures registered {
+        (a : _) → result ≡ Some a → specs.requests.position requests.now.slots a.id ≡ Some (0, a.at)
+    }
+    ensures minimum {
+        (a : _) → result ≡ Some a → (id i at : ℕ) →
+        specs.requests.position requests.now.slots id ≡ Some (i, at) → a.at ≤ at
+    }
+{
+    heap.first().copied()
+}
+
+pub(super) fn deadline(heap: &Vec<Alarm>, requests: &Requests) -> u64
+    requires valid { specs.heap.Valid (specs.heap.view heap.now requests.now.slots) }
+    ensures minimum {
+        (id i at : ℕ) → specs.requests.position requests.now.slots id ≡ Some (i, at) → result ≤ at
+    }
+    ensures empty { length heap.now ≡ 0 → result ≡ 2 ^ 64 - 1 }
+{
+    match first(heap, requests) {
+        Some(alarm) => alarm.at,
+        None => u64::MAX,
+    }
+}
+
+pub(super) fn expire(heap: &mut Vec<Alarm>, requests: &mut Requests, now: u64, value: Option<i32>) -> Option<(u64, Signal)>
+    requires valid { specs.heap.Valid (specs.heap.view heap.old requests.old.slots) }
+    ensures valid { specs.heap.Valid (specs.heap.view heap.new requests.new.slots) }
+    ensures due {
+        (id : ℕ) (signal : _) → result ≡ Some (id, signal) →
+        (at : ℕ) × specs.requests.Deadline requests.old.slots id 0 at signal
+            × ((code : ℤ) → value ≡ Some code → pos 0 ≤ℤ code → at ≤ now)
+    }
+    ensures kept { result ≡ None → (heap.new ≡ heap.old) × (requests.new ≡ requests.old) }
+    ensures pending { requests.new.pending + elim result [ Some _ ↦ 1 | None ↦ 0 ] ≡ requests.old.pending }
+{
+    let alarm = first(heap, requests)?;
+    if let Some(code) = value {
+        if code >= 0 && alarm.at > now { return None; }
+    }
+    let signal = remove(heap, requests, alarm.id, 0, value);
+    Some((alarm.id, signal))
+}

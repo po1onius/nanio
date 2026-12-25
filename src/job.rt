@@ -5,8 +5,8 @@ use std::marker::Owns;
 pub struct Job(PinBox<dyn Step + Drop + Send>);
 
 unsafe impl<level l> Owns for Job logic l {
-    ghost Value = { Unit };
-    ghost decode = { λ _ _. tt };
+    ghost Value = { Bool };
+    ghost decode = { λ _. specs.done };
     ghost definition = { specs.job Self-mir };
 }
 
@@ -15,16 +15,20 @@ unsafe impl Send for Job {}
 impl Job {
     #[partial]
     pub fn new<T: Step + Drop + Send + 'static>(value: PinBox<T>) -> Job
-        requires ready { T-Step.valid value }
+        requires ready { T-Step.valid value false }
         requires advance_safe { (call : _) (it : _) → T-Step.advance-allows call it panic → ⊥ }
-        requires drop_safe { (call : _) (it : _) → T-Step.valid it → T-Drop.drop-allows call it panic → ⊥ }
+        requires drop_safe { (call : _) (it : _) (done : Bool) → T-Step.valid it done → T-Drop.drop-allows call it panic → ⊥ }
+        ensures pending { result ≡ false }
         panics_only_if { ⊥ }
     {
         Job(value)
     }
 
     #[partial]
-    pub fn advance(&mut self) -> bool {
+    pub fn advance(&mut self) -> bool
+        requires pending { self.old ≡ false }
+        ensures finished { self.new ≡ result }
+    {
         self.0.as_mut().advance()
     }
 }

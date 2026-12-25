@@ -1,0 +1,83 @@
+use std::algebra::{Algebra, Element};
+
+pub(super) struct Permits;
+
+unsafe impl Algebra for Permits {
+    ghost compose = { specs.permits.accounting };
+}
+
+pub(super) type Share = Element<Permits>;
+
+pub(super) fn new() -> Share
+    ensures { result.part ≡ specs.permits.balance 0 }
+{
+    Share::new()
+}
+
+pub(super) fn issue(ledger: &mut Share, count: usize) -> Share
+    requires { ledger.old.part ≡ specs.permits.balance (specs.permits.outstanding ledger.old.part) }
+    ensures name { ledger.new.name ≡ ledger.old.name }
+    ensures balance { ledger.new.part ≡ specs.permits.balance (specs.permits.outstanding ledger.old.part + count) }
+    ensures owner { result.name ≡ ledger.old.name }
+    ensures amount { result.part ≡ specs.permits.claim count }
+{
+    let old = std::mem::replace(ledger, new());
+    let (balance, share) = old.split();
+    *ledger = balance;
+    share
+}
+
+pub(super) fn repay(ledger: &mut Share, share: &mut Share, count: usize)
+    requires balance { ledger.old.part ≡ specs.permits.balance (specs.permits.outstanding ledger.old.part) }
+    requires owner { ledger.old.name ≡ share.old.name }
+    requires amount { share.old.part ≡ specs.permits.claim count }
+    ensures name { ledger.new.name ≡ ledger.old.name }
+    ensures fits { count ≤ specs.permits.outstanding ledger.old.part }
+    ensures balance { ledger.new.part ≡ specs.permits.balance (specs.permits.outstanding ledger.old.part - count) }
+    ensures cleared { (share.new.name ≡ share.old.name) × (share.new.part ≡ specs.permits.claim 0) }
+{
+    ledger.exchange(share);
+}
+
+#[derive(Drop)]
+pub(super) struct Exclusive<T> {
+    value: Option<T>,
+    issued: Share,
+    ghost vacant: { issued.part ≡ specs.permits.balance (elim value [ Some _ ↦ 0 | None ↦ 1 ]) },
+}
+
+impl<T> std::cell::HasKey for Exclusive<T> {
+    ghost Key = { ℕ };
+    ghost key = { λ state. state.issued.name };
+}
+
+impl<T: Drop> Exclusive<T> {
+    pub(super) fn new(value: T) -> Exclusive<T>
+        ensures { result.value ≡ Some value }
+    {
+        Exclusive { value: Some(value), issued: new() }
+    }
+
+    pub(super) fn take(&mut self) -> Option<(T, Share)>
+        ensures key { self.new.issued.name ≡ self.old.issued.name }
+        ensures empty { self.new.value ≡ None }
+        ensures unavailable { result ≡ None → self.old.value ≡ None }
+        ensures issued {
+            (v : _) (s : _) → result ≡ Some (v, s) →
+            (self.old.value ≡ Some v) × (s.name ≡ self.old.issued.name) × (s.part ≡ specs.permits.claim 1)
+        }
+    {
+        let value = self.value.take()?;
+        Some((value, issue(&mut self.issued, 1)))
+    }
+
+    pub(super) fn put(&mut self, value: T, mut share: Share)
+        requires source { (share.name ≡ self.old.issued.name) × (share.part ≡ specs.permits.claim 1) }
+        ensures key { self.new.issued.name ≡ self.old.issued.name }
+        ensures vacant { self.old.value ≡ None }
+        ensures saved { self.new.value ≡ Some value }
+    {
+        repay(&mut self.issued, &mut share, 1);
+        self.value = Some(value);
+    }
+}

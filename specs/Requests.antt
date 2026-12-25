@@ -1,0 +1,173 @@
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌, ◌%◌
+from Rattle.nanio.specs.Slots use total, bounded
+from Rattle.nanio.specs.Free use Links, Stack
+from RattleIntegers.Integer use ℤ
+from std.List use List
+from std.Bool use Bool, true, false, cond
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from native.Bool use eqb
+from native.List use length, get_elem?
+
+abbrev pub Wake : Type 0
+Wake = Bool × ℕ
+
+pub data State : Type 0 where
+  idle : ℕ → State
+  retired prepared : State
+  elapsed : Option ℤ → State
+  timer : ℕ → ℕ → Wake → State
+  waiting : Wake → Option ℤ → State
+  abandoned : Option ℤ → State
+  ready : ℤ → Option ℤ → State
+
+pub record Entry : Type 0 where
+  pub id : ℕ
+  pub packet : ℕ
+  pub charge : ℕ
+  pub status : State
+
+abbrev pub index : ℕ → ℕ
+index id = id % 2 ^ 32
+
+abbrev pub is_pending : State → ℕ
+is_pending (timer _ _ _) = 1
+is_pending (waiting _ _) = 1
+is_pending (abandoned _) = 1
+is_pending _ = 0
+
+abbrev pub in_flight : State → Bool
+in_flight (waiting _ _) = true
+in_flight (abandoned _) = true
+in_flight _ = false
+
+abbrev pub open_slot : Entry → ℕ
+open_slot s = elim s.status [ idle _ ↦ 1 | _ ↦ 0 ]
+
+abbrev pub cost : Entry → ℕ
+cost s = is_pending s.status
+
+abbrev pub pending : List Entry → ℕ
+pending = total cost
+
+abbrev pub cached : List Entry → ℕ
+cached = total Entry.charge
+
+abbrev pub reusable : List Entry → ℕ
+reusable = total open_slot
+
+abbrev pub holes : List Entry → Links
+holes slots i = elim (get_elem? slots i) [
+  some slot ↦ elim slot.status [ idle j ↦ some j | _ ↦ none ]
+  | none ↦ none ]
+
+abbrev pub Valid : ℕ → Entry → Type 0
+Valid i s =
+    (index s.id ≡ i)
+    × (2 ^ 32 ≤ s.id)
+    × (s.id < 2 ^ 63 + 2 ^ 32)
+    × (s.id < 2 ^ 63 → s.status ≢ retired)
+    × (2 ^ 63 ≤ s.id → (s.status ≡ retired) × (s.packet ≡ 0) × (s.charge ≡ 0))
+
+abbrev pub Indexed : List Entry → Type 0
+Indexed xs = (i : ℕ) (s : Entry) → get_elem? xs i ≡ some s → Valid i s
+
+abbrev pub lookup : List Entry → ℕ → Option Entry
+lookup xs id = elim (get_elem? xs (index id)) [
+  some s ↦ cond (eqb s.id id) (some s) none
+  | none ↦ none ]
+
+abbrev pub phase : List Entry → ℕ → Option State
+phase xs id = elim (lookup xs id) [ some s ↦ some s.status | none ↦ none ]
+
+abbrev pub live : List Entry → ℕ → Bool
+live xs id = elim (phase xs id) [ some s ↦ in_flight s | none ↦ false ]
+
+abbrev pub position : List Entry → ℕ → Option (ℕ × ℕ)
+position xs id = elim (phase xs id) [ some (timer i at _) ↦ some (i, at) | _ ↦ none ]
+
+pub data Release : Type 0 where
+  rejected delivered discarded expired : Release
+
+abbrev pub Permitted : State → Release → Type 0
+Permitted prepared rejected = Unit
+Permitted (ready _ _) delivered = Unit
+Permitted (ready _ _) discarded = Unit
+Permitted (elapsed _) expired = Unit
+Permitted _ _ = ⊥
+
+abbrev pub keep : State → Option ℤ
+keep (waiting _ d) = d
+keep (abandoned d) = d
+keep (ready _ d) = d
+keep _ = none
+
+abbrev pub Reusable : List Entry → ℕ → Type 0
+Reusable slots i = Stack (holes slots) i (reusable slots)
+
+abbrev pub Current : Entry → Type 0
+Current s = s.id < 2 ^ 63 × open_slot s ≡ 0
+
+abbrev pub Occurs : List Entry → ℕ → State → Type 0
+Occurs xs id state = phase xs id ≡ some state
+
+abbrev pub Except : List Entry → List Entry → ℕ → Type 0
+Except old new i = (j : ℕ) → j ≢ i → get_elem? new j ≡ get_elem? old j
+
+abbrev pub Releasable : List Entry → ℕ → Release → Type 0
+Releasable xs id reason = (s : Entry) × (lookup xs id ≡ some s) × Permitted s.status reason
+
+abbrev pub SameTimers : List Entry → List Entry → Type 0
+SameTimers xs ys = (id : ℕ) → position ys id ≡ position xs id
+
+abbrev pub Preserved : List Entry → List Entry → ℕ → Type 0
+Preserved xs ys id = (key : ℕ) → key ≢ id → phase ys key ≡ phase xs key
+
+pub fits : (xs : List Entry) → pending xs ≤ length xs
+fits = bounded cost (λ x. grind)
+
+abbrev pub reply : Option State → Option (Option Wake)
+reply (some (waiting signal _)) = some (some signal)
+reply (some (abandoned _)) = some none
+reply _ = none
+
+abbrev pub Complete : List Entry → List Entry → ℕ → ℤ → Type 0
+Complete xs ys id value =
+    (s : Entry) → lookup xs id ≡ some s → in_flight s.status ≡ true →
+    lookup ys id ≡ some (record s { status = ready value (keep s.status) })
+
+abbrev pub Abandon : List Entry → List Entry → ℕ → Type 0
+Abandon xs ys id =
+    (s : Entry) (signal : Wake) (file : Option ℤ) →
+    lookup xs id ≡ some s → s.status ≡ waiting signal file →
+    lookup ys id ≡ some (record s { status = abandoned file })
+
+abbrev pub Deadline : List Entry → ℕ → ℕ → ℕ → Wake → Type 0
+Deadline xs id i at signal = phase xs id ≡ some (timer i at signal)
+
+pub data Submission : Type 0 where
+  sent : Submission
+  immediate rejected_code : ℤ → Submission
+
+abbrev pub submitted : Submission → Wake → Option ℤ → State
+submitted sent signal file = waiting signal file
+submitted (immediate value) _ _ = ready value none
+submitted (rejected_code _) _ _ = prepared
+
+abbrev pub Changed : List Entry → List Entry → ℕ → Option (ℕ × ℕ) → Type 0
+Changed xs ys id value =
+    (position ys id ≡ value)
+    × ((other : ℕ) → other ≢ id → position ys other ≡ position xs other)
+
+abbrev pub payload : List Entry → ℕ → Option Entry
+payload xs id = elim (lookup xs id) [
+    none ↦ none
+    | some s ↦ elim s.status [
+        timer _ at wake ↦ some (record s { status = timer 0 at wake })
+        | _ ↦ some s
+    ]
+]
+
+abbrev pub Stable : List Entry → List Entry → Type 0
+Stable xs ys = (id : ℕ) → payload ys id ≡ payload xs id

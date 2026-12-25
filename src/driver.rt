@@ -1,14 +1,24 @@
-mod timers;
+mod operation;
+mod registry;
 
-use crate::{Error, Result, Signal, checked, current, ffi};
+pub(crate) use operation::Io;
+use operation::Transfer;
+
+use registry::{Registry, Started, Withdrawal};
+
+use crate::{Error, Result, Signal, checked, ffi};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll};
-use std::collections::VecDeque;
 
 pub(crate) use crate::ffi::Operation::*;
 
 pub(crate) struct Descriptor(pub i32);
+
+impl std::marker::Model for Descriptor {
+    ghost Value = { ℤ };
+    ghost Descriptor = { λ fd. fd };
+}
 
 impl Drop for Descriptor {
     #[partial]
@@ -36,11 +46,20 @@ fn first_id(index: u32) -> u64
 }
 
 #[inline]
+fn slot_index(id: u64) -> usize
+    ensures { result ≡ specs.requests.index id }
+{
+    (id % GENERATION) as usize
+}
+
+#[inline]
 fn next_id(id: u64) -> u64
     ensures slot { result % 2 ^ 32 ≡ id % 2 ^ 32 }
-    ensures generation { id < 2 ^ 63 → result / 2 ^ 32 ≡ id / 2 ^ 32 + 1 }
+    ensures increment { result ≡ id + 2 ^ 32 }
+    requires live { id < 2 ^ 63 }
+    ensures generation { result / 2 ^ 32 ≡ id / 2 ^ 32 + 1 }
 {
-    id.wrapping_add(GENERATION)
+    id + GENERATION
 }
 
 #[inline]
@@ -51,136 +70,53 @@ fn cancel_tag(id: u64) -> u64
     CANCEL_TAG + (id % CANCEL_TAG)
 }
 
-#[inline]
-fn reserve_cache(cached: &mut usize, current: &mut usize, charge: usize)
-    ensures budget { cached.old ≤ 524288 → cached.new ≤ 524288 }
-    ensures balance { current.old ≤ cached.old → cached.new + current.old ≡ cached.old + current.new }
-{
-    if charge > *current {
-        let used = cached.saturating_sub(*current);
-        *current = if charge <= CACHE_BUDGET.saturating_sub(used) { charge } else { 0 };
-        *cached = used.saturating_add(*current);
-    }
-}
-
-#[derive(Drop)]
-enum Status {
-    Idle,
-    Waiting(Signal),
-    Timer(usize, Signal),
-    Elapsed(Result<i32>),
-    Ready(i32),
-    Abandoned,
-}
-
-struct Slot {
-    id: u64,
-    next: usize,
-    packet: ffi::Packet,
-    keep: Option<Arc<Descriptor>>,
-    charge: usize,
-    status: Status,
-}
-
-impl Slot {
-    #[partial]
-    fn release(&mut self) {
-        let fd = match &self.status {
-            Status::Ready(result) => *result,
-            _ => -1,
-        };
-        self.packet.release(fd);
-    }
-}
-
-impl Drop for Slot {
-    #[partial]
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Cancellation {
     Submit(u64),
     Fallback(u64),
 }
 
-#[partial]
 #[derive(Drop)]
-struct Registry {
-    slots: Vec<Slot>,
-    timers: Vec<timers::Alarm>,
-    cancellations: VecDeque<Cancellation>,
-    cached: usize,
-    free: usize,
-    pending: usize,
-    closed: bool,
-    waiting: bool,
-    notified: bool,
+enum Watch {
+    Idle,
+    Notified,
+    Waiting,
 }
 
-impl Registry {
-    #[partial]
-    fn claim(&mut self) -> Result<usize> {
-        if self.closed { return Err(Error::Closed); }
-        if let Some(slot) = self.slots.get(self.free) {
-            let index = self.free;
-            self.free = slot.next;
-            return Ok(index);
-        }
-        let index = self.slots.len();
-        let key = u32::try_from(index).map_err(|_| Error::Exhausted)?;
-        self.slots.push(Slot {
-            id: first_id(key), next: EMPTY, packet: ffi::Packet::new(),
-            keep: None, charge: 0, status: Status::Idle,
-        });
-        Ok(index)
+#[partial]
+#[derive(Drop)]
+struct EventLoop<R> {
+    registry: R,
+    cancellations: VecDeque<Cancellation>,
+    closed: bool,
+    watch: Watch,
+}
+
+type Reactor = EventLoop<Registry>;
+
+impl Reactor {
+    fn new() -> Reactor {
+        Reactor { registry: Registry::new(), cancellations: VecDeque::new(), closed: false, watch: Watch::Idle }
     }
 
-    fn slot(&mut self, id: u64) -> Option<&mut Slot> {
-        let slot = self.slots.get_mut((id as usize) & 0xffff_ffff)?;
-        if slot.id != id { return None; }
-        Some(slot)
+    fn pending(&self) -> usize {
+        self.registry.pending()
     }
 
-    fn prepare(&mut self, index: usize, charge: usize) -> Option<&mut Slot> {
-        let slot = self.slots.get_mut(index)?;
-        reserve_cache(&mut self.cached, &mut slot.charge, charge);
-        Some(slot)
+    fn waiting(&self) -> bool {
+        matches!(self.watch, Watch::Waiting)
     }
 
-    fn in_flight(&mut self, id: u64) -> bool {
-        let Some(slot) = self.slot(id) else { return false; };
-        matches!(slot.status, Status::Waiting(_) | Status::Abandoned)
-    }
-
-    #[partial]
-    fn recycle(&mut self, id: u64, claimed: bool) {
-        let previous = self.free;
-        let Some(slot) = self.slot(id) else { return; };
-        if claimed { slot.status = Status::Idle; }
-        let next = next_id(id);
-        let retired = next >= CANCEL_TAG;
-        let mut released = 0;
-        if !claimed || retired || slot.charge == 0 {
-            slot.release();
-            released = std::mem::replace(&mut slot.charge, 0);
-        }
-        slot.keep = None;
-        slot.status = Status::Idle;
-        slot.id = next;
-        if !retired {
-            slot.next = previous;
-            self.free = (id as usize) & 0xffff_ffff;
-        }
-        self.cached = self.cached.saturating_sub(released);
+    fn notified(&mut self) -> bool {
+        if !matches!(self.watch, Watch::Notified) { return false; }
+        self.watch = Watch::Idle;
+        true
     }
 
     #[partial]
     fn interrupt(&mut self, ring: &ffi::Ring) -> bool {
-        if !self.waiting {
-            self.notified = true;
+        if !self.waiting() {
+            self.watch = Watch::Notified;
             return true;
         }
         for attempt in 1..=3u64 {
@@ -208,7 +144,7 @@ impl Registry {
             let id = match request {
                 Cancellation::Submit(id) | Cancellation::Fallback(id) => id,
             };
-            if self.in_flight(id) {
+            if self.registry.in_flight(id) {
                 if matches!(request, Cancellation::Fallback(_)) { return Some(id); }
                 self.submit_cancel(ring, id);
             }
@@ -219,39 +155,43 @@ impl Registry {
     #[partial]
     fn close(&mut self) {
         self.closed = true;
-        for slot in &self.slots {
-            if matches!(slot.status, Status::Waiting(_)) {
-                self.cancellations.push_back(Cancellation::Submit(slot.id));
-            }
-        }
+        self.registry.close(&mut self.cancellations);
     }
 
     #[partial]
-    fn complete(&mut self, id: u64, result: i32) -> Option<Signal> {
+    fn complete(&mut self, id: u64, result: i32) -> Option<Signal>
+        ensures tag { 2 ^ 63 ≤ id → self.new.registry ≡ self.old.registry }
+        ensures pending {
+            self.new.registry.requests.pending + cond (specs.requests.live self.old.registry.requests.slots id) 1 0
+                ≡ self.old.registry.requests.pending
+        }
+    {
         if id >= CANCEL_TAG {
             let target = id % CANCEL_TAG;
             if result < 0 && result != ffi::ENOENT && result != ffi::EALREADY {
-                if self.in_flight(target) {
+                if self.registry.in_flight(target) {
                     self.cancellations.push_back(Cancellation::Fallback(target));
                     ffi::nio_log("内核拒绝异步取消，准备限时取消".as_bytes(), target, result);
                 }
             }
             return None;
         }
-        let slot = self.slot(id)?;
-        if !matches!(slot.status, Status::Waiting(_) | Status::Abandoned) { return None; }
-        let old = std::mem::replace(&mut slot.status, Status::Ready(result));
-        self.pending = self.pending.saturating_sub(1);
-        if let Status::Waiting(signal) = old { return Some(signal); }
-        self.recycle(id, false);
-        None
+        self.registry.complete(id, result)
     }
-}
 
-#[derive(Drop)]
-enum Started {
-    Ready(i32),
-    Waiting(u64),
+    #[partial]
+    fn expire(&mut self, wakes: &mut VecDeque<Signal>) -> bool {
+        let mut now = 0;
+        let code = if self.closed { None } else { Some(ffi::nio_clock(&mut now)) };
+        let mut advanced = false;
+        for _ in 0..64 {
+            let Some((id, signal)) = self.registry.expire(now, code) else { break; };
+            wakes.push_back(signal);
+            ffi::nio_log("定时器结束".as_bytes(), id, code.unwrap_or(-1));
+            advanced = true;
+        }
+        advanced
+    }
 }
 
 #[partial]
@@ -262,7 +202,7 @@ pub(crate) struct Driver {
     active: AtomicBool,
     advance: AtomicU64,
     timed_wait: bool,
-    registry: Mutex<Registry>,
+    reactor: Mutex<Reactor>,
     changed: Condvar,
 }
 
@@ -274,17 +214,18 @@ impl Driver {
             ring, dedicated, active: AtomicBool::new(false),
             advance: AtomicU64::new(0),
             timed_wait: !dedicated && extended,
-            registry: Mutex::new(Registry {
-                slots: Vec::new(), timers: Vec::new(), cancellations: VecDeque::new(),
-                cached: 0, free: EMPTY, pending: 0, closed: false, waiting: false, notified: false,
-            }),
+            reactor: Mutex::new(Reactor::new()),
             changed: Condvar::new(),
         })
     }
 
     #[partial]
-    fn start(&self, signal: Signal, io: &mut Io<'_>) -> Result<Started> {
-        let mut registry = self.registry.lock();
+    fn start(&self, signal: Signal, io: &mut Transfer<'_>) -> Result<Started>
+        ensures untouched { (id : ℕ) → result ≡ Ok (inr id) → io.new ≡ io.old }
+        ensures immediate { (v : ℤ) → result ≡ Ok (inl v) → pos 0 ≤ℤ v }
+        ensures registered { (id : ℕ) → result ≡ Ok (inr id) → (2 ^ 32 ≤ id) × (id < 2 ^ 63) }
+    {
+        let mut reactor = self.reactor.lock();
         let timer = if self.timed_wait && matches!(io.request.kind, SLEEP) {
             let mut now = 0;
             if io.request.flags == 0 { checked(ffi::nio_clock(&mut now))?; }
@@ -292,120 +233,55 @@ impl Driver {
             if at == u64::MAX { return Err(Error::InvalidInput); }
             Some(at)
         } else { None };
-        let index = registry.claim()?;
-        let capacity = match &io.output {
-            Some(slice) => slice.len(),
-            None => 0,
-        };
-        let charge = if timer.is_some() || matches!(io.request.kind, READABLE) {
-            0
-        } else {
-            io.input.len().max(capacity).max(CACHE_UNIT)
-        };
-        let slot = registry.prepare(index, charge).ok_or(Error::InvalidData)?;
-        let id = slot.id;
-        if let Some(at) = timer {
-            slot.status = Status::Timer(0, signal);
-            registry.insert_timer(at, id);
-            registry.pending = registry.pending.saturating_add(1);
+        if reactor.closed { return Err(Error::Closed); }
+        let first = reactor.pending() == 0;
+        let started = reactor.registry.start(&self.ring, timer, signal, io, !self.dedicated)?;
+        if matches!(started, Started::Waiting(_)) {
             self.active.store(true, Ordering::Release);
-            ffi::nio_log("登记定时器".as_bytes(), id, i32::try_from(io.request.flags).unwrap_or(-1));
-            return Ok(Started::Waiting(id));
+            drop(reactor);
+            if first && self.dedicated { self.changed.notify_one(); }
         }
-        let mut result = 0;
-        if !self.dedicated && matches!(io.request.kind, READABLE) {
-            io.request.flags = 1;
-        }
-        let code = self.ring.submit(id, &io.request, io.input, capacity, &mut slot.packet, &mut result);
-        if code < 0 {
-            registry.recycle(id, false);
-            ffi::nio_log("异步操作提交失败".as_bytes(), id, code);
-            return Err(Error::Os(code.saturating_neg()));
-        }
-        ffi::nio_log(io.operation().as_bytes(), id, io.request.fd);
-        if code == 1 {
-            let value = io.copy_result(&slot.packet, result);
-            registry.recycle(id, true);
-            ffi::nio_log("提交时操作已完成".as_bytes(), id, result);
-            return Ok(Started::Ready(value?));
-        }
-        slot.keep = io.file.cloned();
-        slot.status = Status::Waiting(signal);
-        let first = registry.pending == 0;
-        registry.pending = registry.pending.saturating_add(1);
-        self.active.store(true, Ordering::Release);
-        drop(registry);
-        if first && self.dedicated { self.changed.notify_one(); }
-        Ok(Started::Waiting(id))
+        Ok(started)
     }
 
     #[partial]
-    fn check(&self, id: u64, signal: Signal, io: &mut Io<'_>) -> Result<Option<i32>> {
-        let mut registry = self.registry.lock();
-        let slot = registry.slot(id).ok_or(Error::Consumed)?;
-        match &mut slot.status {
-            Status::Timer(_, wake) | Status::Waiting(wake) => {
-                *wake = signal;
-                Ok(None)
-            }
-            Status::Elapsed(value) => {
-                let result = *value;
-                registry.recycle(id, true);
-                Ok(Some(result?))
-            }
-            Status::Ready(value) => {
-                let result = io.copy_result(&slot.packet, *value);
-                registry.recycle(id, result.is_ok());
-                Ok(Some(result?))
-            }
-            _ => Err(Error::Consumed),
-        }
+    fn check(&self, id: u64, signal: Signal, io: &mut Transfer<'_>) -> Result<Option<i32>>
+        ensures untouched { result ≡ Ok None → io.new ≡ io.old }
+        ensures checked { (v : ℤ) → result ≡ Ok (Some v) → pos 0 ≤ℤ v }
+    {
+        self.reactor.lock().registry.check(id, signal, io)
     }
 
     #[partial]
     pub fn pending(&self) -> usize {
-        self.registry.lock().pending
+        self.reactor.lock().pending()
     }
 
     #[partial]
     fn cancel(&self, id: u64) {
-        let mut registry = self.registry.lock();
-        let closed = registry.closed;
-        let Some(slot) = registry.slot(id) else { return; };
-        match &slot.status {
-            Status::Timer(index, _) => {
-                let index = *index;
-                registry.remove_timer(index);
-                registry.pending = registry.pending.saturating_sub(1);
-                registry.recycle(id, true);
-                if registry.pending == 0 {
-                    self.active.store(false, Ordering::Release);
-                    if registry.waiting { registry.interrupt(&self.ring); }
-                }
-                ffi::nio_log("撤销定时器".as_bytes(), id, 0);
-            }
-            Status::Elapsed(_) => registry.recycle(id, true),
-            Status::Ready(_) => registry.recycle(id, false),
-            Status::Waiting(_) => {
-                slot.status = Status::Abandoned;
-                if !closed {
-                    registry.submit_cancel(&self.ring, id);
-                    if registry.waiting && !registry.cancellations.is_empty() { registry.interrupt(&self.ring); }
-                }
-            }
-            _ => {}
+        let mut reactor = self.reactor.lock();
+        match reactor.registry.cancel(id) {
+            Withdrawal::Submit => if !reactor.closed {
+                reactor.submit_cancel(&self.ring, id);
+                if reactor.waiting() && !reactor.cancellations.is_empty() { reactor.interrupt(&self.ring); }
+            },
+            Withdrawal::Timer => if reactor.pending() == 0 {
+                self.active.store(false, Ordering::Release);
+                if reactor.waiting() { reactor.interrupt(&self.ring); }
+            },
+            Withdrawal::Ignore => {}
         }
     }
 
     #[partial]
     pub fn stop(&self) {
-        let mut registry = self.registry.lock();
-        if registry.closed { return; }
-        registry.close();
-        ffi::nio_log("停止驱动，待回收操作与定时器".as_bytes(), registry.pending as u64,
-            i32::try_from(registry.timers.len()).unwrap_or(-1));
-        registry.interrupt(&self.ring);
-        drop(registry);
+        let mut reactor = self.reactor.lock();
+        if reactor.closed { return; }
+        reactor.close();
+        ffi::nio_log("停止驱动，待回收操作与定时器".as_bytes(), reactor.pending() as u64,
+            i32::try_from(reactor.registry.timers()).unwrap_or(-1));
+        reactor.interrupt(&self.ring);
+        drop(reactor);
         if self.dedicated { self.changed.notify_one(); }
     }
 
@@ -415,15 +291,15 @@ impl Driver {
 
     #[partial]
     pub fn interrupt(&self) -> bool {
-        self.registry.lock().interrupt(&self.ring)
+        self.reactor.lock().interrupt(&self.ring)
     }
 
     #[partial]
     pub fn wait(&self) {
-        let mut registry = self.registry.lock();
-        if std::mem::replace(&mut registry.notified, false) || registry.pending == 0 { return; }
-        let at = registry.deadline();
-        let mut timeout = if registry.cancellations.is_empty() { MAX_WAIT } else { RETRY_WAIT };
+        let mut reactor = self.reactor.lock();
+        if reactor.notified() || reactor.pending() == 0 { return; }
+        let at = reactor.registry.deadline();
+        let mut timeout = if reactor.cancellations.is_empty() { MAX_WAIT } else { RETRY_WAIT };
         let mut target = u64::MAX;
         if at != u64::MAX {
             let mut now = 0;
@@ -436,8 +312,8 @@ impl Driver {
                 target = now.saturating_add(timeout);
             }
         }
-        registry.waiting = true;
-        drop(registry);
+        reactor.watch = Watch::Waiting;
+        drop(reactor);
         let code = self.ring.wait(timeout);
         if target != u64::MAX {
             let mut after = 0;
@@ -459,36 +335,37 @@ impl Driver {
     #[partial]
     pub fn collect(&self, wakes: &mut VecDeque<Signal>) -> bool {
         let mut advanced = false;
-        let mut registry = self.registry.lock();
-        registry.waiting = false;
-        let fallback = if registry.cancellations.is_empty() {
+        let mut reactor = self.reactor.lock();
+        reactor.watch = Watch::Idle;
+        let fallback = if reactor.cancellations.is_empty() {
             None
         } else {
-            registry.retry_cancellations(&self.ring)
+            reactor.retry_cancellations(&self.ring)
         };
-        if !registry.timers.is_empty() {
-            advanced = registry.expire(wakes);
+        if reactor.registry.timers() != 0 {
+            advanced = reactor.expire(wakes);
         }
         for _ in 0..64 {
             let Some((id, result)) = self.ring.peek() else { break; };
             advanced = true;
             if id == 0 { continue; }
-            let wake = registry.complete(id, result);
+            let wake = reactor.complete(id, result);
             ffi::nio_log("异步操作完成".as_bytes(), id, result);
             if let Some(signal) = wake { wakes.push_back(signal); }
         }
-        if registry.pending == 0 {
+        if reactor.pending() == 0 {
             self.active.store(false, Ordering::Release);
-            registry.cancellations.clear();
+            reactor.cancellations.clear();
             return advanced;
         }
         if let Some(id) = fallback {
-            if !registry.in_flight(id) { return advanced; }
-            drop(registry);
+            if !reactor.registry.in_flight(id) { return advanced; }
+            drop(reactor);
             let code = self.ring.cancel_sync(id);
             ffi::nio_log("锁外限时取消".as_bytes(), id, code);
             if code < 0 && code != ffi::ENOENT && code != ffi::EALREADY {
-                self.registry.lock().cancellations.push_back(Cancellation::Submit(id));
+                let mut state = self.reactor.lock();
+                if state.registry.in_flight(id) { state.cancellations.push_back(Cancellation::Submit(id)); }
             }
         }
         advanced
@@ -499,136 +376,12 @@ impl Driver {
         if self.dedicated { ffi::nio_log("根任务完成队列线程启动".as_bytes(), 0, 0); }
         let mut wakes = VecDeque::new();
         loop {
-            let registry = self.changed.wait_while(self.registry.lock(), |s| !s.closed && s.pending == 0);
-            if registry.closed && registry.pending == 0 { break; }
-            drop(registry);
+            let reactor = self.changed.wait_while(self.reactor.lock(), |s| !s.closed && s.pending() == 0);
+            if reactor.closed && reactor.pending() == 0 { break; }
+            drop(reactor);
             if !self.collect(&mut wakes) && self.active() { self.wait(); }
             while let Some(signal) = wakes.pop_front() { signal.wake_home(); }
         }
         if self.dedicated { ffi::nio_log("根任务完成队列线程退出".as_bytes(), 0, 0); }
     }
-}
-
-#[partial]
-#[derive(Drop)]
-struct Ticket {
-    driver: Arc<Driver>,
-    id: u64,
-}
-
-pub(crate) struct Io<'a> {
-    request: ffi::Request,
-    file: Option<&'a Arc<Descriptor>>,
-    input: &'a [u8],
-    output: Option<&'a mut [u8]>,
-    ticket: Option<Ticket>,
-    done: bool,
-}
-
-impl<'a> Io<'a> {
-    pub fn new(kind: ffi::Operation, offset: u64, flags: u32, input: &'a [u8]) -> Io<'a> {
-        Io {
-            request: ffi::Request { kind, fd: -1, offset, flags },
-            file: None,
-            input,
-            output: None,
-            ticket: None,
-            done: false,
-        }
-    }
-
-    fn operation(&self) -> &'static str {
-        match self.request.kind {
-            SLEEP => "设置定时器",
-            OPEN => "打开文件",
-            READ => "读取文件",
-            WRITE => "写入文件",
-            SYNC => "同步文件",
-            UNLINK => "删除路径",
-            MKDIR => "创建目录",
-            RENAME => "重命名路径",
-            CONNECT => "发起连接",
-            ACCEPT => "等待连接",
-            READABLE => "等待套接字可读",
-            SEND => "发送数据",
-            SHUTDOWN => "关闭写端",
-        }
-    }
-
-    pub fn on(mut self, file: &'a Arc<Descriptor>) -> Io<'a> {
-        self.request.fd = file.0;
-        self.file = Some(file);
-        self
-    }
-
-    pub fn into_buffer(mut self, output: &'a mut [u8]) -> Io<'a> {
-        self.output = Some(output);
-        self
-    }
-
-    #[partial]
-    fn copy_result(&mut self, packet: &ffi::Packet, result: i32) -> Result<i32> {
-        if matches!(self.request.kind, READABLE) { return checked(result); }
-        let code = match &mut self.output {
-            Some(buf) => packet.copy(result, buf),
-            None => packet.copy(result, &mut []),
-        };
-        checked(code)
-    }
-
-    #[partial]
-    fn check(&mut self, signal: Signal) -> Result<Option<i32>> {
-        if let Some(ticket) = self.ticket.take() {
-            let result = ticket.driver.check(ticket.id, signal, self)?;
-            if result.is_none() { self.ticket = Some(ticket); }
-            return Ok(result);
-        }
-        if matches!(self.request.kind, SEND) {
-            let code = ffi::nio_try_send(self.request.fd, self.input);
-            if code != ffi::EAGAIN {
-                ffi::nio_log("套接字立即发送".as_bytes(), signal.id(), code);
-                return Ok(Some(checked(code)?));
-            }
-            ffi::nio_log("发送遇到背压，提交 io_uring".as_bytes(), signal.id(), self.request.fd);
-        }
-        let driver = signal.driver()?;
-        match driver.start(signal, self)? {
-            Started::Ready(code) => Ok(Some(code)),
-            Started::Waiting(id) => {
-                self.ticket = Some(Ticket { driver, id });
-                Ok(None)
-            }
-        }
-    }
-}
-
-impl Drop for Io<'_> {
-    #[partial]
-    fn drop(&mut self) {
-        if let Some(ticket) = &self.ticket { ticket.driver.cancel(ticket.id); }
-    }
-}
-
-impl Future for Io<'_> {
-    type Output = Result<i32>;
-
-    #[partial]
-    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<i32>> {
-        if self.done { return Poll::Ready(Err(Error::Consumed)); }
-        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
-        let next = match current() {
-            Ok(signal) => self.check(signal),
-            Err(error) => Err(error),
-        };
-        let result = match next {
-            Ok(None) => return Poll::Pending,
-            Ok(Some(code)) => Ok(code),
-            Err(error) => Err(error),
-        };
-        self.done = true;
-        Poll::Ready(result)
-    }
-
-    #[partial]
-    fn finish(pin self) {}
 }

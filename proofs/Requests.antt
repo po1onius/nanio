@@ -1,0 +1,114 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Requests ⦃this_target : ThisTarget⦄ where
+from std.Logic use inl, inr
+use Rattle.nanio.crate.needs as needs
+from Rattle.nanio.specs.Requests use Entry, index, cost, fits, reusable, holes
+from Rattle.nanio.crate.proofs.Free use allocate, recycle, missing, same
+from Rattle.nanio.specs.Free use Stack
+from Rattle.nanio.specs.Slots use changed, pushed, covers, overwrite, extend, absent
+from native.List use get_elem?-eq-none, lengths
+from std.Path use ◌≡◌
+
+ruleset table = (lengths, get_elem?-eq-none, overwrite, extend, absent)
+ruleset counts = (table, covers, changed, pushed)
+
+pub driver-registry-requests-impl-Requests-new-invariant_of-result {𝓁} :
+    needs.driver-registry-requests-impl-Requests-new-invariant_of-result-goal {𝓁}
+unfolding Stack
+driver-registry-requests-impl-Requests-new-invariant_of-result k = record {
+    limit = grind table;
+    counted = grind;
+    priced = grind;
+    budget = grind;
+    indexed = λ i s at. grind table;
+    reusable = grind;
+}
+
+pub driver-registry-requests-impl-Requests-reserve-unreachable!abort-allowed {𝓁} :
+    needs.driver-registry-requests-impl-Requests-reserve-unreachable!abort-allowed-goal {𝓁}
+driver-registry-requests-impl-Requests-reserve-unreachable!abort-allowed k =
+    let q = k.args.self.old in
+    let no_slot = missing (holes q.slots) q.free (reusable q.slots) k.ranges.self-invariant.reusable (grind table) in
+    grind table
+
+pub driver-registry-requests-impl-Requests-reserve-prepare-requires-clause-credit {𝓁} :
+    needs.driver-registry-requests-impl-Requests-reserve-prepare-requires-clause-credit-goal {𝓁}
+driver-registry-requests-impl-Requests-reserve-prepare-requires-clause-credit k =
+    let part = covers Entry.charge k.args.self.old.slots k.args.self.old.free k.in-Some.field-0.old (grind table) in
+    grind
+
+pub driver-registry-requests-impl-Requests-reserve-invariant_of-self {𝓁} :
+    needs.driver-registry-requests-impl-Requests-reserve-invariant_of-self-goal {𝓁}
+driver-registry-requests-impl-Requests-reserve-invariant_of-self k =
+    let q = k.args.self.old in
+    let xs = k.borrow-deref_mut.new in
+    record {
+        limit = grind table;
+        counted = grind counts;
+        priced = grind counts;
+        budget = grind;
+        indexed = λ i s at. grind table;
+        reusable = allocate (holes q.slots) (holes xs) q.free k.in-Idle.field-0 (reusable q.slots) (reusable xs)
+            k.ranges.self-invariant.reusable (λ absent. grind table) (λ j present. grind counts)
+            (λ i different. grind table);
+    }
+
+pub driver-registry-requests-impl-Requests-release-overflow_sub-cached-2 {𝓁} :
+    needs.driver-registry-requests-impl-Requests-release-overflow_sub-cached-2-goal {𝓁}
+driver-registry-requests-impl-Requests-release-overflow_sub-cached-2 k =
+    let part = covers Entry.charge k.args.self.old.slots (index k.args.id) k.in-Some.field-0.old (grind table) in
+    grind
+
+pub driver-registry-requests-impl-Requests-release-invariant_of-self {𝓁} :
+    needs.driver-registry-requests-impl-Requests-release-invariant_of-self-goal {𝓁}
+driver-registry-requests-impl-Requests-release-invariant_of-self k =
+    let q = k.args.self.old in
+    let xs = k.borrow-deref_mut.new in
+    let part = covers Entry.charge q.slots (index k.args.id) k.in-Some.field-0.old (grind table) in
+    record {
+        limit = grind table;
+        counted = grind counts;
+        priced = grind counts;
+        budget = grind;
+        indexed = λ i s at. grind table;
+        reusable = elim k.if-release.branch [
+            | inl reusing ↦ recycle (holes q.slots) (holes xs) q.free k.if-release.self-free
+                (reusable q.slots) (reusable xs) (index k.args.id) k.ranges.self-invariant.reusable
+                (grind table) (grind table) (grind table) (λ i different. grind table) (grind) (grind counts)
+            | inr retiring ↦ same (holes q.slots) (holes xs) q.free k.if-release.self-free
+                (reusable q.slots) (reusable xs) k.ranges.self-invariant.reusable
+                (λ i. grind table) (grind) (grind counts)
+        ];
+    }
+
+pub driver-registry-requests-impl-Requests-complete-overflow_sub-pending {𝓁} :
+    needs.driver-registry-requests-impl-Requests-complete-overflow_sub-pending-goal {𝓁}
+driver-registry-requests-impl-Requests-complete-overflow_sub-pending k =
+    let part = covers cost k.args.self.old.slots (index k.args.id) k.in-Some.field-0.old (grind table) in
+    grind
+
+pub driver-registry-requests-impl-Requests-complete-returns-clause-pending {𝓁} :
+    needs.driver-registry-requests-impl-Requests-complete-returns-clause-pending-goal {𝓁}
+driver-registry-requests-impl-Requests-complete-returns-clause-pending k =
+    let part = covers cost k.args.self.old.slots (index k.args.id) k.in-Some.field-0.old (grind table) in
+    grind
+
+pub driver-registry-requests-impl-Requests-submit-overflow_add-pending {𝓁} :
+    needs.driver-registry-requests-impl-Requests-submit-overflow_add-pending-goal {𝓁}
+driver-registry-requests-impl-Requests-submit-overflow_add-pending k = grind fits
+
+pub driver-registry-requests-impl-Requests-end_timer-overflow_sub-pending {𝓁} :
+    needs.driver-registry-requests-impl-Requests-end_timer-overflow_sub-pending-goal {𝓁}
+driver-registry-requests-impl-Requests-end_timer-overflow_sub-pending k =
+    let part = covers cost k.args.self.old.slots (index k.args.id) k.in-Some.field-0.old (grind table) in
+    grind
+
+pub driver-registry-requests-impl-Requests-end_timer-returns-clause-pending {𝓁} :
+    needs.driver-registry-requests-impl-Requests-end_timer-returns-clause-pending-goal {𝓁}
+driver-registry-requests-impl-Requests-end_timer-returns-clause-pending k =
+    let part = covers cost k.args.self.old.slots (index k.args.id) k.in-Some.field-0.old (grind table) in
+    grind
+
+pub driver-registry-requests-impl-Requests-start_timer-overflow_add-pending {𝓁} :
+    needs.driver-registry-requests-impl-Requests-start_timer-overflow_add-pending-goal {𝓁}
+driver-registry-requests-impl-Requests-start_timer-overflow_add-pending k = grind fits

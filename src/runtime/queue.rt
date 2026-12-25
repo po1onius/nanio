@@ -1,0 +1,295 @@
+use super::{AfterPoll, Core, Runnable, Signal, Target};
+use super::parking::{Parking, Table};
+use crate::ffi;
+use std::collections::VecDeque;
+use std::marker::Model;
+use std::sync::Weak;
+
+pub(super) const MOVE_LIMIT: usize = 32;
+
+#[derive(Clone, Copy)]
+enum Activity {
+    Idle,
+    Running,
+    Condvar,
+    Ring,
+    Signaled,
+}
+
+impl Model for Activity {
+    ghost Value = { specs.lane.Activity };
+    ghost Idle = { specs.lane.idle };
+    ghost Running = { specs.lane.running };
+    ghost Condvar = { specs.lane.condvar };
+    ghost Ring = { specs.lane.ring };
+    ghost Signaled = { specs.lane.signaled };
+}
+
+pub(super) enum Notice {
+    Quiet,
+    Notify,
+    Interrupt,
+}
+
+impl Model for Notice {
+    ghost Value = { specs.lane.Notice };
+    ghost Quiet = { specs.lane.quiet };
+    ghost Notify = { specs.lane.notify };
+    ghost Interrupt = { specs.lane.interrupt };
+}
+
+#[partial]
+#[derive(Drop)]
+pub(super) struct Lane<R> {
+    ready: VecDeque<R>,
+    parked: Table<R>,
+    local_until: u64,
+    activity: Activity,
+}
+
+pub(super) type Queue = Lane<Runnable>;
+
+impl Queue {
+    pub(super) fn new() -> Queue
+        ensures empty { (result.ready ≡ []) × (result.parked.waiting ≡ 0) × (result.activity ≡ specs.lane.idle) }
+    {
+        Lane { ready: VecDeque::new(), parked: Parking::new(), local_until: 0, activity: Activity::Idle }
+    }
+
+    pub(super) fn ready(&self) -> usize
+        ensures { result ≡ length self.now.ready }
+    {
+        self.ready.len()
+    }
+
+    pub(super) fn waiting(&self) -> usize
+        ensures { result ≡ self.now.parked.waiting }
+    {
+        self.parked.len()
+    }
+
+    pub(super) fn running(&self) -> bool
+        ensures { result ≡ elim self.now.activity [ specs.lane.running ↦ true | _ ↦ false ] }
+    {
+        matches!(self.activity, Activity::Running)
+    }
+
+    pub(super) fn release(&mut self) -> bool
+        ensures { result ≡ elim self.old.activity [ specs.lane.running ↦ true | _ ↦ false ] }
+        ensures idle { self.new.activity ≡ specs.lane.idle }
+        ensures kept { (self.new.ready ≡ self.old.ready) × (self.new.parked ≡ self.old.parked) }
+    {
+        let running = self.running();
+        self.activity = Activity::Idle;
+        running
+    }
+
+    pub(super) fn prepare(&mut self, closed: bool, io: bool) -> bool
+        ensures wait { result ≡ elim self.new.activity [ specs.lane.condvar ↦ true | _ ↦ false ] }
+        ensures awake { closed ≡ true ⊎ 0 < length self.old.ready → self.new.activity ≡ specs.lane.idle }
+        ensures sleep {
+            closed ≡ false → length self.old.ready ≡ 0 →
+            self.new.activity ≡ cond io specs.lane.ring specs.lane.condvar
+        }
+        ensures kept { (self.new.ready ≡ self.old.ready) × (self.new.parked ≡ self.old.parked) }
+    {
+        if closed || !self.ready.is_empty() {
+            self.activity = Activity::Idle;
+            return false;
+        }
+        self.activity = if io { Activity::Ring } else { Activity::Condvar };
+        !io
+    }
+
+    pub(super) fn notice(&mut self) -> Notice
+        ensures { result ≡ specs.lane.signal self.old.activity }
+        ensures acknowledged { self.new.activity ≡ specs.lane.notified self.old.activity }
+        ensures kept { (self.new.ready ≡ self.old.ready) × (self.new.parked ≡ self.old.parked) }
+    {
+        match self.activity {
+            Activity::Condvar => {
+                self.activity = Activity::Idle;
+                Notice::Notify
+            }
+            Activity::Ring => {
+                self.activity = Activity::Signaled;
+                Notice::Interrupt
+            }
+            _ => Notice::Quiet,
+        }
+    }
+
+    pub(super) fn retry(&mut self)
+        ensures active {
+            self.new.activity ≡ elim self.old.activity [
+                specs.lane.signaled ↦ specs.lane.ring | other ↦ other
+            ]
+        }
+        ensures kept { (self.new.ready ≡ self.old.ready) × (self.new.parked ≡ self.old.parked) }
+    {
+        if matches!(self.activity, Activity::Signaled) { self.activity = Activity::Ring; }
+    }
+
+    pub(super) fn prefer_until(&mut self, until: u64)
+        ensures { self.new.local_until ≡ until }
+    {
+        self.local_until = until;
+    }
+
+    #[partial]
+    pub(super) fn prefers_home(&mut self) -> bool
+        ensures kept { (self.new.ready ≡ self.old.ready) × (self.new.parked ≡ self.old.parked) }
+        ensures idle { result ≡ true → self.old.activity ≢ specs.lane.running }
+    {
+        if self.running() || self.local_until == 0 { return false; }
+        let mut now = 0;
+        if ffi::nio_clock(&mut now) >= 0 && now < self.local_until { return true; }
+        self.local_until = 0;
+        false
+    }
+
+    pub(super) fn push(&mut self, task: Runnable) -> Notice
+        ensures enqueued { self.new.ready ≡ self.old.ready ++ [ task ] }
+        ensures parked { self.new.parked ≡ self.old.parked }
+        ensures notify { result ≡ specs.lane.signal self.old.activity }
+        ensures acknowledged { self.new.activity ≡ specs.lane.notified self.old.activity }
+    {
+        self.ready.push_back(task);
+        self.notice()
+    }
+
+    pub(super) fn pop(&mut self) -> Option<Runnable>
+        ensures first { result ≡ specs.slots.at self.old.ready 0 }
+        ensures tail { self.new.ready ≡ drop 1 self.old.ready }
+        ensures parked { self.new.parked ≡ self.old.parked }
+        ensures running { (run : _) → result ≡ Some run → self.new.activity ≡ specs.lane.running }
+    {
+        let run = self.ready.pop_front()?;
+        self.activity = Activity::Running;
+        Some(run)
+    }
+
+    #[inline]
+    pub(super) fn next(&mut self, pending: Option<(usize, u64)>, prev: AfterPoll<Runnable>, index: usize) -> Option<Runnable>
+        ensures fifo { self.old.ready ≢ [] → result ≡ specs.slots.at self.old.ready 0 }
+        ensures handoff {
+            (pos id : ℕ) (run : _) → self.old.ready ≡ [] → pending ≡ Some (pos, id) →
+            specs.parking.lookup self.old.parked.slots pos ≡ Some run → run.control.id ≡ id → result ≡ Some run
+        }
+        ensures again {
+            (task : _) → self.old.ready ≡ [] → pending ≡ None → prev ≡ Some (task, true) → result ≡ Some task
+        }
+        ensures running { (run : _) → result ≡ Some run → self.new.activity ≡ specs.lane.running }
+        ensures empty { result ≡ None → self.new.ready ≡ [] }
+        ensures balance {
+            length self.new.ready + self.new.parked.waiting + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+                ≡ length self.old.ready + self.old.parked.waiting + elim prev [ Some _ ↦ 1 | None ↦ 0 ]
+        }
+    {
+        if let Some((slot, id)) = pending { self.resume(slot, id); }
+        match prev {
+            AfterPoll::Idle => {}
+            AfterPoll::Yielded(run) => self.ready.push_back(run),
+            AfterPoll::Waiting(run) => self.restore(run, index),
+        }
+        self.pop()
+    }
+
+    fn restore(&mut self, run: Runnable, index: usize)
+        ensures placed {
+            ((self.new.ready ≡ self.old.ready ++ [ run ]) × (self.new.parked ≡ self.old.parked))
+            ⊎ ((self.new.ready ≡ self.old.ready)
+                × (self.new.parked.waiting ≡ self.old.parked.waiting + 1)
+                × (specs.parking.lookup self.new.parked.slots (min self.old.parked.free (length self.old.parked.slots)) ≡ Some run))
+        }
+        ensures retained {
+            (i : ℕ) (task : _) → specs.parking.lookup self.old.parked.slots i ≡ Some task →
+            specs.parking.lookup self.new.parked.slots i ≡ Some task
+        }
+    {
+        let pos = self.parked.position();
+        if run.control.park_at(index, pos) {
+            self.parked.insert(pos, run);
+        } else {
+            self.ready.push_back(run);
+        }
+    }
+
+    pub(super) fn take(&mut self, pos: usize, id: u64) -> Option<Runnable>
+        ensures removed {
+            (task : _) → result ≡ Some task → (task.control.id ≡ id)
+                × (specs.parking.lookup self.old.parked.slots pos ≡ Some task)
+                × (specs.parking.lookup self.new.parked.slots pos ≡ None)
+                × (self.new.parked.waiting + 1 ≡ self.old.parked.waiting)
+        }
+        ensures found {
+            (task : _) → specs.parking.lookup self.old.parked.slots pos ≡ Some task →
+            task.control.id ≡ id → result ≡ Some task
+        }
+        ensures missed { result ≡ None → self.new ≡ self.old }
+        ensures ready { self.new.ready ≡ self.old.ready }
+        ensures retained {
+            (i : ℕ) → i ≢ pos →
+            specs.parking.lookup self.new.parked.slots i ≡ specs.parking.lookup self.old.parked.slots i
+        }
+    {
+        let task = self.parked.take(pos, id)?;
+        self.parked.compact();
+        Some(task)
+    }
+
+    fn resume(&mut self, pos: usize, id: u64)
+        ensures placed {
+            (self.new ≡ self.old) ⊎ ((run : _) × (specs.parking.lookup self.old.parked.slots pos ≡ Some run)
+                × (run.control.id ≡ id) × (self.new.ready ≡ self.old.ready ++ [ run ])
+                × (specs.parking.lookup self.new.parked.slots pos ≡ None))
+        }
+        ensures recovered {
+            (run : _) → specs.parking.lookup self.old.parked.slots pos ≡ Some run → run.control.id ≡ id →
+            (self.new.ready ≡ self.old.ready ++ [ run ])
+                × (specs.parking.lookup self.new.parked.slots pos ≡ None)
+        }
+        ensures stale {
+            ((run : _) → specs.parking.lookup self.old.parked.slots pos ≡ Some run → run.control.id ≢ id) →
+            self.new ≡ self.old
+        }
+        ensures balance { length self.new.ready + self.new.parked.waiting ≡ length self.old.ready + self.old.parked.waiting }
+    {
+        if let Some(run) = self.take(pos, id) { self.ready.push_back(run); }
+    }
+
+    pub(super) fn deliver(&mut self, signal: &Signal, owner: &Weak<Core>, index: usize) -> bool
+        ensures fallback { result ≡ false → self.new ≡ self.old }
+        ensures source { result ≡ true → (signal.now.0 ≡ false) × (index < 256) }
+        ensures delivered {
+            (self.new ≡ self.old) ⊎ ((pos : ℕ) × (run : _) × (pos < 2 ^ 53 - 1)
+                × (specs.parking.lookup self.old.parked.slots pos ≡ Some run) × (run.control.id ≡ signal.now.1)
+                × (self.new.ready ≡ self.old.ready ++ [ run ]) × (specs.parking.lookup self.new.parked.slots pos ≡ None))
+        }
+        ensures balance { length self.new.ready + self.new.parked.waiting ≡ length self.old.ready + self.old.parked.waiting }
+    {
+        let Target::Task(task) = &signal.0 else { return false; };
+        if !owner.ptr_eq(&task.handle.core) { return false; }
+        let Some(pos) = task.claim(index) else { return false; };
+        self.resume(pos, task.id);
+        true
+    }
+
+    pub(super) fn take_half(&mut self, from: &mut Queue) -> usize
+        ensures amount { result ≡ specs.lane.amount (length from.old.ready) }
+        ensures moved { specs.lane.Moved from.old.ready self.old.ready from.new.ready self.new.ready result }
+        ensures parked { (self.new.parked ≡ self.old.parked) × (from.new.parked ≡ from.old.parked) }
+        ensures affinity { self.new.local_until ≡ from.old.local_until }
+    {
+        self.local_until = from.local_until;
+        let len = from.ready.len();
+        let count = ((len >> 1) + len % 2).min(MOVE_LIMIT);
+        let mut left = count;
+        while left != 0 {
+            let Some(run) = from.ready.pop_back() else { unreachable!(); };
+            self.ready.push_front(run);
+            left -= 1;
+        }
+        count
+    }
+}

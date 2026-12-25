@@ -1,0 +1,42 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ParkingModel {𝓁} ⦃this_target : ThisTarget⦄ where
+from std.Logic use ◌⊎◌
+from Rattle.nanio.crate.given {𝓁} use runtime-parking-Table-is_parametric-goal
+from Rattle.nanio.contracts {𝓁} use runtime-parking-Slot-read
+from Rattle.nanio.specs.Parking use count, holes
+from RattleGenerated.Logic.Types.Forms {𝓁} use read_code
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Model use Model, left_of, right_of, unlisted
+from RattleLanguage.Types use Declarations
+from Prim.Native.Nat use ℕ, zero, suc
+from std.List use List, [], ◌∷◌, map
+from native.List use length-map
+from std.Path use refl, fun_ext, ◌≡◌
+
+mod _ (D : Declarations) (π : Ends) {A B : Type 0} (f : Model → A) (g : Model → B) where
+  abbrev a : Model → ℕ ⊎ A
+  a = runtime-parking-Slot-read D A π f
+  abbrev b : Model → ℕ ⊎ B
+  b = runtime-parking-Slot-read D B π g
+
+  same_count : (ms : List Model) → count (map a ms) ≡ count (map b ms)
+  same_count [] = refl
+  same_count (m ∷ ms) = grind only (same_count ms)
+
+  same_holes : (ms : List Model) (i : ℕ) → holes (map a ms) i ≡ holes (map b ms) i
+  same_holes [] _ = refl
+  same_holes (m ∷ ms) zero = grind
+  same_holes (_ ∷ ms) (suc i) = same_holes ms i
+
+pub runtime-parking-Table-is_parametric : runtime-parking-Table-is_parametric-goal
+runtime-parking-Table-is_parametric D R π read m =
+    let ms = unlisted (left_of (right_of m)) in
+    let counts = same_count D π read_code read ms in
+    let same = fun_ext (same_holes D π read_code read ms) in
+    (λ it. record { lower = record {
+        counted = grind only (it.lower.counted, counts);
+        reusable = grind only (it.lower.reusable, counts, same, length-map);
+    } }, λ it. record { lower = record {
+        counted = grind only (it.lower.counted, counts);
+        reusable = grind only (it.lower.reusable, counts, same, length-map);
+    } })

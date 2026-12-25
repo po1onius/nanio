@@ -1,0 +1,61 @@
+use std::marker::Model;
+
+#[derive(Drop)]
+pub(crate) enum Output<T, W> {
+    Pending(W),
+    Published(T),
+    Consumed,
+}
+
+impl<T, W> Model for Output<T, W> {
+    ghost Value = { W ⊎ Option T };
+    ghost Pending = { inl };
+    ghost Published = { λ value. inr (Some value) };
+    ghost Consumed = { inr None };
+}
+
+impl<T, W> Output<T, W> {
+    pub(crate) fn done(&self) -> bool
+        ensures { result ≡ elim self.now [ inl _ ↦ false | inr _ ↦ true ] }
+    {
+        !matches!(self, Output::Pending(_))
+    }
+
+    pub(crate) fn close(&mut self) -> Self
+        ensures previous { result ≡ self.old }
+        ensures closed { self.new ≡ inr None }
+    {
+        std::mem::replace(self, Output::Consumed)
+    }
+}
+
+impl<T: Drop, W: Drop> Output<T, W> {
+    pub(crate) fn subscribe(&mut self, waiter: W)
+        requires pending { elim self.old [ inl _ ↦ ⊤ | inr _ ↦ ⊥ ] }
+        ensures subscribed { self.new ≡ inl waiter }
+    {
+        let Output::Pending(previous) = self else { unreachable!(); };
+        *previous = waiter;
+    }
+
+    pub(crate) fn publish(&mut self, value: T) -> W
+        requires pending { elim self.old [ inl _ ↦ ⊤ | inr _ ↦ ⊥ ] }
+        ensures saved { self.new ≡ inr (Some value) }
+        ensures waiter { self.old ≡ inl result }
+    {
+        let Output::Pending(waiter) = std::mem::replace(self, Output::Published(value)) else { unreachable!(); };
+        waiter
+    }
+
+    pub(crate) fn take(&mut self) -> Option<T>
+        requires done { elim self.old [ inl _ ↦ ⊥ | inr _ ↦ ⊤ ] }
+        ensures received { self.old ≡ inr result }
+        ensures consumed { self.new ≡ inr None }
+    {
+        match self.close() {
+            Output::Published(value) => Some(value),
+            Output::Consumed => None,
+            Output::Pending(_) => unreachable!(),
+        }
+    }
+}

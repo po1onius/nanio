@@ -1,0 +1,29 @@
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Threads.Algebra.Parts use Composition, composing, invalid
+from RattleOwnership.Model use Model, number, number_of, left_of, pair
+from native.Bool use leb
+from std.Bool use cond
+
+abbrev pub claim : ℕ → Model
+claim n = number (suc n)
+
+abbrev pub balance : ℕ → Model
+balance n = pair (number n) invalid
+
+abbrev pub outstanding : Model → ℕ
+outstanding m = number_of (left_of m)
+
+abbrev pub collect : (issued count : ℕ) → Model
+collect n count = cond (leb count n) (balance (n - count)) invalid
+
+abbrev pub combine : Model → Model → Model
+combine (number (suc x)) (number (suc y)) = claim (x + y)
+combine (number (suc x)) (pair y _) = collect (number_of y) x
+combine (pair x _) (number (suc y)) = collect (number_of x) y
+combine _ _ = invalid
+
+abbrev pub accounting : Composition
+accounting = composing combine
+
+abbrev pub issue : ℕ → Model → Model × Model
+issue count old = (balance (outstanding old + count), claim count)

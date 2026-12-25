@@ -1,0 +1,12 @@
+from Prim.Native.Nat use zero, suc, ℕ
+from Rattle.nanio.specs.Order use end
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub Links : Type 0
+Links = ℕ → Option ℕ
+
+unfoldable pub Stack : Links → ℕ → ℕ → Type 0
+Stack next head zero = head ≡ end
+Stack next head (suc n) = (head ≢ end) × ((j : ℕ) × (next head ≡ some j) × Stack next j n)

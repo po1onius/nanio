@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Lane ⦃this_target : ThisTarget⦄ where
+from Rattle.nanio.specs.Slots use absent
+use Rattle.nanio.crate.needs as needs
+from Rattle.nanio.specs.Lane use amount
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
+from native.List use length, lengths, take, get_elem?
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Path use ap, ◌≡◌
+
+shift : {T : Type 0} (xs ys : List T) (i : ℕ) (x : T) →
+    get_elem? xs i ≡ some x → length xs ≡ i + 1 → xs ++ ys ≡ take i xs ++ (x ∷ ys)
+shift [] _ _ _ _ len = absurd (omega only len)
+shift (a ∷ []) _ zero _ at _ = grind only at
+shift (a ∷ b ∷ xs) _ zero _ _ len = absurd (omega only len)
+shift (a ∷ xs) ys (suc i) x at len =
+    ap (λ zs. a ∷ zs) (shift xs ys i x at (omega only len))
+
+small : (n : ℕ) → amount n ≤ n
+small n = omega
+
+pub runtime-queue-impl-Queue-take_half-unreachable!abort-allowed {𝓁} :
+    needs.runtime-queue-impl-Queue-take_half-unreachable!abort-allowed-goal {𝓁}
+runtime-queue-impl-Queue-take_half-unreachable!abort-allowed k = grind (small, absent)
+
+pub runtime-queue-impl-Queue-take_half-loop-left-preserved {𝓁} :
+    needs.runtime-queue-impl-Queue-take_half-loop-left-preserved-goal {𝓁}
+runtime-queue-impl-Queue-take_half-loop-left-preserved k =
+    let earlier = k.loop-left.from-ready in
+    let later = k.loop-left.self-ready in
+    let moved = shift earlier later (length earlier - 1) k.in-Some.field-0 (grind) (grind small) in
+    grind (lengths, small)

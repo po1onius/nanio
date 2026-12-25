@@ -71,7 +71,19 @@ async fn notices() -> Result<()> {
     require(cancelled.abort())?;
     require(matches!(cancelled.await, Err(Error::Cancelled)))?;
     note.notified().await?;
-    Ok(())
+    let withdrawn = spawn(waiting(note.clone()))?;
+    let successor = spawn(waiting(note.clone()))?;
+    yield_now().await?;
+    note.notify_one();
+    require(withdrawn.abort())?;
+    require(matches!(withdrawn.await, Err(Error::Cancelled)))?;
+    successor.await??;
+    let broadcast = spawn(waiting(note.clone()))?;
+    yield_now().await?;
+    note.notify_waiters();
+    require(broadcast.abort())?;
+    require(matches!(broadcast.await, Err(Error::Cancelled)))?;
+    require(matches!(select(note.notified(), async {}).await, Either::Right(())))
 }
 
 #[partial]
@@ -176,6 +188,7 @@ pub fn run() -> Result<()> {
     let many = Runtime::new(4)?;
     many.block_on(exclusion())??;
     many.block_on(messages())??;
+    many.block_on(last_sender())??;
     many.spawn(broadcasts())?.join()??;
     let single = Runtime::new(1)?;
     single.spawn(notices())?.join()??;
@@ -183,6 +196,7 @@ pub fn run() -> Result<()> {
     single.spawn(disconnect())?.join()??;
     single.spawn(oneshot_cancellation())?.join()??;
     single.spawn(permit_queue())?.join()??;
+    single.spawn(capacity_limits())?.join()??;
     single.spawn(permit_wakes())?.join()??;
     single.spawn(stable_values())?.join()??;
     single.spawn(reservations())?.join()??;
@@ -439,4 +453,65 @@ async fn stable_values() -> Result<()> {
     let first = lock.read().await?;
     let other = lock.read().await?;
     require(first.first() == Some(&7) && std::ptr::from_ref(&*other).addr() == start)
+}
+
+#[partial]
+async fn capacity_limits() -> Result<()> {
+    let gate = Arc::new(Semaphore::new(0));
+    let all = spawn(demand(gate.clone(), usize::MAX))?;
+    let middle = spawn(demand(gate.clone(), 3))?;
+    let last = spawn(demand(gate.clone(), 1))?;
+    yield_now().await?;
+    gate.add_permits(usize::MAX - 1)?;
+    require(gate.available_permits() == usize::MAX - 1)?;
+    require(matches!(gate.try_acquire(), Err(Error::WouldBlock)))?;
+    require(middle.abort())?;
+    require(matches!(middle.await, Err(Error::Cancelled)))?;
+    require(matches!(gate.add_permits(2), Err(Error::Exhausted)))?;
+    require(gate.available_permits() == usize::MAX - 1)?;
+    gate.add_permits(1)?;
+    require(gate.available_permits() == 0 && all.abort())?;
+    require(matches!(all.await, Err(Error::Cancelled)))?;
+    last.await??;
+    require(gate.available_permits() == usize::MAX)?;
+    let lost = gate.try_acquire_many(17)?;
+    std::mem::forget(lost);
+    require(gate.available_permits() == usize::MAX - 17)?;
+    require(matches!(gate.add_permits(1), Err(Error::Exhausted)))?;
+    let rest = gate.try_acquire_many(usize::MAX - 17)?;
+    gate.close();
+    gate.close();
+    require(gate.available_permits() == 0)?;
+    drop(rest);
+    require(gate.available_permits() == usize::MAX - 17)?;
+    require(matches!(gate.try_acquire(), Err(Error::Closed)))
+}
+
+#[partial]
+async fn last_sender() -> Result<()> {
+    let (sender, mut receiver) = mpsc::channel::<u32>(2)?;
+    let mut jobs = Vec::new();
+    for _ in 0..128 {
+        let copy = sender.clone();
+        jobs.push(spawn(async move { drop(copy); })?);
+    }
+    let last = sender.clone();
+    drop(sender);
+    for handle in jobs { handle.await?; }
+    require(matches!(receiver.try_recv(), Err(Error::WouldBlock)))?;
+    last.send(4).await?;
+    last.send(5).await?;
+    drop(last);
+    require(receiver.try_recv()? == Some(4))?;
+    require(receiver.recv().await? == Some(5))?;
+    require(receiver.try_recv()?.is_none())?;
+    let (sender, mut receiver) = mpsc::channel::<u32>(1)?;
+    let last = sender.clone();
+    drop(sender);
+    let dropper = spawn(async move {
+        let _ = yield_now().await;
+        drop(last);
+    })?;
+    require(receiver.recv().await?.is_none())?;
+    dropper.await
 }

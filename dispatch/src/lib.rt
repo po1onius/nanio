@@ -3,9 +3,9 @@
 #![targets("x86_64-linux")]
 
 pub trait Step<level m> {
-    ghost valid: { Self → Type m } = { λ _. Unit {m} };
+    ghost valid: { Self → Bool → Type m } = { λ _ _. Unit {m} };
 
     fn advance(&pin mut self) -> bool
-        requires entered { valid self.old }
-        ensures leaves { valid self.new };
+        requires entered { valid self.old false }
+        ensures leaves { valid self.new result };
 }

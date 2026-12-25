@@ -1,0 +1,122 @@
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌+◌, ◌-◌
+from Rattle.nanio.specs.Slots use total
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from Rattle.nanio.specs.Free use Stack, Links as Pointer
+from Rattle.nanio.specs.Order use Line, Links, between, inactive, end, Ordered, Appended, Removed
+from native.List use length, get_elem?
+from std.Path use refl, ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+
+pub data Slot (S : Type 0) : Type 0 where
+  free : ℕ → Slot S
+  wait : (previous next count : ℕ) → S → Slot S
+  held : Option ℕ → Slot S
+
+abbrev pub charge : Option ℕ → ℕ
+charge (some count) = count
+charge none = 0
+
+abbrev pub refund : Option (Option ℕ) → ℕ
+refund (some g) = charge g
+refund none = 0
+
+mod _ {S : Type 0} where
+  abbrev pub queued : Slot S → ℕ
+  queued (wait _ _ _ _) = 1
+  queued _ = 0
+
+  abbrev pub held_count : Slot S → ℕ
+  held_count (held _) = 1
+  held_count _ = 0
+
+  abbrev pub units : Slot S → ℕ
+  units (held grant) = charge grant
+  units _ = 0
+
+  abbrev pub waiting : List (Slot S) → ℕ
+  waiting = total queued
+
+  abbrev pub assigned : List (Slot S) → ℕ
+  assigned = total held_count
+
+  abbrev pub reserved : List (Slot S) → ℕ
+  reserved = total units
+
+  abbrev pub live : List (Slot S) → ℕ
+  live xs = waiting xs + assigned xs
+
+  pub fits : (xs : List (Slot S)) → live xs ≤ length xs
+  fits [] = omega
+  fits (wait _ _ _ _ ∷ xs) = omega only (fits xs)
+  fits (held _ ∷ xs) = omega only (fits xs)
+  fits (free _ ∷ xs) = omega only (fits xs)
+
+  pub empty : (xs : List (Slot S)) → assigned xs ≡ 0 → reserved xs ≡ 0
+  empty [] _ = refl
+  empty (wait _ _ _ _ ∷ xs) eq = omega only (empty xs (omega only eq))
+  empty (held _ ∷ _) eq = absurd (omega only eq)
+  empty (free _ ∷ xs) eq = omega only (empty xs (omega only eq))
+
+  abbrev pub award : List (Slot S) → ℕ → Option (Option ℕ)
+  award xs index = elim (get_elem? xs index) [ some n ↦ elim n [ held g ↦ some g | _ ↦ none ] | none ↦ none ]
+
+pub record Queue (S : Type 0) : Type 0 where
+  pub slots : List (Slot S)
+  pub first : ℕ
+  pub last : ℕ
+  pub free : ℕ
+  pub live : ℕ
+
+mod _ {S : Type 0} where
+  abbrev pub links : Option (Slot S) → Links
+  links (some (wait p n _ _)) = between p n
+  links _ = inactive
+
+  abbrev pub view : Queue S → Line
+  view q i = cond (eqb i end) (between q.last q.first) (links (get_elem? q.slots i))
+
+  abbrev pub OrderedQueue : Queue S → Type 0
+  OrderedQueue q = Ordered (view q)
+
+  abbrev pub Adds : Queue S → Queue S → ℕ → Type 0
+  Adds q r k = Appended (view q) (view r) k
+
+  abbrev pub Removes : Queue S → Queue S → ℕ → Type 0
+  Removes q r k = Removed (view q) (view r) k
+
+  abbrev pub Same : Queue S → Queue S → Type 0
+  Same q r = (i : ℕ) → view q i ≡ view r i
+
+  abbrev pub vacant : Option (Slot S) → Option ℕ
+  vacant (some (free next)) = some next
+  vacant _ = none
+
+  abbrev pub holes : Queue S → Pointer
+  holes q i = vacant (get_elem? q.slots i)
+
+  abbrev pub spare : Queue S → ℕ
+  spare q = length q.slots - q.live
+
+  abbrev pub Reusable : Queue S → Type 0
+  Reusable q = Stack (holes q) q.free (spare q)
+
+  abbrev pub request : Queue S → ℕ → Option (ℕ × S)
+  request q i = elim (get_elem? q.slots i) [
+    | some n ↦ elim n [ wait _ _ count signal ↦ some (count, signal) | _ ↦ none ]
+    | none ↦ none
+  ]
+
+  abbrev pub Sent : Bool → Queue S → Queue S → S → Type 0
+  Sent broadcast q r s =
+      ((n : ℕ) × (request q q.first ≡ some (n, s))
+          × (award r.slots q.first ≡ some (cond broadcast none (some n))))
+      × Removes q r q.first
+      × ((i : ℕ) → (i ≡ q.first → ⊥) →
+          (request r i ≡ request q i) × (award r.slots i ≡ award q.slots i))
+
+  unfoldable pub Batch : Bool → Queue S → Queue S → List S → Type 0
+  Batch _ q r [] = q ≡ r
+  Batch broadcast q r (s ∷ rest) =
+      (p : Queue S) × Sent broadcast q p s × Batch broadcast p r rest

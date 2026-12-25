@@ -1,14 +1,14 @@
-use super::{CANCEL, FINISHED, QUEUED, EXTERNAL, Completion, Control, Core, Delivery, Handle, JoinHandle,
-    Parker, Runtime, Signal, Target, Work, current_handle, enter, replenish, set_driver};
+use super::{Completion, Control, Core, Delivery, EXTERNAL, Event, Handle, JoinHandle, Parker, Plain,
+    Runtime, Signal, Target, Work, current_handle, enter, replenish, set_driver};
 use crate::{Error, Result, ffi};
+use crate::task::Active;
+use std::cell::Seen;
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::PinBox;
 use std::sync::{Arc, Barrier, Condvar, Mutex, Weak};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-
-pub(super) const PARKED: usize = 1 << super::LANE_SHIFT;
 
 impl Wake for Parker {
     #[partial]
@@ -20,10 +20,10 @@ impl Wake for Parker {
 
 impl Wake for Control {
     #[partial]
-    fn wake(self: Arc<Self>) { self.schedule(0, false); }
+    fn wake(self: Arc<Self>) { Control::wake(&self, false); }
 
     #[partial]
-    fn wake_by_ref(self: &Arc<Self>) { self.schedule(0, false); }
+    fn wake_by_ref(self: &Arc<Self>) { Control::wake(&self, false); }
 }
 
 impl Signal {
@@ -42,17 +42,17 @@ trait Standard {
     fn step(&pin mut self, cx: &mut Context<'_>) -> bool;
 }
 
-struct Running<F: Work> {
+struct Running<F, D> {
     pin future: F,
-    delivery: Delivery<F>,
+    delivery: D,
 }
 
-impl<F: Work> Drop for Running<F> {
+impl<F: Drop, D: Drop> Drop for Running<F, D> {
     #[partial]
     fn drop(&pin mut self) panics_only_if { ⊤ };
 }
 
-impl<F: Work> Standard for Running<F> {
+impl<F: Work> Standard for Running<Active<F>, Delivery<F, Plain>> {
     #[partial]
     fn step(&pin mut self, cx: &mut Context<'_>) -> bool
         panics_only_if { ⊤ }
@@ -60,7 +60,7 @@ impl<F: Work> Standard for Running<F> {
         match self.future.poll(cx) {
             Poll::Pending => false,
             Poll::Ready(value) => {
-                self.delivery.store(value);
+                self.delivery.publish(value);
                 true
             }
         }
@@ -78,7 +78,7 @@ impl Drop for Task {
     fn drop(&mut self)
         panics_only_if { ⊤ }
     {
-        self.control.state.store(FINISHED, Ordering::Release);
+        self.control.finish();
     }
 }
 
@@ -204,17 +204,17 @@ fn worker(core: Arc<Core>, jobs: Arc<Jobs>, index: usize)
         let task = jobs.lock().remove(&id);
         let Some(mut task) = task else { continue; };
         let control = task.control.clone();
-        let flags = control.state.swap(0, Ordering::AcqRel);
-        enter(Some(Signal(Target::Task(control.clone()))), EXTERNAL);
+        let cancel = control.begin();
+        enter(Some(Event(Target::Task(control.clone()))), EXTERNAL);
         let mut cx = Context::from_waker(&task.waker);
-        let done = flags & CANCEL != 0 || task.job.as_mut().step(&mut cx);
+        let done = cancel || task.job.as_mut().step(&mut cx);
         if done {
             drop(task);
             let mut state = pool.state.lock();
             state.tasks = state.tasks.saturating_sub(1);
         } else {
             jobs.lock().insert(id, task);
-            if replenish() || control.state.compare_exchange(0, PARKED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            if replenish() || !control.park_standard() {
                 pool.resume(id);
             }
         }
@@ -234,13 +234,13 @@ impl Handle {
     {
         let core = self.core.upgrade().ok_or(Error::Closed)?;
         let id = core.next_id()?;
-        let control = Arc::new(Control { handle: self.clone(), id, state: AtomicUsize::new(QUEUED) });
-        let completion = Arc::new(Completion::new());
-        let delivery = Delivery::<F> { completion: completion.clone(), value: None };
+        let control = Control::standard(self.clone(), id);
+        let (completion, producer, consumer) = Completion::new(Plain);
+        let delivery = Delivery::<F>::new(completion.clone(), producer, Seen::of(&future));
         let waker = Waker::from(control.clone());
-        let task = Task { control: control.clone(), waker, job: Box::pin(Running { future, delivery }) };
+        let task = Task { control: control.clone(), waker, job: Box::pin(Running { future: Active::new(future), delivery }) };
         Pool::submit(&core, task)?;
-        Ok(JoinHandle { control, completion })
+        Ok(JoinHandle::new(control, completion, consumer))
     }
 }
 
@@ -267,6 +267,11 @@ impl Runtime {
 
     #[partial]
     pub fn block_on_std<F: Work>(&self, mut future: F) -> Result<F::Output>
+        ensures completed {
+            F-Future.reaches future future Poll.Pending →
+            (v : _) → result ≡ Ok v → specs.Completed F-Future F-Drop future v
+        }
+        ensures canceled { (e : _) → result ≡ Err e → F-Drop.dropped future }
         panics_only_if { ⊤ }
     {
         let parker = self.enter_root()?;

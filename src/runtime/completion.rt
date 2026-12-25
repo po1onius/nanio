@@ -1,0 +1,331 @@
+use super::{Control, Signal, Work, cooperate, current};
+use crate::{Error, Result};
+use crate::output::Output;
+use crate::task::Active;
+use dispatch::Step;
+use std::algebra::Half;
+use std::cell::{HasKey, Seen};
+use std::marker::Model;
+use std::sync::{Arc, Condvar, KeyedMutex};
+use std::task::{Context, Poll, Waker};
+
+#[derive(Drop)]
+enum Interest {
+    Idle,
+    Task(Signal),
+    Thread,
+}
+
+impl Model for Interest {
+    ghost Value = { Option (Option (Bool × ℕ)) };
+    ghost Idle = { None };
+    ghost Thread = { Some None };
+    ghost Task = { λ s. Some (Some s) };
+}
+
+pub trait Promise<level m, T>: Drop {
+    ghost accepts: { Self → T → Type m } = { λ _ _. Unit {m} };
+}
+
+#[derive(Drop)]
+pub struct Plain;
+
+impl<T> Promise<T> for Plain {}
+
+#[derive_where(Drop)]
+pub struct Origin<F>(pub(super) Seen<F>);
+
+impl<F> Model for Origin<F> {
+    ghost Value = { F };
+    ghost Origin = { λ seen. seen.1 };
+}
+
+impl<F: Work> Promise<F::Output> for Origin<F> {
+    ghost accepts = { specs.Completed F-Future F-Drop };
+}
+
+#[derive(Drop)]
+#[keyed_by(Promise)]
+struct Mailbox<T, P: Promise<T>> {
+    source: P,
+    written: Half,
+    read: Half,
+    output: Output<Result<Box<T>>, Interest>,
+    ghost written_once: { specs.count written ≡ elim output [ inl _ ↦ 0 | inr _ ↦ 1 ] },
+    ghost received_once: { specs.count read ≡ elim output [ inr None ↦ 1 | _ ↦ 0 ] },
+    ghost sound: { (v : T) → output ≡ inr (Some (Ok v)) → P-Promise.accepts source v },
+}
+
+impl<T, P: Promise<T>> HasKey for Mailbox<T, P> {
+    ghost Key = { P × ℕ × ℕ };
+    ghost key = { λ s. (s.source, s.written.name, s.read.name) };
+}
+
+#[derive(Drop)]
+#[keyed_by(Promise)]
+pub(super) struct Completion<T, P: Promise<T> = Plain> {
+    state: KeyedMutex<Mailbox<T, P>>,
+    changed: Condvar,
+}
+
+impl<T: Drop, P: Promise<T>> Completion<T, P> {
+    pub(super) fn new(source: P) -> (Arc<Completion<T, P>>, Half, Half)
+        ensures origin { result.0.state.first.source ≡ source }
+        ensures producer { (result.0.state.first.written.name ≡ result.1.name) × (specs.count result.1 ≡ 0) }
+        ensures consumer { (result.0.state.first.read.name ≡ result.2.name) × (specs.count result.2 ≡ 0) }
+    {
+        let (written, producer) = Half::pair();
+        let (read, consumer) = Half::pair();
+        let slot = Mailbox { source, written, read, output: Output::Pending(Interest::Idle) };
+        let completion = Completion { state: KeyedMutex::new(slot), changed: Condvar::new() };
+        (Arc::new(completion), producer, consumer)
+    }
+
+    #[partial]
+    fn finish(&self, producer: &mut Half, value: Result<Box<T>>)
+        requires sound { (v : T) → value ≡ Ok v → P-Promise.accepts self.now.state.first.source v }
+        requires producer { (producer.old.name ≡ self.now.state.first.written.name) × (specs.count producer.old ≡ 0) }
+        ensures published { (producer.new.name ≡ producer.old.name) × (specs.count producer.new ≡ 1) }
+    {
+        let waiter = self.state.with(move |slot|
+            requires sound { (v : T) → value ≡ Ok v → P-Promise.accepts slot.old.source v }
+            requires writer { (slot.old.written.name ≡ producer.old.name) × (specs.count producer.old ≡ 0) }
+            ensures source { (slot.new.source ≡ slot.old.source) × (slot.new.read ≡ slot.old.read) }
+            ensures writer { slot.new.written.name ≡ slot.old.written.name }
+            ensures sent { (producer.new.name ≡ producer.old.name) × (specs.count producer.new ≡ 1) }
+            ensures saved { slot.new.output ≡ inr (Some value) }
+            ensures waiter { slot.old.output ≡ inl result }
+        {
+            producer.advance(&mut slot.written);
+            slot.output.publish(value)
+        });
+        match waiter {
+            Interest::Thread => self.changed.notify_one(),
+            Interest::Task(signal) => signal.wake(),
+            Interest::Idle => {}
+        }
+    }
+
+    fn receive(slot: &mut Mailbox<T, P>, consumer: &mut Half) -> Result<T>
+        requires reader { slot.old.read.name ≡ consumer.old.name }
+        requires ready { elim slot.old.output [ inl _ ↦ ⊥ | inr _ ↦ ⊤ ] }
+        ensures source { (slot.new.source ≡ slot.old.source) × (slot.new.written ≡ slot.old.written) }
+        ensures reader { (slot.new.read.name ≡ slot.old.read.name) × (consumer.new.name ≡ consumer.old.name) }
+        ensures published { (v : _) → slot.old.output ≡ inr (Some v) → result ≡ v }
+        ensures once { slot.new.output ≡ inr None }
+        ensures taken { (v : T) → result ≡ Ok v → (specs.count consumer.old ≡ 0) × (specs.count consumer.new ≡ 1) }
+        ensures sound { (v : T) → result ≡ Ok v → P-Promise.accepts slot.old.source v }
+    {
+        let Some(value) = slot.output.take() else { return Err(Error::Consumed); };
+        consumer.advance(&mut slot.read);
+        Ok(*value?)
+    }
+
+    #[partial]
+    fn poll(&self, consumer: &mut Half, blocking: bool) -> Poll<Result<T>>
+        requires reader { self.now.state.first.read.name ≡ consumer.old.name }
+        ensures reader { consumer.new.name ≡ consumer.old.name }
+        ensures waiting { result ≡ Poll.Pending → consumer.new ≡ consumer.old }
+        ensures once {
+            (v : T) → result ≡ Poll.Ready (Ok v) → (specs.count consumer.old ≡ 0) × (specs.count consumer.new ≡ 1)
+        }
+        ensures sound { (v : T) → result ≡ Poll.Ready (Ok v) → P-Promise.accepts self.now.state.first.source v }
+    {
+        self.state.with(move |slot|
+            requires reader { slot.old.read.name ≡ consumer.old.name }
+            ensures source { (slot.new.source ≡ slot.old.source) × (slot.new.written ≡ slot.old.written) }
+            ensures reader { (slot.new.read.name ≡ slot.old.read.name) × (consumer.new.name ≡ consumer.old.name) }
+            ensures waiting { result ≡ Poll.Pending → consumer.new ≡ consumer.old }
+            ensures subscribed {
+                result ≡ Poll.Pending → elim slot.new.output [
+                    inl (Some None) ↦ blocking ≡ true
+                    | inl (Some (Some _)) ↦ blocking ≡ false
+                    | _ ↦ ⊥
+                ]
+            }
+            ensures once {
+                (v : T) → result ≡ Poll.Ready (Ok v) → (specs.count consumer.old ≡ 0) × (specs.count consumer.new ≡ 1)
+            }
+            ensures sound { (v : T) → result ≡ Poll.Ready (Ok v) → P-Promise.accepts slot.old.source v }
+        {
+            if slot.output.done() { return Poll::Ready(Self::receive(slot, consumer)); }
+            let waiter = if blocking {
+                Interest::Thread
+            } else {
+                match current() {
+                    Ok(signal) => Interest::Task(signal),
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+            };
+            slot.output.subscribe(waiter);
+            Poll::Pending
+        })
+    }
+}
+
+#[derive(Drop)]
+#[keyed_by(Promise)]
+pub struct JoinHandle<T, P: Promise<T> = Plain> {
+    control: Arc<Control>,
+    completion: Arc<Completion<T, P>>,
+    consumer: Half,
+    ghost reader: { consumer.name ≡ completion.state.first.read.name },
+}
+
+pub type TrackedJoinHandle<F: Work> = JoinHandle<F::Output, Origin<F>>;
+
+impl<T, P: Promise<T>> JoinHandle<T, P> {
+    pub(super) fn new(control: Arc<Control>, completion: Arc<Completion<T, P>>, consumer: Half) -> JoinHandle<T, P>
+        requires reader { consumer.name ≡ completion.state.first.read.name }
+        ensures consumer { result.consumer ≡ consumer }
+        ensures { (result.control ≡ control) × (result.completion ≡ completion) }
+    {
+        JoinHandle { control, completion, consumer }
+    }
+
+    pub fn id(&self) -> u64
+        ensures { result ≡ self.now.control.id }
+    {
+        self.control.id
+    }
+
+    #[partial]
+    pub fn abort(&self) -> bool {
+        if self.is_finished() { return false; }
+        self.control.abort()
+    }
+
+    #[partial]
+    pub fn is_finished(&self) -> bool {
+        self.completion.state.with(|slot| slot.output.done())
+    }
+}
+
+impl<T: Drop, P: Promise<T>> JoinHandle<T, P> {
+    #[partial]
+    pub fn join(mut self) -> Result<T>
+        ensures fresh { (v : T) → result ≡ Ok v → specs.count self.consumer ≡ 0 }
+        ensures sound { (v : T) → result ≡ Ok v → P-Promise.accepts self.completion.state.first.source v }
+    {
+        if current().is_ok() { return Err(Error::WouldBlock); }
+        loop {
+            let listener = self.completion.changed.listen();
+            match self.completion.poll(&mut self.consumer, true) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => listener.wait(),
+            }
+        }
+    }
+}
+
+impl<T: Drop, P: Promise<T>> Future for JoinHandle<T, P> {
+    type Output = Result<T>;
+
+    ghost reaches = {
+        λ start now state. (state ≡ Poll.Pending → start ≡ now)
+            × specs.Received (specs.count start.consumer) (specs.count now.consumer) state
+            × specs.Answer (P-Promise.accepts start.completion.state.first.source) state
+    };
+
+    #[partial]
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<T>> {
+        if !cooperate() { return Poll::Pending; }
+        self.completion.poll(&mut self.consumer, false)
+    }
+
+    fn finish(pin self) {}
+}
+
+#[keyed_by(Work, Promise)]
+pub(super) struct Delivery<F: Work, P: Promise<F::Output> = Plain> {
+    origin: Seen<F>,
+    completion: Option<Arc<Completion<F::Output, P>>>,
+    producer: Half,
+    ghost writer: {
+        (target : _) → completion ≡ Some target →
+        (producer.name ≡ target.state.first.written.name) × (specs.count producer ≡ 0)
+    },
+    ghost safe: { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ },
+}
+
+impl<F: Work, P: Promise<F::Output>> Delivery<F, P> {
+    pub(super) fn new(completion: Arc<Completion<F::Output, P>>, producer: Half, origin: Seen<F>) -> Delivery<F, P>
+        requires writer { (producer.name ≡ completion.state.first.written.name) × (specs.count producer ≡ 0) }
+        requires { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
+        ensures writer { result.producer ≡ producer }
+        ensures { (result.completion ≡ Some completion) × (result.origin ≡ origin) }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Delivery { origin, completion: Some(completion), producer }
+    }
+
+    #[partial]
+    pub(super) fn publish(&mut self, value: F::Output)
+        requires sound {
+            (target : _) → self.old.completion ≡ Some target → P-Promise.accepts target.state.first.source value
+        }
+        ensures sent {
+            (target : _) → self.old.completion ≡ Some target →
+            (specs.count self.new.producer ≡ 1) × (self.new.producer.name ≡ self.old.producer.name)
+        }
+        ensures cleared { self.new.completion ≡ None }
+        panics_only_if { (source : P) × P-Drop.drop-allows this-call source panic }
+    {
+        if let Some(completion) = self.completion.take() {
+            completion.finish(&mut self.producer, Ok(Box::new(value)));
+        }
+    }
+}
+
+impl<F: Work, P: Promise<F::Output>> Drop for Delivery<F, P> {
+    #[partial]
+    fn drop(&mut self)
+        panics_only_if { (v : P) × P-Drop.drop-allows this-call v panic }
+    {
+        if let Some(completion) = self.completion.take() {
+            completion.finish(&mut self.producer, Err(Error::Cancelled));
+        }
+    }
+}
+
+#[keyed_by(Work, Promise)]
+pub(super) struct Running<F: Work, P: Promise<F::Output> = Plain> {
+    pub(super) pin future: Active<F>,
+    pub(super) delivery: Delivery<F, P>,
+}
+
+impl<F: Work, P: Promise<F::Output>> Drop for Running<F, P> {
+    #[partial]
+    fn drop(&pin mut self)
+        panics_only_if {
+            (specs.Active F-Future F-Drop self.future → ⊥)
+            ⊎ ((v : P) × P-Drop.drop-allows this-call v panic)
+        };
+}
+
+impl<F: Work, P: Promise<F::Output>> Step for Running<F, P> {
+    ghost valid = {
+        λ x done. specs.Active F-Future F-Drop x.future
+            × ((call : _) (p : P) → P-Drop.drop-allows call p panic → ⊥)
+            × ((target : _) → x.delivery.completion ≡ Some target →
+                specs.Polling F-Future x.delivery.origin.1 x.future
+                × ((v : _) → specs.Completed F-Future F-Drop x.delivery.origin.1 v →
+                    P-Promise.accepts target.state.first.source v))
+            × (done ≡ elim x.delivery.completion [ Some _ ↦ false | None ↦ true ])
+    };
+
+    #[partial]
+    fn advance(&pin mut self) -> bool
+        panics_only_if { ⊥ }
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        match self.future.poll(&mut cx) {
+            Poll::Pending => false,
+            Poll::Ready(value) => {
+                self.delivery.publish(value);
+                true
+            }
+        }
+    }
+}

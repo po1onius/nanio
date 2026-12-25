@@ -1,0 +1,185 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Timers ⦃this_target : ThisTarget⦄ where
+from Rattle.nanio.specs.Heap use Alarm, Ordered, Linked, Inserted, Removed, parent
+from Rattle.nanio.specs.Requests use Entry, position, Changed
+from Rattle.nanio.specs.Slots use extend
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take
+from Prim.Native.Nat use ℕ, ◌<◌, ◌-◌
+from std.List use List
+from std.Path use ◌≡◌
+from std.Option use some, none
+from native.List use lengths, length, get_elem?, get_elem?-eq-none, take
+use Rattle.nanio.crate.needs as needs
+use Rattle.nanio.crate.proofs.HeapIndex as index
+use Rattle.nanio.crate.proofs.HeapOrder as order
+from Rattle.nanio.specs.Heap use view, fill, Up, Down, Valid, Edge
+from std.Path use sym, subst
+
+pub driver-registry-timers-rise-put-requires-clause-timer {𝓁} :
+    needs.driver-registry-timers-rise-put-requires-clause-timer-goal {𝓁}
+driver-registry-timers-rise-put-requires-clause-timer k =
+    let l = k.loop-index in
+    index.tracked (view l.heap l.requests.slots) l.index k.parent.result k.args.item k.read-above.result
+      l.invariant.0.0 (grind) (grind) (sym k.read-above.ensures.value)
+
+pub driver-registry-timers-rise-loop-index-preserved {𝓁} :
+    needs.driver-registry-timers-rise-loop-index-preserved-goal {𝓁}
+driver-registry-timers-rise-loop-index-preserved k =
+    let l = k.loop-index in
+    let next = order.step_up (view l.heap l.requests.slots) l.index k.parent.result k.args.item k.read-above.result
+        l.invariant.0 k.loop-index-test.is k.parent.is (sym k.read-above.ensures.value)
+        (k.before-2.ensures.earlier k.if-not-before.is) in
+    (subst (λ h. Up h k.parent.result k.args.item) (sym k.put.ensures.placed) next, grind, grind,
+      λ id. grind)
+
+pub driver-registry-timers-rise-returns-clause-valid {𝓁} :
+    needs.driver-registry-timers-rise-returns-clause-valid-goal {𝓁}
+driver-registry-timers-rise-returns-clause-valid k =
+    let l = k.loop-index in
+    let h = fill (view l.heap l.requests.slots) l.index k.args.item in
+    let edge : Edge h l.index = grind in
+    subst Valid (sym k.put-2.ensures.placed)
+        (l.invariant.0.0.2, order.rose h l.index l.invariant.0.1 edge)
+
+pub driver-registry-timers-sink-put-requires-clause-timer {𝓁} :
+    needs.driver-registry-timers-sink-put-requires-clause-timer-goal {𝓁}
+driver-registry-timers-sink-put-requires-clause-timer k =
+    let l = k.loop-index in
+    let pair = k.smaller-child.result in
+    index.tracked (view l.heap l.requests.slots) l.index pair.0 k.args.item pair.1
+      l.invariant.0.0 (grind) (grind) (sym k.smaller-child.ensures.selected)
+
+pub driver-registry-timers-sink-loop-index-preserved {𝓁} :
+    needs.driver-registry-timers-sink-loop-index-preserved-goal {𝓁}
+driver-registry-timers-sink-loop-index-preserved k =
+    let l = k.loop-index in
+    let pair = k.smaller-child.result in
+    let next = order.step_down (view l.heap l.requests.slots) l.index pair.0 k.args.item pair.1
+        l.invariant.0 k.smaller-child.ensures.minimum (sym k.smaller-child.ensures.selected)
+        (k.before-2.ensures.earlier k.if-not-before.is) in
+    (subst (λ h. Down h pair.0 k.args.item) (sym k.put.ensures.placed) next, grind, grind,
+      λ id. grind)
+
+pub driver-registry-timers-sink-returns-clause-valid {𝓁} :
+    needs.driver-registry-timers-sink-returns-clause-valid-goal {𝓁}
+driver-registry-timers-sink-returns-clause-valid k =
+    let l = k.loop-index in
+    let h = fill (view l.heap l.requests.slots) l.index k.args.item in
+    subst Valid (sym k.put-2.ensures.placed)
+        (l.invariant.0.0.2, order.sank h l.index l.invariant.0.1 (λ i below child. grind))
+
+cut : (xs ys : List Alarm) (a b : List Entry) (id p : ℕ) (last : Alarm) →
+    Valid (view xs a) → ((at : ℕ) × (position a id ≡ some (p, at))) →
+    Changed a b id none → get_elem? xs (length xs - 1) ≡ some last →
+    ys ≡ take (length xs - 1) xs → Removed (view xs a) (view ys b) p last
+unfolding Linked
+cut xs ys a b id p last (linked, sorted) (at, present) changed popped rest =
+    let elt = linked.1 id p at present in
+    (grind lengths, grind lengths, elt.0, grind, λ j other. grind, λ i low. grind (at_take, lengths))
+
+pub driver-registry-timers-insert-rise-requires-clause-up {𝓁} :
+    needs.driver-registry-timers-insert-rise-requires-clause-up-goal {𝓁}
+driver-registry-timers-insert-rise-requires-clause-up k =
+    let h = view k.args.heap.old k.args.requests.old.slots in
+    let t = view k.borrow-push.new k.borrow-start_timer.new.slots in
+    let a : Alarm = record { id = k.args.id; at = k.args.at } in
+    let added : Inserted h t a =
+        (grind lengths, grind extend, grind, grind, λ id other. grind, λ i low. grind extend) in
+    rw k.len-index.ensures.value
+        (index.append h t a k.requires.valid.0 added, order.append h t a k.requires.valid.1 added)
+
+pub driver-registry-timers-remove-unreachable!abort-allowed {𝓁} :
+    needs.driver-registry-timers-remove-unreachable!abort-allowed-goal {𝓁}
+unfolding Linked
+driver-registry-timers-remove-unreachable!abort-allowed k =
+    let p = k.requires.present in
+    let address = k.requires.valid.0.1 k.args.id k.args.index p.0 p.1 in
+    grind
+
+pub driver-registry-timers-remove-read-requires-clause-within {𝓁} :
+    needs.driver-registry-timers-remove-read-requires-clause-within-goal {𝓁}
+unfolding Linked
+driver-registry-timers-remove-read-requires-clause-within k =
+    let p = k.requires.present in
+    let address = k.requires.valid.0.1 k.args.id k.args.index p.0 p.1 in
+    grind lengths
+
+pub driver-registry-timers-remove-returns-then-index-len-clause-valid {𝓁} :
+    needs.driver-registry-timers-remove-returns-then-index-len-clause-valid-goal {𝓁}
+driver-registry-timers-remove-returns-then-index-len-clause-valid k =
+    let h = view k.args.heap.old k.args.requests.old.slots in
+    let t = view k.args.heap.new k.args.requests.new.slots in
+    let last = k.in-Some.field-0 in
+    let step = cut k.args.heap.old k.args.heap.new k.args.requests.old.slots k.args.requests.new.slots
+        k.args.id t.size last k.requires.valid (grind) (grind) (grind) (grind) in
+    (index.truncate h t last k.requires.valid.0 step, order.truncate h t last k.requires.valid.1 step)
+
+pub driver-registry-timers-remove-rise-requires-clause-up {𝓁} :
+    needs.driver-registry-timers-remove-rise-requires-clause-up-goal {𝓁}
+driver-registry-timers-remove-rise-requires-clause-up k =
+    let h = view k.args.heap.old k.args.requests.old.slots in
+    let t = view k.borrow-pop.new k.borrow-end_timer.new.slots in
+    let p = k.args.index in
+    let last = k.in-Some.field-0 in
+    let step = cut k.args.heap.old k.borrow-pop.new k.args.requests.old.slots k.borrow-end_timer.new.slots
+        k.args.id p last k.requires.valid k.requires.present (grind) (grind) (grind) in
+    let live : p < t.size = grind in
+    (index.shorten h t p last k.requires.valid.0 step live,
+      order.rise (fill t p last) p (order.shorten h t p last k.requires.valid.1 step live)
+          live (grind) (grind))
+
+pub driver-registry-timers-remove-sink-requires-clause-down {𝓁} :
+    needs.driver-registry-timers-remove-sink-requires-clause-down-goal {𝓁}
+driver-registry-timers-remove-sink-requires-clause-down k =
+    let h = view k.args.heap.old k.args.requests.old.slots in
+    let t = view k.borrow-pop.new k.borrow-end_timer.new.slots in
+    let p = k.args.index in
+    let last = k.in-Some.field-0 in
+    let step = cut k.args.heap.old k.borrow-pop.new k.args.requests.old.slots k.borrow-end_timer.new.slots
+        k.args.id p last k.requires.valid k.requires.present (grind) (grind) (grind) in
+    let live : p < t.size = grind in
+    (index.shorten h t p last k.requires.valid.0 step live,
+      order.sink (fill t p last) p (order.shorten h t p last k.requires.valid.1 step live) (grind))
+
+pub driver-registry-timers-first-returns-clause-registered {𝓁} :
+    needs.driver-registry-timers-first-returns-clause-registered-goal {𝓁}
+unfolding Linked
+driver-registry-timers-first-returns-clause-registered k a at =
+    let named = k.requires.valid.0.0 0 (grind) in
+    grind
+
+pub driver-registry-timers-first-returns-clause-minimum {𝓁} :
+    needs.driver-registry-timers-first-returns-clause-minimum-goal {𝓁}
+unfolding Linked
+driver-registry-timers-first-returns-clause-minimum k a returned id i at found =
+    let h = view k.args.heap.now k.args.requests.now.slots in
+    let known = k.requires.valid.0.1 id i at found in
+    let minimum = order.first h k.requires.valid.1 i known.0 in
+    grind
+
+pub driver-registry-timers-deadline-returns-clause-minimum {𝓁} :
+    needs.driver-registry-timers-deadline-returns-clause-minimum-goal {𝓁}
+unfolding Linked
+driver-registry-timers-deadline-returns-clause-minimum k id i at found =
+    let known = k.requires.valid.0.1 id i at found in
+    grind
+
+pub driver-registry-timers-expire-returns-clause-due {𝓁} :
+    needs.driver-registry-timers-expire-returns-clause-due-goal {𝓁}
+driver-registry-timers-expire-returns-clause-due k id signal returned =
+    let at = k.fields_of-alarm.at in
+    let origin = k.remove-signal.ensures.origin at (grind) in
+    (at, grind, grind)
+
+pub driver-registry-impl-Registry-new-invariant_of-result {𝓁} :
+    needs.driver-registry-impl-Registry-new-invariant_of-result-goal {𝓁}
+unfolding Ordered Linked
+driver-registry-impl-Registry-new-invariant_of-result k = record {
+    valid = ((λ i lt. absurd (grind), λ id i at pos. absurd (grind get_elem?-eq-none)), λ i high low. absurd (grind));
+}
+
+pub driver-registry-timers-insert-returns-clause-valid {𝓁} :
+    needs.driver-registry-timers-insert-returns-clause-valid-goal {𝓁}
+unfolding Ordered Linked
+driver-registry-timers-insert-returns-clause-valid k =
+    ((λ i lt. grind (lengths, extend), λ id i at there. grind (lengths, extend)), λ i high lt. grind (lengths, extend))

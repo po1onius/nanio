@@ -1,0 +1,267 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Order ⦃this_target : ThisTarget⦄ where
+use Rattle.nanio.crate.needs as needs
+from std.Option use some, none
+from std.List use List, [], ◌∷◌
+from Rattle.nanio.specs.Slots use changed, pushed
+from Rattle.nanio.specs.Waiters use fits, empty, live
+from Rattle.nanio.specs.Slots use overwrite, extend as extended
+from native.List use get_elem?-eq-none, get_elem?, length, lengths
+from Rattle.nanio.specs.Waiters use Queue, OrderedQueue, view, Same, Adds, Removes, Slot, wait, free, held, links, waiting
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Bool use true, false
+from Prim.Native.Nat use ℕ, ◌+◌, zero, suc, ◌<◌, ◌≤◌
+from Rattle.nanio.specs.Order use Appended, Removed, Ordered, Ranked, Line, end, extend
+from std.Path use ◌≡◌, subst, fun_ext, sym, ◌∙◌
+from Rattle.nanio.crate.proofs.Free use allocate, recycle
+from Rattle.nanio.specs.Free use Stack
+from Rattle.nanio.specs.Waiters use holes, spare, Reusable
+
+pub following : (q r : Line) (k : ℕ) (rank : ℕ → ℕ) (n : ℕ)
+    → Ranked q rank n → Appended q r k → Ranked r (extend rank n k) (n + 1)
+following q r k rank n h a = (grind, λ i live. grind)
+
+pub shortened : (q r : Line) (k : ℕ) (rank : ℕ → ℕ) (n : ℕ)
+    → Ranked q rank n → Removed q r k → Ranked r rank n
+shortened q r k rank n h a = (grind, λ i live. grind)
+
+pub appended : (q r : Line) (k : ℕ) → Ordered q → Appended q r k → Ordered r
+unfolding Ordered
+appended q r k (rank, n, h) a = (extend rank n k, n + 1, following q r k rank n h a)
+
+pub removed : (q r : Line) (k : ℕ) → Ordered q → Removed q r k → Ordered r
+unfolding Ordered
+removed q r k (rank, n, h) a = (rank, n, shortened q r k rank n h a)
+
+neighbors : (q : Line) → Ordered q → (i : ℕ) → (q i).active ≡ true →
+    ((q (q i).prev).active ≡ true) × ((q (q i).prev).next ≡ i)
+    × ((q (q i).next).active ≡ true) × ((q (q i).next).prev ≡ i)
+    × (((q i).prev ≡ i) → i ≡ end) × (((q i).next ≡ i) → i ≡ end)
+unfolding Ordered
+neighbors q (_, _, h) i active =
+    let at = h.1 i active in
+    (at.0, at.1, at.2, at.3, grind, grind)
+
+ends : {S : Type 0} (q : Queue S) → OrderedQueue q →
+    ((view q q.first).active ≡ true) × ((view q q.first).prev ≡ end)
+    × ((view q q.last).active ≡ true) × ((view q q.last).next ≡ end)
+ends q valid =
+    let edges = neighbors (view q) valid end (grind) in
+    (edges.2, edges.3, edges.0, edges.1)
+
+pub ruleset table = (lengths, get_elem?-eq-none, overwrite, extended)
+
+ruleset counts = (table, fits, empty, changed, pushed)
+
+pub blank : {S : Type 0} (q : Queue S) → q.slots ≡ [] → q.first ≡ end → q.last ≡ end → OrderedQueue q
+unfolding Ordered
+blank q nil a b = (λ _. 0, 1, (grind, λ i live. grind))
+
+unchanged : {S : Type 0} (q r : Queue S) → OrderedQueue q → Same q r → OrderedQueue r
+unchanged q r h same = subst Ordered (fun_ext same) h
+
+no_waiting : {S : Type 0} (xs : List (Slot S)) (i : ℕ) → waiting xs ≡ 0 →
+    (links (get_elem? xs i)).active ≡ false
+no_waiting [] _ _ = grind
+no_waiting (wait _ _ _ _ ∷ _) _ eq = absurd (omega only eq)
+no_waiting (free _ ∷ _) zero _ = grind
+no_waiting (held _ ∷ _) zero _ = grind
+no_waiting (free _ ∷ xs) (suc i) eq = no_waiting xs i (omega only eq)
+no_waiting (held _ ∷ xs) (suc i) eq = no_waiting xs i (omega only eq)
+
+both_ends : {S : Type 0} (q : Queue S) → OrderedQueue q → waiting q.slots ≡ 0
+    → (q.first ≡ end) × (q.last ≡ end)
+unfolding Ordered
+both_ends q (_, _, h) eq = grind only (h.1 end h.0, no_waiting q.slots q.first eq, no_waiting q.slots q.last eq)
+
+untouched : {S : Type 0} (q r : Queue S) → Reusable q → r.free ≡ q.free → spare r ≡ spare q →
+    ((i : ℕ) → holes r i ≡ holes q i) → Reusable r
+untouched q r h first len same = rw (fun_ext same) (rw first (rw len h))
+
+pub sync-waiters-impl-Waiters-new-invariant_of-result-2 {𝓁} :
+    needs.sync-waiters-impl-Waiters-new-invariant_of-result-2-goal {𝓁}
+unfolding Stack
+sync-waiters-impl-Waiters-new-invariant_of-result-2 k = record {
+    ordered = blank (record { slots = k.new.result; first = end; last = end; free = end; live = 0 })
+        k.new.ensures.value (grind) (grind);
+    reusable = grind;
+    counted = grind;
+}
+
+pub sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty {𝓁} :
+    needs.sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty-goal {𝓁}
+sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty k = record {
+    ordered = unchanged k.args.self.old.line k.borrow-line.new k.ranges.self-invariant.ordered (λ i. grind table);
+    reusable =
+      let q = k.args.self.old.line in
+      let r = k.borrow-line.new in
+      untouched q r k.ranges.self-invariant.reusable (grind) (grind counts) (λ i. grind table);
+    counted = grind (counts);
+}
+
+adds {𝓁} : (k : needs.sync-waiters-impl-Waiters-register_with-known-30 {𝓁}) →
+    Adds k.args.self.old.line k.borrow-line.new k.args.ticket.new
+adds k =
+    let valid = ends k.args.self.old.line k.ranges.self-invariant.ordered in
+    (grind table, grind table, λ i. grind table, λ i live. grind table)
+
+pub sync-waiters-impl-Waiters-register_with-invariant_of-self-2 {𝓁} :
+    needs.sync-waiters-impl-Waiters-register_with-invariant_of-self-2-goal {𝓁}
+sync-waiters-impl-Waiters-register_with-invariant_of-self-2 k = record {
+    ordered = appended (view k.args.self.old.line) (view k.borrow-line.new) k.args.ticket.new k.ranges.self-invariant.ordered (adds k);
+    reusable =
+      let q = k.args.self.old.line in
+      let r = k.borrow-line.new in
+      allocate (holes q) (holes r) q.free r.free (spare q) (spare r)
+          k.ranges.self-invariant.reusable (λ absent. grind counts) (λ j present. grind counts)
+          (λ i different. grind table);
+    counted = grind (counts);
+}
+
+pub sync-waiters-impl-Waiters-register_with-returns-clause-added {𝓁} :
+    needs.sync-waiters-impl-Waiters-register_with-returns-clause-added-goal {𝓁}
+sync-waiters-impl-Waiters-register_with-returns-clause-added k _ _ _ = rw k.end-self (adds k.at-invariant_of-self-2)
+
+deletes {𝓁} : (k : needs.sync-waiters-impl-Waiters-unregister-known-14 {𝓁}) →
+    (view k.args.self.old.line k.args.ticket.old).active ≡ true →
+    k.args.ticket.old ≢ end → Removes k.args.self.old.line k.borrow-line.new k.args.ticket.old
+deletes k active real =
+    let q = k.args.self.old.line in
+    let i = k.args.ticket.old in
+    let edges = neighbors (view q) k.ranges.self-invariant.ordered i active in
+    (active, real, λ j. grind table, λ j live. grind table)
+
+pub sync-waiters-impl-Waiters-unregister-invariant_of-self-2 {𝓁} :
+    needs.sync-waiters-impl-Waiters-unregister-invariant_of-self-2-goal {𝓁}
+sync-waiters-impl-Waiters-unregister-invariant_of-self-2 k = record {
+    ordered =
+      let q = k.args.self.old.line in
+      let old = k.ranges.self-invariant.ordered in
+      elim k.match-old.branch [
+        | inl waiting ↦ removed (view q) (view k.borrow-line.new) k.args.ticket.old old
+            (deletes k (grind table) (grind table))
+        | inr not_waiting ↦ unchanged q k.borrow-line.new old (λ i. grind table)
+      ];
+    reusable =
+      let q = k.args.self.old.line in
+      let r = k.borrow-line.new in
+      recycle (holes q) (holes r) q.free r.free (spare q) (spare r) k.args.ticket.old
+          k.ranges.self-invariant.reusable (grind) (grind) (grind table)
+          (λ i different. grind table) (grind) (grind counts);
+    counted = grind (counts);
+}
+
+pub sync-waiters-impl-Waiters-unregister-returns-clause-removed {𝓁} :
+    needs.sync-waiters-impl-Waiters-unregister-returns-clause-removed-goal {𝓁}
+sync-waiters-impl-Waiters-unregister-returns-clause-removed k active real =
+    let cut = deletes k.at-invariant_of-self-2 active real in
+    let same = k.compact.ensures.kept in
+    (active, real, λ i. grind (cut.2 i, same i), λ i live. grind (cut.3 i, same i))
+
+pub sync-waiters-impl-Waiters-compact-returns-clause-kept {𝓁} :
+    needs.sync-waiters-impl-Waiters-compact-returns-clause-kept-goal {𝓁}
+sync-waiters-impl-Waiters-compact-returns-clause-kept k i =
+    let q = k.args.self.old.line in
+    grind (no_waiting q.slots i, both_ends q k.ranges.self-invariant.ordered)
+
+pops {𝓁} : (k : needs.sync-waiters-impl-Waiters-assign-known-23 {𝓁}) →
+    Removes k.args.self.old.line k.borrow-line.new k.args.self.old.line.first
+pops k =
+    let src = k.args.self.old.line in
+    let h = ends src k.ranges.self-invariant.ordered in
+    let edges = neighbors (view src) k.ranges.self-invariant.ordered src.first h.0 in
+    (grind table, grind table, λ i. grind table, λ i live. grind table)
+
+pub sync-waiters-impl-Waiters-assign-invariant_of-self-2 {𝓁} :
+    needs.sync-waiters-impl-Waiters-assign-invariant_of-self-2-goal {𝓁}
+sync-waiters-impl-Waiters-assign-invariant_of-self-2 k = record {
+    ordered = removed (view k.args.self.old.line) (view k.borrow-line.new) k.args.self.old.line.first k.ranges.self-invariant.ordered (pops k);
+    reusable =
+      let q = k.args.self.old.line in
+      let r = k.borrow-line.new in
+      untouched q r k.ranges.self-invariant.reusable (grind) (grind counts) (λ i. grind table);
+    counted = grind (counts);
+}
+
+pub sync-waiters-impl-Waiters-assign-returns-clause-sent {𝓁} :
+    needs.sync-waiters-impl-Waiters-assign-returns-clause-sent-goal {𝓁}
+sync-waiters-impl-Waiters-assign-returns-clause-sent k n s found =
+    ((n, grind table, grind table), rw k.end-self (pops k.at-invariant_of-self-2), λ i other. grind table)
+
+no_entry : {S : Type 0} (xs : List (Slot S)) (i : ℕ) → live xs ≡ 0 →
+    (get_elem? xs i ≡ none) ⊎ ((n : ℕ) × (get_elem? xs i ≡ some (free n)))
+no_entry [] _ _ = inl (grind)
+no_entry (wait _ _ _ _ ∷ _) _ eq = absurd (omega only eq)
+no_entry (held _ ∷ _) _ eq = absurd (omega only eq)
+no_entry (free n ∷ _) zero _ = inr (n, grind)
+no_entry (free _ ∷ xs) (suc i) eq = no_entry xs i (omega only eq)
+
+pub sync-waiters-impl-Waiters-compact-returns-clause-untouched {𝓁} :
+    needs.sync-waiters-impl-Waiters-compact-returns-clause-untouched-goal {𝓁}
+sync-waiters-impl-Waiters-compact-returns-clause-untouched k i = grind (no_entry k.args.self.old.line.slots i)
+
+isolated : (q : Line) (rank : ℕ → ℕ) (limit : ℕ) → Ranked q rank limit → (q end).next ≡ end →
+    (bound i : ℕ) → rank i < bound → (q i).active ≡ true → i ≡ end
+isolated _ _ _ _ _ zero _ lt _ = absurd (omega only lt)
+isolated q rank limit good idle (suc n) i lt member =
+    let here = good.1 i member in
+    let before = good.1 (q i).prev here.0 in
+    let earlier = λ (diff : i ≢ end). before.5 (λ equal. diff (sym here.1 ∙ equal)) in
+    grind only (earlier, lt, here, idle, isolated q rank limit good idle n (q i).prev)
+
+all_inactive : {S : Type 0} (xs : List (Slot S)) →
+    ((i : ℕ) → i < length xs → (links (get_elem? xs i)).active ≡ false) → waiting xs ≡ 0
+all_inactive [] _ = grind
+all_inactive (wait _ _ _ _ ∷ _) h = absurd (grind only (h 0 omega))
+all_inactive (free _ ∷ xs) h = omega only (all_inactive xs (λ i lt. h (suc i) (omega only lt)))
+all_inactive (held _ ∷ xs) h = omega only (all_inactive xs (λ i lt. h (suc i) (omega only lt)))
+
+idle : {S : Type 0} (q : Queue S) → OrderedQueue q → q.first ≡ end →
+    length q.slots ≤ end → waiting q.slots ≡ 0
+unfolding Ordered
+idle q (rank, limit, h) closed short =
+    let gone = isolated (view q) rank limit h closed limit in
+    all_inactive q.slots λ i lt. grind only (gone i, h.1 i, lt, short)
+
+pub sync-waiters-impl-Waiters-has_waiting-returns-clause-present {𝓁} :
+    needs.sync-waiters-impl-Waiters-has_waiting-returns-clause-present-goal {𝓁}
+sync-waiters-impl-Waiters-has_waiting-returns-clause-present k =
+    let q = k.args.self.now.line in
+    let good = k.ranges.self-invariant.ordered in
+    grind (both_ends q good, idle q good)
+
+pub sync-waiters-impl-Waiters-assign-returns-in_err-node-clause-exhausted {𝓁} :
+    needs.sync-waiters-impl-Waiters-assign-returns-in_err-node-clause-exhausted-goal {𝓁}
+sync-waiters-impl-Waiters-assign-returns-in_err-node-clause-exhausted k _ _ =
+    let q = k.args.self.old.line in
+    let good = k.ranges.self-invariant.ordered in
+    idle q good (grind (ends q good, get_elem?-eq-none)) (grind)
+
+pub sync-waiters-impl-Waiters-assign-returns-else-node-clause-exhausted {𝓁} :
+    needs.sync-waiters-impl-Waiters-assign-returns-else-node-clause-exhausted-goal {𝓁}
+sync-waiters-impl-Waiters-assign-returns-else-node-clause-exhausted k _ _ =
+    let q = k.args.self.old.line in
+    let good = k.ranges.self-invariant.ordered in
+    idle q good (grind (ends q good)) (grind)
+
+pub sync-waiters-impl-Waiters-has_waiting-returns-clause-head {𝓁} :
+    needs.sync-waiters-impl-Waiters-has_waiting-returns-clause-head-goal {𝓁}
+sync-waiters-impl-Waiters-has_waiting-returns-clause-head k =
+    let q = k.args.self.now.line in
+    grind (ends q k.ranges.self-invariant.ordered, get_elem?-eq-none)
+
+pub sync-waiters-impl-Waiters-one-returns-in_err-wake-clause-granted {𝓁} :
+    needs.sync-waiters-impl-Waiters-one-returns-in_err-wake-clause-granted-goal {𝓁}
+sync-waiters-impl-Waiters-one-returns-in_err-wake-clause-granted k _ _ at =
+    let q = k.args.self.old.line in
+    let absent = no_waiting q.slots q.first (k.assign-wake.ensures.exhausted (grind) k.in_err-wake.is) in
+    grind
+
+pub sync-waiters-impl-Waiters-unregister-returns-clause-first {𝓁} :
+    needs.sync-waiters-impl-Waiters-unregister-returns-clause-first-goal {𝓁}
+sync-waiters-impl-Waiters-unregister-returns-clause-first k present =
+    let q = k.args.self.old.line in
+    let head = ends q k.ranges.self-invariant.ordered in
+    let endpoints = k.compact.ensures.kept end in
+    let kept = k.compact.ensures.untouched q.first in
+    grind table

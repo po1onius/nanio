@@ -1,0 +1,381 @@
+use super::super::{CACHE_BUDGET, CANCEL_TAG, Descriptor, EMPTY, first_id, next_id, slot_index};
+use crate::{Error, Handle, Result, Signal, ffi};
+use crate::runtime::Event;
+use std::cell::Seen;
+use std::marker::Model;
+use std::sync::Arc;
+
+pub(super) enum Phase<H> {
+    Idle(usize),
+    Retired,
+    Prepared,
+    Timer(usize, Seen<u64>, Event<H>),
+    Elapsed(Option<i32>),
+    Waiting(Event<H>, Option<Arc<Descriptor>>),
+    Abandoned(Option<Arc<Descriptor>>),
+    Ready(i32, Option<Arc<Descriptor>>),
+}
+
+pub(super) type Status = Phase<Handle>;
+
+impl<H: Drop> Drop for Phase<H> {
+    fn drop(&mut self)
+        total_if { (specs.requests.keep self ≡ None) × ((h : H) → H-Drop.drop-total_if this-call h) }
+        panics_only_if { (h : H) × H-Drop.drop-allows this-call h panic };
+}
+
+impl<H> Model for Phase<H> {
+    ghost Value = { specs.requests.State };
+    ghost Idle = { specs.requests.idle };
+    ghost Retired = { specs.requests.retired };
+    ghost Prepared = { specs.requests.prepared };
+    ghost Timer = { λ i at wake. specs.requests.timer i at.1 wake };
+    ghost Elapsed = { specs.requests.elapsed };
+    ghost Waiting = { specs.requests.waiting };
+    ghost Abandoned = { specs.requests.abandoned };
+    ghost Ready = { specs.requests.ready };
+}
+
+pub(super) enum Arrival {
+    Stale,
+    Notify(Signal),
+    Discard,
+}
+
+impl Model for Arrival {
+    ghost Value = { Option (Option specs.requests.Wake) };
+    ghost Stale = { None };
+    ghost Notify = { λ signal. Some (Some signal) };
+    ghost Discard = { Some None };
+}
+
+pub(super) enum Release {
+    Rejected,
+    Delivered,
+    Discarded,
+    Expired,
+}
+
+impl Model for Release {
+    ghost Value = { specs.requests.Release };
+    ghost Rejected = { specs.requests.rejected };
+    ghost Delivered = { specs.requests.delivered };
+    ghost Discarded = { specs.requests.discarded };
+    ghost Expired = { specs.requests.expired };
+}
+
+pub(super) struct Entry<H> {
+    pub(super) id: u64,
+    pub(super) packet: ffi::Packet,
+    charge: usize,
+    pub(super) status: Phase<H>,
+}
+
+type Slot = Entry<Handle>;
+
+impl<H> Model for Entry<H> {
+    ghost Value = { specs.requests.Entry };
+    ghost Entry = {
+        λ id packet charge status. record { id = id; packet = packet; charge = charge; status = status }
+    };
+}
+
+impl Slot {
+    fn prepare(&mut self, cached: &mut usize, charge: usize)
+        requires credit { self.old.charge ≤ cached.old }
+        requires budget { cached.old ≤ 524288 }
+        ensures retained { self.new ≡ record self.old { charge = self.new.charge } }
+        ensures balance { cached.new + self.old.charge ≡ cached.old + self.new.charge }
+        ensures budget { cached.new ≤ 524288 }
+        ensures priced { self.new.charge ≡ 0 ⊎ charge ≤ self.new.charge }
+    {
+        if charge > self.charge {
+            let used = *cached - self.charge;
+            self.charge = if charge <= CACHE_BUDGET - used { charge } else { 0 };
+            *cached = used + self.charge;
+        }
+    }
+
+    #[partial]
+    fn release(&mut self, reason: Release, previous: usize) -> bool
+        requires active { self.old.id < 2 ^ 63 }
+        requires completed { specs.requests.Permitted self.old.status reason }
+        ensures next { self.new.id ≡ self.old.id + 2 ^ 32 }
+        ensures reuse { result ≡ ltb self.new.id (2 ^ 63) }
+        ensures linked { self.new.status ≡ cond result (specs.requests.idle previous) specs.requests.retired }
+        ensures charge { self.new.charge ≤ self.old.charge }
+        ensures cleared {
+            ((result ≡ false) ⊎ (reason ≡ specs.requests.rejected) ⊎ (reason ≡ specs.requests.discarded)) →
+            (self.new.charge ≡ 0) × (self.new.packet ≡ 0)
+        }
+        ensures empty { self.new.charge ≡ 0 → self.new.packet ≡ 0 }
+    {
+        self.id = next_id(self.id);
+        let reuse = self.id < CANCEL_TAG;
+        let discard = match reason {
+            Release::Rejected => true,
+            Release::Discarded => true,
+            Release::Delivered => false,
+            Release::Expired => false,
+        };
+        if discard {
+            self.discard();
+        } else if !reuse || self.charge == 0 {
+            self.packet.release(-1);
+            self.charge = 0;
+        }
+        self.status = if reuse { Status::Idle(previous) } else { Status::Retired };
+        reuse
+    }
+}
+
+impl<H> Entry<H> {
+    #[partial]
+    fn discard(&mut self)
+        ensures { self.new ≡ record self.old { charge = 0; packet = 0 } }
+    {
+        let unclaimed = match &self.status {
+            Phase::Ready(fd, _) => *fd,
+            _ => -1,
+        };
+        self.packet.release(unclaimed);
+        self.charge = 0;
+    }
+}
+
+impl<H: Drop> Drop for Entry<H> {
+    #[partial]
+    fn drop(&mut self)
+        panics_only_if { (h : H) × H-Drop.drop-allows this-call h panic }
+    {
+        self.discard();
+    }
+}
+
+#[partial]
+#[derive(Drop)]
+pub(super) struct Ledger<H> {
+    pub(super) slots: Vec<Entry<H>>,
+    free: usize,
+    cached: usize,
+    pub(super) pending: usize,
+    ghost limit: { length slots ≤ 2 ^ 32 },
+    ghost counted: { pending ≡ specs.requests.pending slots },
+    ghost priced: { cached ≡ specs.requests.cached slots },
+    ghost budget: { cached ≤ 524288 },
+    ghost indexed: { specs.requests.Indexed slots },
+    ghost reusable: { specs.requests.Reusable slots free },
+}
+
+pub(super) type Requests = Ledger<Handle>;
+
+impl Requests {
+    pub(super) fn new() -> Requests
+        ensures { result.slots ≡ [] }
+    {
+        Requests { slots: Vec::new(), free: EMPTY, cached: 0, pending: 0 }
+    }
+
+    pub(super) fn slot(&self, id: u64) -> Option<&Slot>
+        ensures matched { (s : _) → result ≡ Some s → specs.requests.lookup self.now.slots id ≡ Some s.now }
+        ensures missed { result ≡ None → specs.requests.lookup self.now.slots id ≡ None }
+    {
+        let slot = self.slots.get(slot_index(id))?;
+        if slot.id != id { return None; }
+        Some(slot)
+    }
+
+    pub(super) fn in_flight(&self, id: u64) -> bool
+        ensures { result ≡ specs.requests.live self.now.slots id }
+    {
+        let Some(slot) = self.slot(id) else { return false; };
+        matches!(slot.status, Status::Waiting(_, _) | Status::Abandoned(_))
+    }
+
+    pub(super) fn reserve(&mut self, charge: usize) -> Result<u64>
+        ensures fresh {
+            (id : ℕ) → result ≡ Ok id →
+            (2 ^ 32 ≤ id) × (id < 2 ^ 63) × (specs.requests.phase self.new.slots id ≡ Some specs.requests.prepared)
+        }
+        ensures preserved {
+            (id : ℕ) → result ≡ Ok id → specs.requests.Preserved self.old.slots self.new.slots id
+        }
+        ensures timers { specs.requests.SameTimers self.old.slots self.new.slots }
+        ensures failed { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        ensures pending { self.new.pending ≡ self.old.pending }
+    {
+        if let Some(slot) = self.slots.get_mut(self.free) {
+            let Status::Idle(next) = &slot.status else { unreachable!(); };
+            self.free = *next;
+            slot.status = Status::Prepared;
+            slot.prepare(&mut self.cached, charge);
+            return Ok(slot.id);
+        }
+        let key = u32::try_from(self.slots.len()).map_err(|_| Error::Exhausted)?;
+        let id = first_id(key);
+        let mut slot = Slot { id, packet: ffi::Packet::new(), charge: 0, status: Status::Prepared };
+        slot.prepare(&mut self.cached, charge);
+        self.slots.push(slot);
+        Ok(id)
+    }
+
+    #[inline]
+    #[partial]
+    pub(super) fn release(&mut self, id: u64, reason: Release)
+        requires completed { specs.requests.Releasable self.old.slots id reason }
+        ensures gone { specs.requests.lookup self.new.slots id ≡ None }
+        ensures pending { self.new.pending ≡ self.old.pending }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+        ensures timers { specs.requests.SameTimers self.old.slots self.new.slots }
+        ensures budget { self.new.cached ≤ self.old.cached }
+    {
+        let index = slot_index(id);
+        let Some(slot) = self.slots.get_mut(index) else { unreachable!(); };
+        let charge = slot.charge;
+        if slot.release(reason, self.free) { self.free = index; }
+        self.cached -= charge - slot.charge;
+    }
+
+    pub(super) fn complete(&mut self, id: u64, value: i32) -> Arrival
+        ensures route { result ≡ specs.requests.reply (specs.requests.phase self.old.slots id) }
+        ensures finished { specs.requests.Complete self.old.slots self.new.slots id value }
+        ensures pending {
+            self.new.pending + elim result [ None ↦ 0 | Some _ ↦ 1 ] ≡ self.old.pending
+        }
+        ensures stale { result ≡ None → self.new ≡ self.old }
+        ensures tag { 2 ^ 63 ≤ id → (result ≡ None) × (self.new ≡ self.old) }
+        ensures ready { (signal : _) → result ≡ Some signal → specs.requests.Releasable self.new.slots id specs.requests.discarded }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+        ensures timers { specs.requests.SameTimers self.old.slots self.new.slots }
+    {
+        let Some(slot) = self.slots.get_mut(slot_index(id)) else { return Arrival::Stale; };
+        if slot.id != id || !matches!(slot.status, Status::Waiting(_, _) | Status::Abandoned(_)) {
+            return Arrival::Stale;
+        }
+        let old = std::mem::replace(&mut slot.status, Status::Prepared);
+        let (arrival, keep) = match old {
+            Status::Waiting(signal, file) => (Arrival::Notify(signal), file),
+            Status::Abandoned(file) => (Arrival::Discard, file),
+            _ => unreachable!(),
+        };
+        slot.status = Status::Ready(value, keep);
+        self.pending -= 1;
+        arrival
+    }
+
+    pub(super) fn abandon(&mut self, id: u64)
+        requires waiting {
+            (s : _) × (file : _) × (specs.requests.phase self.old.slots id ≡ Some (specs.requests.waiting s file))
+        }
+        ensures held { specs.requests.Abandon self.old.slots self.new.slots id }
+        ensures pending { self.new.pending ≡ self.old.pending }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+        ensures timers { specs.requests.SameTimers self.old.slots self.new.slots }
+    {
+        let Some(slot) = self.slots.get_mut(slot_index(id)) else { unreachable!(); };
+        let Status::Waiting(_, keep) = std::mem::replace(&mut slot.status, Status::Prepared) else { unreachable!(); };
+        slot.status = Status::Abandoned(keep);
+    }
+
+    #[partial]
+    pub(super) fn submit(&mut self, id: u64, ring: &ffi::Ring, request: &ffi::Request, input: &[u8],
+        capacity: usize, file: Option<&Arc<Descriptor>>, signal: Signal) -> ffi::Submission
+        requires prepared { specs.requests.phase self.old.slots id ≡ Some specs.requests.prepared }
+        ensures submitted {
+            specs.requests.phase self.new.slots id ≡ Some (specs.requests.submitted result signal
+                (elim file [ Some owner ↦ Some owner.now | None ↦ None ]))
+        }
+        ensures pending {
+            self.new.pending ≡ self.old.pending + elim result [ specs.requests.sent ↦ 1 | _ ↦ 0 ]
+        }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+        ensures timers { specs.requests.SameTimers self.old.slots self.new.slots }
+    {
+        let Some(slot) = self.slots.get_mut(slot_index(id)) else { unreachable!(); };
+        match ring.issue(id, request, input, capacity, &mut slot.packet) {
+            ffi::Submission::Rejected(code) => ffi::Submission::Rejected(code),
+            ffi::Submission::Immediate(value) => {
+                slot.status = Status::Ready(value, None);
+                ffi::Submission::Immediate(value)
+            }
+            ffi::Submission::Waiting => {
+                slot.status = Status::Waiting(signal, file.cloned());
+                self.pending += 1;
+                ffi::Submission::Waiting
+            }
+        }
+    }
+
+    pub(super) fn refresh(&mut self, id: u64, signal: Signal)
+        requires active {
+            (s : _) × (specs.requests.phase self.old.slots id ≡ Some s) × elim s [
+                specs.requests.timer _ _ _ ↦ ⊤ | specs.requests.waiting _ _ ↦ ⊤ | _ ↦ ⊥
+            ]
+        }
+        ensures waiting {
+            (old file : _) → specs.requests.phase self.old.slots id ≡ Some (specs.requests.waiting old file) →
+            specs.requests.phase self.new.slots id ≡ Some (specs.requests.waiting signal file)
+        }
+        ensures timer {
+            (i at : ℕ) (old : _) → specs.requests.Deadline self.old.slots id i at old →
+            specs.requests.Deadline self.new.slots id i at signal
+        }
+        ensures pending { self.new.pending ≡ self.old.pending }
+        ensures timers { specs.requests.SameTimers self.old.slots self.new.slots }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+    {
+        let Some(slot) = self.slots.get_mut(slot_index(id)) else { unreachable!(); };
+        match &mut slot.status {
+            Status::Waiting(previous, _) | Status::Timer(_, _, previous) => *previous = signal,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn start_timer(&mut self, id: u64, pos: usize, at: u64, signal: Signal)
+        requires prepared { specs.requests.phase self.old.slots id ≡ Some specs.requests.prepared }
+        ensures added { specs.requests.Deadline self.new.slots id pos at signal }
+        ensures positions { specs.requests.Changed self.old.slots self.new.slots id (Some (pos, at)) }
+        ensures pending { self.new.pending ≡ self.old.pending + 1 }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+    {
+        let Some(slot) = self.slots.get_mut(slot_index(id)) else { unreachable!(); };
+        slot.status = Status::Timer(pos, Seen::of(&at), signal);
+        self.pending += 1;
+    }
+
+    pub(super) fn move_timer(&mut self, id: u64, pos: usize)
+        ensures stable { specs.requests.Stable self.old.slots self.new.slots }
+        requires timer { specs.requests.position self.old.slots id ≢ None }
+        ensures positions {
+            (i at : ℕ) → specs.requests.position self.old.slots id ≡ Some (i, at) →
+            specs.requests.Changed self.old.slots self.new.slots id (Some (pos, at))
+        }
+        ensures moved {
+            (i at : ℕ) (signal : _) → specs.requests.Deadline self.old.slots id i at signal →
+            specs.requests.Deadline self.new.slots id pos at signal
+        }
+        ensures pending { self.new.pending ≡ self.old.pending }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+    {
+        let Some(slot) = self.slots.get_mut(slot_index(id)) else { unreachable!(); };
+        let Status::Timer(index, _, _) = &mut slot.status else { unreachable!(); };
+        *index = pos;
+    }
+
+    pub(super) fn end_timer(&mut self, id: u64, value: Option<i32>) -> Signal
+        requires timer { specs.requests.position self.old.slots id ≢ None }
+        ensures positions { specs.requests.Changed self.old.slots self.new.slots id None }
+        ensures wake {
+            (i at : ℕ) → specs.requests.position self.old.slots id ≡ Some (i, at) →
+            specs.requests.Deadline self.old.slots id i at result
+        }
+        ensures elapsed { specs.requests.phase self.new.slots id ≡ Some (specs.requests.elapsed value) }
+        ensures pending { self.new.pending + 1 ≡ self.old.pending }
+        ensures others { specs.requests.Except self.old.slots self.new.slots (specs.requests.index id) }
+    {
+        let Some(slot) = self.slots.get_mut(slot_index(id)) else { unreachable!(); };
+        let Status::Timer(_, _, signal) = std::mem::replace(&mut slot.status, Status::Elapsed(value)) else { unreachable!(); };
+        self.pending -= 1;
+        signal
+    }
+}

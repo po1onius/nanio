@@ -15,21 +15,33 @@ from RattleGenerated.Logic.Types.Values use DynValue
 from RattleLanguage.Types use Concrete, Declarations
 from RattleOwnership.Formula use Definition
 from RattleOwnership.Name use Name, nothing, predicate_of
-from RattleOwnership.Model use right_of
+from RattleOwnership.Model use Model, left_of, nil, number, number_of, pair, right_of
 from RattleOwnership.Formula use fsome_name, ◌⋆◌
 from RattleOwnership.Formula.Binders use fobservation
 from RattleOwnership.Source use SourceType
-from std.Bool use false, true
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
 from std.List use [], ◌∷◌
 from std.Logic use Lift
 
+abbrev pub done : Model → Bool
+done m = eqb (number_of (left_of m)) 1
+
+abbrev pub tagged : Bool → Model → Model
+tagged b x = pair (number (cond b 1 0)) x
+
+pub done_tagged : (b : Bool) → done (tagged b nil) ≡ b
+done_tagged false = refl
+done_tagged true = refl
+
 mod _ {𝓁} (n : Name {𝓁}) where
-  abbrev pub valid : DynValue → Type 𝓁
-  valid x = predicate_of n x.0 (right_of x.1)
+  abbrev pub valid : DynValue → Bool → Type 𝓁
+  valid x b = predicate_of n x.0 (tagged b (right_of x.1))
 
   abbrev pub drop_members : ops-Drop-Members {𝓁, 𝓁} DynValue
   drop_members = record ops-Drop-dyn_members {
-    drop-allows = λ _ x. panics_only_if (valid x → ⊥);
+    drop-allows = λ _ x. panics_only_if (((b : Bool) × valid x b) → ⊥);
   }
 
   abbrev pub advance : Declarations → Method {𝓁}
@@ -57,6 +69,6 @@ mod _ {𝓁} (n : Name {𝓁}) where
 abbrev pub job {𝓁} : ⦃D : Declarations⦄ → Concrete → Definition {𝓁}
 job ⦃D⦄ Self = record (definition Self nothing) {
   owned = λ m v. fsome_name (λ _. Unit) λ z.
-    (definition Self (pin-object-PinBoxDyn-name (dyn_type z.0 D).name)).owned m v
-    ⋆ fobservation λ π. predicate_of z.0 π (right_of m);
+    (definition Self (pin-object-PinBoxDyn-name (dyn_type z.0 D).name)).owned (right_of m) v
+    ⋆ fobservation λ π. predicate_of z.0 π (tagged (done m) (right_of (right_of m)));
 }

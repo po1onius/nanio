@@ -1,28 +1,44 @@
-use super::{Waiters, wake};
+use super::{Ticket, Waiters, Wake};
+use super::ledger::{Exclusive, Share};
 use crate::{Error, Result, current};
+use std::cell::HasKey;
 use std::ops::{Deref, DerefMut};
-use std::sync::Mutex as Lock;
+use std::sync::KeyedMutex;
 use std::task::{Context, Poll};
 
 #[derive(Drop)]
 struct State<T> {
-    value: Option<Box<T>>,
+    value: Exclusive<Box<T>>,
     waiters: Waiters,
+    ghost single: { specs.waiters.assigned waiters.line.slots ≤ 1 },
+    ghost held: { value.value ≡ None → specs.waiters.assigned waiters.line.slots ≡ 0 },
+    ghost fair: {
+        value.value ≢ None → 0 < specs.waiters.waiting waiters.line.slots → specs.waiters.assigned waiters.line.slots ≡ 1
+    },
+}
+
+impl<T> HasKey for State<T> {
+    ghost Key = { ℕ };
+    ghost key = { λ state. state.value.issued.name };
 }
 
 #[derive(Drop)]
 pub struct Mutex<T> {
-    state: Lock<State<T>>,
+    state: KeyedMutex<State<T>>,
 }
 
 pub struct Locking<'a, T: Drop> {
     owner: &'a Mutex<T>,
-    ticket: Option<usize>,
+    ticket: Ticket,
 }
 
 struct Lease<'a, T: Drop> {
-    value: Option<Box<T>>,
+    value: Option<(Box<T>, Share)>,
     owner: &'a Mutex<T>,
+    ghost issued: {
+        (v : _) (s : _) → value ≡ Some (v, s) →
+        (s.name ≡ owner.now.state.first.value.issued.name) × (s.part ≡ specs.permits.claim 1)
+    },
 }
 
 #[partial]
@@ -32,21 +48,85 @@ pub struct MutexGuard<'a, T: Drop> {
     ghost full: { elim lease.value [ Some _ ↦ ⊤ | None ↦ ⊥ ] },
 }
 
+impl<T: Drop> State<T> {
+    fn take(&mut self, ticket: &mut Ticket) -> Option<(Box<T>, Share)>
+        ensures key { self.new.value.issued.name ≡ self.old.value.issued.name }
+        ensures issued {
+            (v : _) (s : _) → result ≡ Some (v, s) →
+            (self.old.value.value ≡ Some v) × (s.name ≡ self.old.value.issued.name) × (s.part ≡ specs.permits.claim 1)
+            × (self.new.value.value ≡ None) × (ticket.new ≡ specs.order.end)
+            × ((specs.waiters.live self.old.waiters.line.slots ≡ 0)
+                ⊎ (specs.waiters.award self.old.waiters.line.slots ticket.old ≢ None))
+        }
+        ensures kept {
+            result ≡ None → (self.new.value.value ≡ self.old.value.value) × (ticket.new ≡ ticket.old)
+                × (ticket.old ≡ specs.order.end → self.new.value.value ≢ None →
+                    0 < specs.waiters.live self.new.waiters.line.slots)
+        }
+    {
+        if ticket.empty() {
+            if self.waiters.occupied() { return None; }
+        } else if self.waiters.assigned(ticket).is_none() {
+            return None;
+        }
+        let value = self.value.take()?;
+        if !ticket.empty() { self.waiters.unregister(ticket); }
+        Some(value)
+    }
+
+    fn cancel(&mut self, ticket: &mut Ticket) -> Wake
+        ensures kept { self.new.value ≡ self.old.value }
+        ensures cleared { ticket.new ≡ specs.order.end }
+        ensures waiting {
+            specs.waiters.award self.old.waiters.line.slots ticket.old ≡ None → result ≡ None
+        }
+        ensures successor {
+            (n : ℕ) (s : _) → specs.waiters.award self.old.waiters.line.slots ticket.old ≢ None →
+            specs.waiters.request self.old.waiters.line self.old.waiters.line.first ≡ Some (n, s) →
+            (result ≡ Some s) × (specs.waiters.award self.new.waiters.line.slots self.old.waiters.line.first ≡ Some (Some n))
+        }
+        ensures transfer {
+            specs.waiters.award self.old.waiters.line.slots ticket.old ≢ None →
+            0 < specs.waiters.waiting self.old.waiters.line.slots → result ≢ None
+        }
+    {
+        Wake(if self.waiters.unregister(ticket).is_some() { self.waiters.one() } else { None })
+    }
+
+    fn release(&mut self, value: Box<T>, share: Share) -> Wake
+        requires { (share.name ≡ self.old.value.issued.name) × (share.part ≡ specs.permits.claim 1) }
+        ensures key { self.new.value.issued.name ≡ self.old.value.issued.name }
+        ensures returned { (self.old.value.value ≡ None) × (self.new.value.value ≡ Some value) }
+        ensures transfer {
+            (s : _) → result ≡ Some s → (n : _) ×
+                (specs.waiters.request self.old.waiters.line self.old.waiters.line.first ≡ Some (n, s))
+                × (specs.waiters.award self.new.waiters.line.slots self.old.waiters.line.first ≡ Some (Some n))
+        }
+        ensures idle { result ≡ None → specs.waiters.waiting self.old.waiters.line.slots ≡ 0 }
+    {
+        self.value.put(value, share);
+        Wake(self.waiters.one())
+    }
+}
+
 impl<T: Drop> Mutex<T> {
     pub fn new(value: T) -> Mutex<T> {
-        Mutex { state: Lock::new(State { value: Some(Box::new(value)), waiters: Waiters::new() }) }
+        Mutex { state: KeyedMutex::new(State { value: Exclusive::new(Box::new(value)), waiters: Waiters::new() }) }
     }
 
     pub fn lock(&self) -> Locking<'_, T> {
-        Locking { owner: self, ticket: None }
+        Locking { owner: self, ticket: Ticket::new() }
     }
 
     #[partial]
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>> {
-        let mut state = self.state.lock();
-        if state.waiters.has_waiting() { return Err(Error::WouldBlock); }
-        let value = state.value.take().ok_or(Error::WouldBlock)?;
-        Ok(MutexGuard { lease: Lease { value: Some(value), owner: self } })
+        self.state.with(|state|
+            requires { state.old.value.issued.name ≡ self.now.state.first.value.issued.name }
+            ensures { state.new.value.issued.name ≡ state.old.value.issued.name }
+        {
+            let value = state.take(&mut Ticket::new()).ok_or(Error::WouldBlock)?;
+            Ok(MutexGuard { lease: Lease { value: Some(value), owner: self } })
+        })
     }
 }
 
@@ -55,23 +135,26 @@ impl<'a, T: Drop> Future for Locking<'a, T> {
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
-        let mut state = self.owner.state.lock();
-        if state.waiters.turn(self.ticket) {
-            if let Some(value) = state.value.take() {
-                state.waiters.unregister(&mut self.ticket);
-                let lease = Lease { value: Some(value), owner: self.owner };
+        if self.ticket.empty() && !crate::runtime::cooperate() { return Poll::Pending; }
+        let owner = self.owner;
+        let ticket = &mut self.ticket;
+        owner.state.with(move |state|
+            requires { state.old.value.issued.name ≡ owner.now.state.first.value.issued.name }
+            ensures { state.new.value.issued.name ≡ state.old.value.issued.name }
+        {
+            if let Some(value) = state.take(ticket) {
+                let lease = Lease { value: Some(value), owner };
                 return Poll::Ready(Ok(MutexGuard { lease }));
             }
-        }
-        let signal = match current() {
-            Ok(signal) => signal,
-            Err(error) => return Poll::Ready(Err(error)),
-        };
-        match state.waiters.register(&mut self.ticket, signal) {
-            Ok(()) => Poll::Pending,
-            Err(error) => Poll::Ready(Err(error)),
-        }
+            let signal = match current() {
+                Ok(signal) => signal,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            match state.waiters.register(ticket, signal) {
+                Ok(()) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error)),
+            }
+        })
     }
 
     #[partial]
@@ -81,15 +164,14 @@ impl<'a, T: Drop> Future for Locking<'a, T> {
 impl<T: Drop> Drop for Locking<'_, T> {
     #[partial]
     fn drop(&mut self) {
-        if self.ticket.is_some() {
-            let mut state = self.owner.state.lock();
-            let pass = state.value.is_some() && state.waiters.turn(self.ticket);
-            state.waiters.unregister(&mut self.ticket);
-            if pass {
-                let next = state.waiters.head();
-                drop(state);
-                wake(next);
-            }
+        if !self.ticket.empty() {
+            let ticket = &mut self.ticket;
+            let next = self.owner.state.with(move |state|
+                ensures { state.new.value ≡ state.old.value }
+            {
+                state.cancel(ticket)
+            });
+            next.send();
         }
     }
 }
@@ -97,29 +179,39 @@ impl<T: Drop> Drop for Locking<'_, T> {
 impl<T: Drop> Deref for MutexGuard<'_, T> {
     type Target = T;
 
+    ghost deref_gives = { λ guard value. guard ≡ Some value };
+
     fn deref(&self) -> &T {
-        self.lease.value.as_ref().unwrap()
+        &self.lease.value.as_ref().unwrap().0
     }
 }
 
 impl<T: Drop> DerefMut for MutexGuard<'_, T> {
+    ghost deref_mut_gives = { λ guard value. guard ≡ Some value };
+    ghost writes_back = { λ _ value after. after ≡ Some value };
+
     fn deref_mut(&mut self) -> &mut T {
-        self.lease.value.as_mut().unwrap()
+        &mut self.lease.value.as_mut().unwrap().0
     }
 }
 
 impl<T: Drop> Drop for Lease<'_, T> {
     #[partial]
     fn drop(&mut self) {
-        let mut state = self.owner.state.lock();
-        state.value = self.value.take();
-        let next = state.waiters.head();
-        drop(state);
-        wake(next);
+        if let Some((value, share)) = self.value.take() {
+            let next = self.owner.state.with(move |state|
+                requires { (share.name ≡ state.old.value.issued.name) × (share.part ≡ specs.permits.claim 1) }
+                ensures { state.new.value.issued.name ≡ state.old.value.issued.name }
+                ensures returned { (state.old.value.value ≡ None) × (state.new.value.value ≡ Some value) }
+            {
+                state.release(value, share)
+            });
+            next.send();
+        }
     }
 }
 
 impl<'a, T: Drop> std::marker::Model for MutexGuard<'a, T> {
     ghost Value = { Option T };
-    ghost MutexGuard = { λ lease. lease.value };
+    ghost MutexGuard = { λ lease. elim lease.value [ Some v ↦ Some v.0 | None ↦ None ] };
 }

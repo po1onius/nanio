@@ -1,0 +1,78 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.nanio.specs.Heap use
+    Alarm, Heap, Linked, Le, Lt, Open, Up, Down, Ordered, Bridge, Damaged, Rising, Sinking, Smallest,
+    fill, parent, Edge, Child, Removed, Inserted
+use Rattle.nanio.crate.proofs.HeapIndex as index
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+pub trans : (a b c : Alarm) → Le a b → Le b c → Le a c
+trans a b c l r = grind
+
+pub append : (h t : Heap) (a : Alarm) → Ordered h → Inserted h t a → Rising (fill t h.size a) h.size
+unfolding Ordered Rising
+append h t a valid added =
+    (λ j parent below child. absurd (omega only (below, child, added.0)),
+     λ i other high inside. grind only (valid i, other, high, inside, added))
+
+pub truncate : (h t : Heap) (a : Alarm) → Ordered h → Removed h t t.size a → Ordered t
+unfolding Ordered
+truncate h t a valid cut i high inside = grind only (valid i, cut, high, inside)
+
+pub shorten : (h t : Heap) (p : ℕ) (a : Alarm) →
+    Ordered h → Removed h t p a → p < t.size → Damaged (fill t p a) p
+unfolding Ordered Damaged
+shorten h t p a valid cut before =
+    (λ i up below child. grind only (valid p, valid i, up, child, below, cut, before),
+     λ i other parent high inside. grind only (valid i, other, parent, high, inside, cut))
+
+pub rise : (h : Heap) (p : ℕ) → Damaged h p → p < h.size →
+    0 < p → Lt (h.read p) (h.read (parent p)) → Rising h p
+unfolding Damaged Rising
+rise h p (cross, rest) below high smaller =
+    (cross, λ i other positive inside.
+        grind only (rest i, cross i, other, positive, inside, smaller, high))
+
+pub sink : (h : Heap) (p : ℕ) → Damaged h p → Edge h p → Sinking h p
+unfolding Damaged Sinking
+sink h p (cross, rest) ordered =
+    (cross, λ i other. grind only (rest i, ordered, other))
+
+pub step_up : (h : Heap) (p q : ℕ) (a x : Alarm) → Up h p a →
+    0 < p → q ≡ parent p → h.read q ≡ x → Lt a x → Up (fill h p x) q a
+unfolding Rising
+step_up h p q a x (hole, (cross, rest)) high above read less =
+    (index.shift h p q a x hole (omega only (above, high, hole.0)) (grind) read,
+      (λ i up inside child. grind only (high, above, read, less, up, inside, child, hole.0, rest q, rest i),
+       λ i other positive inside. grind only (
+          high, above, read, less, other, positive, inside, hole.0, cross i, rest i, rest q)))
+
+pub step_down : (h : Heap) (p c : ℕ) (a x : Alarm) → Down h p a →
+    Smallest h p c → h.read c ≡ x → Lt x a → Down (fill h p x) c a
+unfolding Sinking
+step_down h p c a x (hole, (cross, rest)) (below, child, smallest) read less =
+    (index.shift h p c a x hole below (grind) read,
+      (λ i up inside next. grind only (child, below, next, inside, rest i, read),
+       λ i other positive inside. grind only (
+          child, below, read, less, other, positive, inside, cross c, rest i, smallest i, hole.0)))
+
+pub rose : (h : Heap) (p : ℕ) → Rising h p → Edge h p → Ordered h
+unfolding Rising Ordered
+rose h p (cross, rest) edge i = grind only (rest i, edge)
+
+pub sank : (h : Heap) (p : ℕ) → Sinking h p →
+    ((i : ℕ) → i < h.size → Child p i → Le (h.read p) (h.read i)) → Ordered h
+unfolding Sinking Ordered
+sank h p (cross, rest) ordered i pos below = grind only (rest i, pos, below, ordered i)
+
+root : (h : Heap) → Ordered h → (i n : ℕ) → i < h.size → i < n → Le (h.read 0) (h.read i)
+unfolding Ordered
+root h order _ zero _ e = absurd (omega only e)
+root h order zero (suc _) _ _ = grind
+root h order (suc i) (suc n) fits bound =
+    trans (h.read 0) (h.read (parent (suc i))) (h.read (suc i))
+      (root h order (parent (suc i)) n (omega) (omega))
+      (order (suc i) (omega) fits)
+
+pub first : (h : Heap) → Ordered h → (i : ℕ) → i < h.size → Le (h.read 0) (h.read i)
+first h order i fits = root h order i h.size fits fits

@@ -1,0 +1,49 @@
+use std::marker::Owns;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Drop)]
+pub struct Word(AtomicUsize);
+
+unsafe impl Owns for Word {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.control_word Self-mir };
+}
+
+impl Word {
+    #[inline]
+    pub fn new() -> Word {
+        Word(AtomicUsize::new(0))
+    }
+
+    #[inline]
+    pub fn read(&self) -> usize
+        ensures { specs.control.Legal result }
+    {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn reset(&self) -> usize
+        ensures { specs.control.Legal result }
+    {
+        self.0.swap(0, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn finish(&self) {
+        self.0.store(4, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn replace(&self, expected: usize, new: usize) -> usize
+        requires valid { specs.control.Legal new }
+        requires transition { specs.control.Change expected new }
+        ensures { specs.control.Legal result }
+    {
+        match self.0.compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(found) => found,
+            Err(found) => found,
+        }
+    }
+}

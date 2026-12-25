@@ -1,0 +1,225 @@
+mod word;
+
+use super::{EXTERNAL, Handle};
+use super::context::{defer, local_worker, spare};
+use crate::ffi;
+use std::marker::Model;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use word::Word;
+
+const QUEUED: usize = 1;
+const CANCEL: usize = 2;
+const FINISHED: usize = 4;
+const LANE_SHIFT: usize = 3;
+const SLOT_SHIFT: usize = 11;
+pub(super) const MAX_WORKERS: usize = 256;
+const STANDARD: usize = 1 << LANE_SHIFT;
+
+#[inline]
+fn waiting_key(index: usize, pos: usize) -> Option<usize>
+    ensures slot { (word flags : ℕ) → result ≡ Some word → flags < 8 → (word + flags) / 2048 ≡ pos + 1 }
+    ensures lane { (word flags : ℕ) → result ≡ Some word → flags < 8 → (word + flags) / 8 % 256 ≡ index }
+    ensures disjoint { (word : ℕ) → result ≡ Some word → (2048 ≤ word) × (word + 7 < 2 ^ 64) }
+    ensures destination {
+        (word : ℕ) → result ≡ Some word → specs.control.route word ≡ specs.control.restore index pos
+    }
+    ensures flags { (word : ℕ) → result ≡ Some word → word % 8 ≡ 0 }
+    ensures valid { index < 256 → pos < 2 ^ 53 - 1 → (word : ℕ) × (result ≡ Some word) }
+{
+    if index >= MAX_WORKERS || pos >= usize::MAX >> SLOT_SHIFT { return None; }
+    Some(((pos + 1) << SLOT_SHIFT) + (index << LANE_SHIFT))
+}
+
+#[inline]
+fn locate(word: usize) -> (usize, usize)
+    requires parked { 2048 ≤ word }
+    ensures lane { result.0 ≡ word / 8 % 256 }
+    ensures slot { result.1 ≡ word / 2048 - 1 }
+{
+    ((word >> LANE_SHIFT) % MAX_WORKERS, (word >> SLOT_SHIFT) - 1)
+}
+
+enum Action {
+    Finished,
+    Coalesced,
+    Standard,
+    Restore(usize, usize),
+}
+
+impl Model for Action {
+    ghost Value = { specs.control.Route };
+    ghost Finished = { specs.control.finished };
+    ghost Coalesced = { specs.control.coalesced };
+    ghost Standard = { specs.control.standard };
+    ghost Restore = { specs.control.restore };
+}
+
+#[inline]
+fn route(before: usize) -> Action
+    requires legal { specs.control.Legal before }
+    ensures { result ≡ specs.control.route before }
+    ensures located {
+        (lane slot : ℕ) → result ≡ specs.control.restore lane slot →
+        (lane < 256) × (slot < 2 ^ 53 - 1) × (2048 ≤ before) × (before % 8 ≡ 0)
+    }
+{
+    if before % 8 >= FINISHED { return Action::Finished; }
+    if before % 2 == QUEUED || before == 0 { return Action::Coalesced; }
+    if before == STANDARD { return Action::Standard; }
+    let (index, slot) = locate(before);
+    Action::Restore(index, slot)
+}
+
+#[inline]
+fn request(before: usize, cancel: bool) -> usize
+    requires legal { specs.control.Legal before }
+    ensures flags { specs.control.Requested before cancel result }
+    ensures preserved { specs.control.Preserved before cancel result }
+    ensures merged {
+        elim (specs.control.route before) [
+            | specs.control.finished ↦ specs.control.route result ≡ specs.control.finished
+            | _ ↦ specs.control.route result ≡ specs.control.coalesced
+        ]
+    }
+    ensures transition { specs.control.Change before result }
+    ensures legal { specs.control.Legal result }
+{
+    before | if cancel { QUEUED | CANCEL } else { QUEUED }
+}
+
+#[inline]
+fn canceled(state: usize) -> bool
+    ensures { result ≡ specs.control.cancelled state }
+{
+    state % 4 >= CANCEL
+}
+
+#[inline]
+fn position(state: usize, index: usize) -> Option<usize>
+    ensures exact { (pos : ℕ) → result ≡ Some pos → specs.control.route state ≡ specs.control.restore index pos }
+    ensures found { (pos : ℕ) → specs.control.Legal state → specs.control.route state ≡ specs.control.restore index pos → result ≡ Some pos }
+{
+    if state >> SLOT_SHIFT == 0 || state % 2 == QUEUED || state % 8 >= FINISHED { return None; }
+    let (home, pos) = locate(state);
+    if home != index { return None; }
+    Some(pos)
+}
+
+#[derive(Drop)]
+pub(super) struct TaskControl<H> {
+    pub(super) handle: H,
+    pub(super) id: u64,
+    state: Word,
+}
+
+pub(super) type Control = TaskControl<Handle>;
+
+impl Control {
+    #[partial]
+    pub(super) fn allocate(handle: Handle, id: u64) -> Arc<Control>
+        ensures identity { (result.handle ≡ handle) × (result.id ≡ id) }
+    {
+        if let Some(mut spare) = spare() {
+            if let Some(control) = Arc::get_mut(&mut spare) {
+                *control = Control { handle, id, state: Word::new() };
+                ffi::nio_log("复用任务控制块".as_bytes(), id, 0);
+                return spare;
+            }
+        }
+        Arc::new(Control { handle, id, state: Word::new() })
+    }
+
+    pub(super) fn standard(handle: Handle, id: u64) -> Arc<Control>
+        ensures identity { (result.handle ≡ handle) × (result.id ≡ id) }
+    {
+        Arc::new(Control { handle, id, state: Word::new() })
+    }
+
+    #[inline]
+    pub(super) fn begin(&self) -> bool {
+        if self.state.read() == 0 { return false; }
+        canceled(self.state.reset())
+    }
+
+    #[inline]
+    pub(super) fn finish(&self) {
+        self.state.finish();
+    }
+
+    #[inline]
+    fn park(&self, key: usize) -> bool
+        requires valid { specs.control.Parked key }
+    {
+        self.state.replace(0, key) == 0
+    }
+
+    #[inline]
+    pub(super) fn park_at(&self, index: usize, pos: usize) -> bool
+        ensures address { result ≡ true → (index < 256) × (pos < 2 ^ 53 - 1) }
+    {
+        let Some(key) = waiting_key(index, pos) else { return false; };
+        self.park(key)
+    }
+
+    pub(super) fn park_standard(&self) -> bool {
+        self.park(STANDARD)
+    }
+
+    #[inline]
+    pub(super) fn claim(&self, index: usize) -> Option<usize>
+        ensures valid {
+            (pos : ℕ) → result ≡ Some pos → (index < 256) × (pos < 2 ^ 53 - 1)
+        }
+    {
+        let before = self.state.read();
+        let pos = position(before, index)?;
+        if self.state.replace(before, request(before, false)) != before { return None; }
+        Some(pos)
+    }
+
+    #[partial]
+    fn signal(&self, cancel: bool) -> Action
+        ensures located {
+            (lane pos : ℕ) → result ≡ specs.control.restore lane pos → (lane < 256) × (pos < 2 ^ 53 - 1)
+        }
+    {
+        let mut before = self.state.read();
+        loop {
+            let after = request(before, cancel);
+            let found = self.state.replace(before, after);
+            if found == before { return route(before); }
+            before = found;
+        }
+    }
+
+    #[partial]
+    pub(super) fn wake(&self, local: bool) -> bool {
+        self.schedule(false, local)
+    }
+
+    #[partial]
+    pub(super) fn abort(&self) -> bool {
+        let Some(core) = self.handle.core.upgrade() else { return false; };
+        if core.closed.load(Ordering::Acquire) { return false; }
+        self.schedule(true, false)
+    }
+
+    #[partial]
+    fn schedule(&self, cancel: bool, local: bool) -> bool {
+        match self.signal(cancel) {
+            Action::Finished => false,
+            Action::Coalesced => true,
+            Action::Standard => {
+                let Some(core) = self.handle.core.upgrade() else { return false; };
+                core.standard.resume(self.id)
+            }
+            Action::Restore(index, slot) => {
+                let here = if local { local_worker(&self.handle.core) } else { EXTERNAL };
+                if here == index && defer(slot, self.id) { return true; }
+                let Some(core) = self.handle.core.upgrade() else { return false; };
+                core.resume(index, slot, self.id, here)
+            }
+        }
+    }
+}

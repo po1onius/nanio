@@ -1,0 +1,64 @@
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌^◌, ◌-◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌, ◌&&◌, not
+from std.Path use ◌≡◌
+
+abbrev pub end : ℕ
+end = 2 ^ 64 - 1
+
+pub record Links : Type 0 where
+  pub active : Bool
+  pub prev : ℕ
+  pub next : ℕ
+
+abbrev pub Line : Type 0
+Line = ℕ → Links
+
+abbrev pub inactive : Links
+inactive = record { active = false; prev = end; next = end }
+
+abbrev pub between : ℕ → ℕ → Links
+between p n = record { active = true; prev = p; next = n }
+
+abbrev pub Ranked : Line → (ℕ → ℕ) → ℕ → Type 0
+Ranked q rank limit =
+    ((q end).active ≡ true)
+    × ((i : ℕ) → (q i).active ≡ true →
+        ((q (q i).prev).active ≡ true)
+        × ((q (q i).prev).next ≡ i)
+        × ((q (q i).next).active ≡ true)
+        × ((q (q i).next).prev ≡ i)
+        × rank i < limit
+        × (((q i).next ≡ end → ⊥) → rank i < rank (q i).next))
+
+unfoldable pub Ordered : Line → Type 0
+Ordered q = (rank : ℕ → ℕ) × (limit : ℕ) × Ranked q rank limit
+
+abbrev pub Appended : Line → Line → ℕ → Type 0
+Appended q r k =
+    ((q k).active ≡ false)
+    × (r k ≡ between (q end).prev end)
+    × ((i : ℕ) → (r i).active ≡ ((q i).active || eqb k i))
+    × ((i : ℕ) → (q i).active ≡ true →
+        ((r i).prev ≡ cond (eqb i end) k (q i).prev)
+        × ((r i).next ≡ cond (eqb i (q end).prev) k (q i).next))
+
+abbrev pub Removed : Line → Line → ℕ → Type 0
+Removed q r k =
+    ((q k).active ≡ true)
+    × (k ≡ end → ⊥)
+    × ((i : ℕ) → (r i).active ≡ ((q i).active && not (eqb k i)))
+    × ((i : ℕ) → (r i).active ≡ true →
+        ((r i).prev ≡ cond (eqb i (q k).next) (q k).prev (q i).prev)
+        × ((r i).next ≡ cond (eqb i (q k).prev) (q k).next (q i).next))
+
+abbrev pub extend : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+extend r n k i = cond (eqb i k) n (r i)
+
+abbrev pub Stitched : Line → Line → ℕ → ℕ → Type 0
+Stitched q r p n =
+    (q p).active ≡ true → (q n).active ≡ true →
+    (i : ℕ) → ((r i).active ≡ (q i).active)
+        × ((r i).active ≡ true →
+            ((r i).prev ≡ cond (eqb i n) p (q i).prev)
+            × ((r i).next ≡ cond (eqb i p) n (q i).next))

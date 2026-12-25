@@ -374,7 +374,7 @@ def source_digest():
     folders = ("src", "ffi", "dispatch", "proofs", "specs", "examples/proofs", "bench")
     files = [p for path in folders for p in (ROOT / path).rglob("*")
              if p.suffix in {".rt", ".antt", ".c", ".rs", ".toml", ".lock"} and "target" not in p.parts]
-    files.extend(ROOT / p for p in ("tools/build.sh", "tools/verify-std.sh", "bench/build.sh"))
+    files.extend(ROOT / p for p in ("tools/build.sh", "tools/verify-std.sh", "bench/build.sh", "ffi/assumptions.txt"))
     return digest_files(files)
 
 
@@ -404,7 +404,8 @@ def metadata(server, client, cases, args):
     if shutil.which("git"):
         revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(revision and subprocess.check_output(
-        ["git", "status", "--porcelain", "--", "src", "ffi", "dispatch", "proofs", "specs", "tools"], cwd=ROOT
+        ["git", "status", "--porcelain", "--", "src", "ffi", "dispatch", "proofs", "specs", "tools",
+         "examples/proofs", "bench/*.rt", "bench/*.py", "bench/*.sh", "bench/tokio/src", "bench/tokio/Cargo.*"], cwd=ROOT
     ))
     previous = OUT / "previous"
     return dict(

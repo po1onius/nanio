@@ -1,5 +1,5 @@
-use super::{Waiters, wake};
-use crate::{Error, Result, Signal, current};
+use super::{Grant, Ticket, Waiters, Wake};
+use crate::{Error, Result, current};
 use std::sync::Mutex;
 use std::task::{Context, Poll};
 
@@ -7,16 +7,87 @@ use std::task::{Context, Poll};
 struct State {
     waiters: Waiters,
     stored: bool,
+    ghost idle: { stored ≡ true → specs.waiters.waiting waiters.line.slots ≡ 0 },
 }
 
 impl State {
-    fn give(&mut self) -> Option<Signal> {
-        if let Some(signal) = self.waiters.assign(true) {
-            Some(signal)
+    fn give(&mut self) -> Wake
+        ensures granted {
+            (n : ℕ) (s : _) → specs.waiters.request self.old.waiters.line self.old.waiters.line.first ≡ Some (n, s) →
+            (result ≡ Some s) × (specs.waiters.award self.new.waiters.line.slots self.old.waiters.line.first ≡ Some (Some n))
+        }
+        ensures stored { self.new.stored ≡ elim result [ Some _ ↦ self.old.stored | None ↦ true ] }
+        ensures waiting {
+            specs.waiters.waiting self.new.waiters.line.slots + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+                ≡ specs.waiters.waiting self.old.waiters.line.slots
+        }
+        ensures assigned {
+            specs.waiters.assigned self.new.waiters.line.slots ≡ specs.waiters.assigned self.old.waiters.line.slots
+                + elim result [ Some _ ↦ 1 | None ↦ 0 ]
+        }
+        ensures head {
+            (s : _) → result ≡ Some s → (count : _) ×
+                (specs.waiters.request self.old.waiters.line self.old.waiters.line.first ≡ Some (count, s))
+        }
+    {
+        if let Some(signal) = self.waiters.one() {
+            Wake(Some(signal))
         } else {
             self.stored = true;
-            None
+            Wake(None)
         }
+    }
+
+    fn take(&mut self, ticket: &mut Ticket) -> bool
+        ensures ready {
+            result ≡ elim (specs.waiters.award self.old.waiters.line.slots ticket.old)
+                [ Some _ ↦ true | None ↦ self.old.stored ]
+        }
+        ensures cleared { result ≡ true → ticket.new ≡ specs.order.end }
+        ensures stored {
+            self.new.stored ≡ elim (specs.waiters.award self.old.waiters.line.slots ticket.old)
+                [ Some _ ↦ self.old.stored | None ↦ false ]
+        }
+        ensures assigned {
+            specs.waiters.assigned self.new.waiters.line.slots
+                + elim (specs.waiters.award self.old.waiters.line.slots ticket.old) [ Some _ ↦ 1 | None ↦ 0 ]
+            ≡ specs.waiters.assigned self.old.waiters.line.slots
+        }
+        ensures pending { result ≡ false → (self.new ≡ self.old) × (self.new.stored ≡ false) × (ticket.new ≡ ticket.old) }
+    {
+        if self.waiters.assigned(ticket).is_none() {
+            if !self.stored { return false; }
+            self.stored = false;
+        }
+        self.waiters.unregister(ticket);
+        true
+    }
+
+    fn cancel(&mut self, ticket: &mut Ticket) -> Wake
+        ensures cleared { ticket.new ≡ specs.order.end }
+        ensures successor {
+            (n amount : ℕ) (s : _) → specs.waiters.award self.old.waiters.line.slots ticket.old ≡ Some (Some n) →
+            specs.waiters.request self.old.waiters.line self.old.waiters.line.first ≡ Some (amount, s) →
+            (result ≡ Some s) × (specs.waiters.award self.new.waiters.line.slots self.old.waiters.line.first ≡ Some (Some amount))
+        }
+        ensures refund {
+            (n : ℕ) → specs.waiters.award self.old.waiters.line.slots ticket.old ≡ Some (Some n) →
+            (self.new.stored ≡ elim result [ Some _ ↦ self.old.stored | None ↦ true ])
+            × (specs.waiters.assigned self.new.waiters.line.slots + elim result [ Some _ ↦ 0 | None ↦ 1 ]
+                ≡ specs.waiters.assigned self.old.waiters.line.slots)
+        }
+        ensures broadcast {
+            specs.waiters.award self.old.waiters.line.slots ticket.old ≡ Some None →
+            (result ≡ None) × (self.new.stored ≡ self.old.stored)
+            × (specs.waiters.assigned self.new.waiters.line.slots + 1 ≡ specs.waiters.assigned self.old.waiters.line.slots)
+        }
+        ensures unassigned {
+            specs.waiters.award self.old.waiters.line.slots ticket.old ≡ None →
+            (result ≡ None) × (self.new.stored ≡ self.old.stored)
+            × (specs.waiters.assigned self.new.waiters.line.slots ≡ specs.waiters.assigned self.old.waiters.line.slots)
+        }
+    {
+        if let Some(Grant::One(_)) = self.waiters.unregister(ticket) { self.give() } else { Wake(None) }
     }
 }
 
@@ -27,7 +98,7 @@ pub struct Notify {
 
 pub struct Notified<'a> {
     owner: &'a Notify,
-    ticket: Option<usize>,
+    ticket: Ticket,
     done: bool,
 }
 
@@ -39,24 +110,19 @@ impl Notify {
     }
 
     pub fn notified(&self) -> Notified<'_> {
-        Notified { owner: self, ticket: None, done: false }
+        Notified { owner: self, ticket: Ticket::new(), done: false }
     }
 
     #[partial]
     pub fn notify_one(&self) {
         let next = self.state.lock().give();
-        wake(next);
+        next.send();
     }
 
     #[partial]
     pub fn notify_waiters(&self) {
-        let queue = {
-            let mut state = self.state.lock();
-            let mut queue = Vec::new();
-            while let Some(signal) = state.waiters.assign(false) { queue.push(signal); }
-            queue
-        };
-        for signal in queue { signal.wake_home(); }
+        let queue = self.state.lock().waiters.broadcast();
+        queue.send();
     }
 }
 
@@ -65,17 +131,10 @@ impl Future for Notified<'_> {
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        if self.ticket.is_none() && !crate::runtime::cooperate() { return Poll::Pending; }
+        if self.ticket.empty() && !crate::runtime::cooperate() { return Poll::Pending; }
         if self.done { return Poll::Ready(Err(Error::Consumed)); }
         let mut state = self.owner.state.lock();
-        if state.waiters.assigned(self.ticket) {
-            state.waiters.unregister(&mut self.ticket);
-            self.done = true;
-            return Poll::Ready(Ok(()));
-        }
-        if state.stored {
-            state.stored = false;
-            state.waiters.unregister(&mut self.ticket);
+        if state.take(&mut self.ticket) {
             self.done = true;
             return Poll::Ready(Ok(()));
         }
@@ -96,13 +155,9 @@ impl Future for Notified<'_> {
 impl Drop for Notified<'_> {
     #[partial]
     fn drop(&mut self) {
-        if self.ticket.is_some() {
-            let mut state = self.owner.state.lock();
-            if state.waiters.unregister(&mut self.ticket) == Some(true) {
-                let next = state.give();
-                drop(state);
-                wake(next);
-            }
+        if !self.ticket.empty() {
+            let next = self.owner.state.lock().cancel(&mut self.ticket);
+            next.send();
         }
     }
 }

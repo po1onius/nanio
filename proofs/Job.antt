@@ -70,7 +70,7 @@ from RattleStatements.Proofs.Pointers {𝓁} use above_partial_calls, dyn_table_
 from RattleStatements.Proofs.Refinement {𝓁} use Finds, finds_method, finds_partial, finds_refined, found_row
 from RattleStatements.Use {𝓁} use calls_partially
 from RattleTypes.Alive {𝓁} use alive_join, alive_split
-from RattleTypes.Builtin.Mutable {𝓁} use lend_mut, mut_close, mut_open, mut_shape
+from RattleTypes.Builtin.Mutable {𝓁} use lend_mut, mut_close, mut_drop, mut_open, mut_shape
 from RattleTypes.Lifetime use meet_left, ⊑_meet, ⊑_refl
 from RattleTypes.Observing use observed_both, observed_mono, observed_twice
 from RattleTypes.Pin {𝓁} use never_pinned, pin
@@ -124,7 +124,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             let F = g.T.name
             let w = table_for all [ concrete_of F, g.T-Drop-witness, g.T-Step-witness ]
             let tag = pair nil (concrete_model w)
-            let n = datum (a_predicate λ π m. g.T-Step.valid (g.T.decode π m))
+            let n = datum (a_predicate λ π m. g.T-Step.valid (g.T.decode π (right_of m)) (specs.done m))
             let K = specs.dyn_type n S.declarations
             asked ← learn [ "pre" ] (second _ ⨾ asked_possible _)
             past_copies refl
@@ -139,13 +139,15 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                     requires = tt;
                     ensures = λ _ _. record { lower = tt };
                     is_total = impossible;
-                    allowed = only_panics _ _ λ p h. asked.1.0.drop_safe _ _ h p;
+                    allowed = only_panics _ _ λ p h. asked.1.0.drop_safe _ _ _ h.1 p;
                   }
             let steps =
                 finds_refined weakens (finds_partial (callable met.1.0))
                   (specialized step) (λ m. m) refl λ _ _ _ h. record {
                     requires = record { lower = record { entered = h.lower.entered } };
-                    ensures = λ _ v. record { lower = record { leaves = v.lower.leaves } };
+                    ensures = λ _ v. record { lower = record {
+                      leaves = subst (g.T-Step.valid _) (sym (specs.done_tagged _)) v.lower.leaves;
+                    } };
                     is_total = impossible;
                     allowed = only_panics _ _ λ p. record { lower = asked.1.0.advance_safe _ _ p };
                   }
@@ -197,11 +199,11 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
                 choosing₁ _ (n, tt) (
                   mono (first _ ⨾ choosing _ (object, refl) itself)
                     (observed_mono λ π h.
-                      subst (predicate_of n π) (sym eq.1.2 ∙ ap right_of eq.1.3) h))
-                ⨾ pack hidden v (has contracts.job-Job-ownership refl) c fields)
+                      subst (λ x. predicate_of n π (specs.tagged false x)) (sym eq.1.2 ∙ ap right_of eq.1.3) h))
+                ⨾ pack (specs.tagged false hidden) v (has contracts.job-Job-ownership refl) c fields)
             assigning refl
             returning refl
-            leaving [ "job" ] refl (choosing _ hidden (with_plain λ _. tt))
+            leaving [ "job" ] refl (choosing _ (specs.tagged false hidden) (with_plain λ _. record { lower = record { pending = refl } }))
 
   pub job-impl-Drop-for-Job-drop-by_hand : goals.job-impl-Drop-for-Job-drop
   job-impl-Drop-for-Job-drop-by_hand =
@@ -220,13 +222,14 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             let c = concrete_of J
             let fields = arguments_of J
             let defines = has contracts.job-Job-ownership refl
-            let m = left_of a.models
+            let job = left_of a.models
+            let m = right_of job
             let p = pointer_of (first_value a.values)
             let q = field_pointer c 0 0 p
             have [ "pre" ] [ "self" ] (first _ ⨾ first _)
-            v ← obtain "self" ((never_pinned defines (λ _. refl) c fields).unpin m p)
+            v ← obtain "self" ((never_pinned defines (λ _. refl) c fields).unpin job p)
             have [ "self" ] [ "address", "job" ] itself
-            witness ← obtain₁ "job" (unpack c m v defines fields (reveal m v))
+            witness ← obtain₁ "job" (unpack c job v defines fields (reveal job v))
             let n = witness.0
             let K = specs.dyn_type n S.declarations
             let T = pin-object-PinBoxDyn-name K.name
@@ -250,7 +253,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             _ ← invoking τ t call (passing_in [] [ m ] [ ptr q ]) [ "owned", "valid" ] "done"
                 refl (⊑_meet ⊑_static ⊑_static) suits (λ _ h. h, tt)
                 (mono itself (observed_mono λ π ready.
-                  (tt, λ e. absurd (cc only e), covering _ B.wanted (λ h. absurd (h.lower ready)), tt)))
+                  (tt, λ e. absurd (cc only e), covering _ B.wanted (λ h. absurd (h.lower (specs.done job, ready))), tt)))
             _ ← obtain "done" itself
             have [ "done" ] [ "box" ] (first _ ⨾ first _)
             have [ "box", "rest" ] [ "job" ]
@@ -279,20 +282,22 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             let κ = a.ghost.0 0
             let live = ⊑_trans lasts (meet_left κ B.witnesses.during)
             let receiver = left_of a.models
-            let m = mut_now receiver
+            let job = mut_now receiver
+            let m = right_of job
             let self = first_value a.values
             let p = pointer_of self
             let q = field_pointer c 0 0 p
+            asked ← learn [ "pre" ] (second _ ⨾ asked_possible _)
             have [ "pre" ] [ "self" ] (first _ ⨾ first _)
             eq ← learn [ "self" ] (mut_shape κ J receiver self)
             have [ "self" ] [ "self" ] (along (λ x. own (Mut κ J) x self) eq)
             let half = halved τ
             have [ "alive" ] [ "alive", "spare" ] (alive_split τ)
             update [ "self", "spare" ] [ "loan", "job" ]
-                (mut_open emp half J (mut_name receiver) m self live)
+                (mut_open emp half J (mut_name receiver) job self live)
             v ← obtain "job" itself
             have [ "job" ] [ "address", "value" ] itself
-            witness ← obtain₁ "value" (unpack c m v defines fields (reveal m v))
+            witness ← obtain₁ "value" (unpack c job v defines fields (reveal job v))
             let n = witness.0
             let K = specs.dyn_type n S.declarations
             let T = pin-object-PinBoxDyn-name K.name
@@ -343,8 +348,9 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             let final = λ (value : MutValue Model). right_of value.new
             have [ "now", "valid" ] [ "valid" ] (
                 observed_both _ _
-                ⨾ observed_mono λ π h. subst (predicate_of n π)
-                    (sym (ap (λ z. mut_now (right_of z)) inner.1.is ∙ ap old h.0.lower)) h.1)
+                ⨾ observed_mono λ π h. subst (λ x. predicate_of n π (specs.tagged false x))
+                    (sym (ap (λ z. mut_now (right_of z)) inner.1.is ∙ ap old h.0.lower))
+                    (subst (λ b. predicate_of n π (specs.tagged b (right_of m))) asked.1.0.pending h.1))
             result ← invoking_table σ t 5 refl table.0.is_table
                 (Resolves.by_part {w = table.0.witness} {inner = step.witness} {part = 2}
                   step.is_part row.found)
@@ -362,7 +368,7 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             have [ "later", "valid", "end" ] [ "valid" ] (
                 mono itself (observed_both _ _)
                 ⨾ observed_both _ _
-                ⨾ observed_mono λ π h. subst (predicate_of n π)
+                ⨾ observed_mono λ π h. subst (λ z. predicate_of n π (specs.tagged (specs.done (pair y w)) z))
                     (ap (λ z. π (mut_name (right_of z))) inner.1.is
                      ∙ ap final h.0.lower ∙ ap right_of h.1.1)
                     h.1.0.lower.leaves)
@@ -370,11 +376,15 @@ mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
             have [ "owned" ] [ "box", "value" ] itself
             have [ "box", "rest" ] [ "address" ] (fields_points whole p variant (u, tt))
             let outer = aggregate c 0 (to_values [ u ])
+            let final_job = pair y w
             have [ "value", "valid" ] [ "job" ] (
                 choosing₁ _ (n, tt) (mono (choosing _ (u, refl) itself) itself)
-                ⨾ pack w outer defines c fields)
-            have [ "address", "job" ] [ "job" ] (choosing _ outer itself ⨾ same (place J w p))
-            update [ "loan", "job" ] [ "_", "spare" ] (mut_close emp κ half J (mut_name receiver) w self)
+                ⨾ pack final_job outer defines c fields)
+            have [ "address", "job" ] [ "job" ] (choosing _ outer itself ⨾ same (place J final_job p))
+            update [ "loan", "job" ] [ "loan", "spare" ] (mut_close emp κ half J (mut_name receiver) final_job self)
+            have [ "loan" ] [ "finished" ] (
+                mut_drop κ J (mut_name receiver) final_job self ⨾ tracks_ends (mut_name receiver) final_job)
             have [ "alive", "spare" ] [ "alive" ] (alive_join τ)
             returning refl
-            leaving [ "ret" ] refl (choosing _ y (with_plain λ _. tt))
+            leaving [ "ret", "finished" ] refl (choosing _ y (
+                mono itself (observed_mono λ π h. record { lower = record { finished = ap specs.done h } })))

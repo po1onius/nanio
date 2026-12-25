@@ -276,6 +276,7 @@ pub fn run() -> Result<()> {
     first_poll()?;
     cross_runtime()?;
     Runtime::new(1)?.spawn(control_reuse())?.join()??;
+    Runtime::new(1)?.spawn(parking_pressure())?.join()??;
     racing()?;
     steal_with_io()?;
     migrated_timer()?;
@@ -529,4 +530,43 @@ fn inline_drop_order() -> Result<()> {
     let pending = Tracked { started, dropped: dropped.clone(), completes: false };
     let result = pool.block_on(timeout(Duration::ZERO, pending))?;
     require(matches!(result, Err(Error::TimedOut)) && dropped.load(Ordering::Acquire))
+}
+
+#[partial]
+async fn parking_pressure() -> Result<()> {
+    for _ in 0..2 {
+        let mut queued = Vec::new();
+        for key in 0..1089usize {
+            let (tx, rx) = nanio::sync::oneshot::channel::<usize>();
+            queued.push((key, tx, nanio::spawn(rx)?));
+        }
+        yield_now().await?;
+        for (key, _, task) in &queued {
+            if *key % 3 == 1 { require(task.abort())?; }
+        }
+        yield_now().await?;
+        let mut reused = Vec::new();
+        for key in 1089..1452usize {
+            let (tx, rx) = nanio::sync::oneshot::channel::<usize>();
+            reused.push((key, tx, nanio::spawn(rx)?));
+        }
+        yield_now().await?;
+        let mut awake = Vec::new();
+        for (key, tx, task) in queued {
+            if key % 3 == 1 {
+                require(tx.send(key) == Err(key))?;
+                require(matches!(task.await, Err(Error::Cancelled)))?;
+            } else {
+                require(tx.send(key).is_ok())?;
+                awake.push((key, task));
+            }
+        }
+        for (key, tx, task) in reused {
+            require(tx.send(key).is_ok())?;
+            awake.push((key, task));
+        }
+        yield_now().await?;
+        while let Some((key, task)) = awake.pop() { require(task.await?? == key)?; }
+    }
+    Ok(())
 }
