@@ -33,9 +33,9 @@ guix shell -m manifest.scm -- make check
 
 ## 性能对比
 
-[重构前的测量](bench/extended/report.md)比较 `b2dfb7a`、当时的工作区和 Tokio 1.55.0。28 种负载分别使用 1 和 4 个工作线程，涵盖任务调度、锁与通道、组合子、回环 TCP、文件读写、定时器和挂起任务内存。混合负载在等待 TCP 连接的同时计算并发送消息。报告列出吞吐、延迟和独立测量的 CPU 开销，便于核对并行度和代价。
+[重构对照报告](bench/refactored/report.md)比较 `efbf1e2`、`7f56e32` 和 Tokio 1.55.0。28 种负载分别使用 1 和 4 个工作线程，每组交错测量 24 轮。按同轮吞吐比的中位数，四线程 `join` 提高 41.5%，`oneshot` 提高 27.0%，信号量降低 6.6%。单线程 `select` 降低 7.1%，批量 `spawn` 降低 6.1%。不同负载的波动范围见[配对统计](bench/README.md#证明架构重构对照)。
 
-[测试方法与复跑命令](bench/README.md)说明了 CPU 分组、预热、配对统计和结果校验。另保留 [`14df003` 到 `b2dfb7a` 的历史对照](bench/optimized/report.md)和[早期测量](bench/results/report.md)。
+[测试方法与复跑命令](bench/README.md)说明了 CPU 分组、预热、统计口径和结果校验。仓库还保留[重构前的测量](bench/extended/report.md)、[`14df003` 到 `b2dfb7a` 的历史对照](bench/optimized/report.md)和[早期测量](bench/results/report.md)。
 
 ## 第一个任务
 

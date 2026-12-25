@@ -16,6 +16,7 @@ import run
 SNAPSHOT = Path(__file__).resolve().parent / "results"
 OPTIMIZED = SNAPSHOT.with_name("optimized")
 EXTENDED = SNAPSHOT.with_name("extended")
+REFACTORED = SNAPSHOT.with_name("refactored")
 
 
 class Measurements(unittest.TestCase):
@@ -30,6 +31,18 @@ class Measurements(unittest.TestCase):
             self.assertNotEqual(original, with_module)
             module.write_text("fn work() { 1 }")
             self.assertNotEqual(with_module, run.workload_digest(folder))
+
+    def test_source_digest_covers_reviewed_ffi(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("tools/build.sh", "tools/verify-std.sh", "bench/build.sh", "ffi/assumptions.txt"):
+                path = root / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(name)
+            with patch.object(run, "ROOT", root):
+                original = run.source_digest()
+                (root / "ffi" / "assumptions.txt").write_text("声明已更改")
+                self.assertNotEqual(run.source_digest(), original)
 
     def test_extended_cases(self):
         self.assertEqual(len(run.CASES), len({case.name for case in run.CASES}))
@@ -261,6 +274,18 @@ class OptimizedResults(unittest.TestCase):
         self.assertTrue(expected <= set(meta["cpu_cases"]))
         self.assertTrue((expected | {"read128k_x16", "tcp4k_x32"}) <= {c.name for c in cases})
         self.assertIn("平均 CPU 核心使用量", (EXTENDED / "report.md").read_text())
+
+    def test_proof_refactor_comparison(self):
+        meta, cases = self.check_comparison(REFACTORED)
+        self.assertEqual(len(cases), 28)
+        self.assertFalse(meta["runtime_modified"])
+        self.assertTrue(meta["revision"].startswith("7f56e32"))
+        self.assertTrue(meta["before_revision"].startswith("efbf1e2"))
+        previous = json.loads((EXTENDED / "environment.json").read_text())
+        self.assertEqual(meta["workload_sha256"], previous["workload_sha256"])
+        markdown = (REFACTORED / "report.md").read_text()
+        for name in ("revision", "before_revision"):
+            self.assertIn(meta[name][:12], markdown)
 
     def check_comparison(self, directory):
         meta, cases, data = report.load(directory)

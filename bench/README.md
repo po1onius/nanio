@@ -2,15 +2,45 @@
 
 当前套件覆盖 28 种负载。[Rattle](mixed.rt) 和 [Tokio](tokio/src/mixed.rs) 的混合负载让发送方在计算和发送消息期间同时等待 TCP 连接，考察有在途 I/O 时能否利用多个工作线程。报告同时列出独立测量的每次操作 CPU 时间、主动上下文切换和平均使用核数。复跑证明架构重构前的基线可用 `make bench-compare BENCH_REV=efbf1e2`。
 
-[重构前报告](extended/report.md) · [逐轮数据](extended/rounds.csv) · [统计汇总](extended/summary.csv) · [环境与工作量](extended/environment.json) · [CPU 测量](extended/cpu.csv) · [亲和性对照](extended/affinity.csv)
+## 证明架构重构对照
+
+[本轮报告](refactored/report.md) · [逐轮数据](refactored/rounds.csv) · [统计汇总](refactored/summary.csv) · [环境与工作量](refactored/environment.json) · [CPU 测量](refactored/cpu.csv) · [亲和性对照](refactored/affinity.csv)
+
+被测提交为 `7f56e32`，基线为 `efbf1e2`。两版 nanio 使用同一套 Rattle 负载，最终裁决的外部假设均与[审查清单](../ffi/assumptions.txt)逐字相同。基准同时运行 Tokio 1.55.0，文件读取另测其实验性 io_uring 版本。
+
+下表列出重构版相对基线的吞吐倍数。每格给出 24 轮配对比值的中位数和四分位区间，超过 1 表示重构版吞吐更高。主测试共 4,224 个进程样本。各实现的绝对数值、延迟和内存见完整报告。
+
+| 负载 | 1 个工作线程 | 4 个工作线程 |
+|---|---:|---:|
+| `spawn` | 0.939 [0.905, 0.979] | 1.022 [1.013, 1.036] |
+| `chain_long` | 1.122 [1.096, 1.142] | 1.107 [1.089, 1.129] |
+| `yield` | 1.127 [1.015, 1.307] | 1.127 [0.975, 1.231] |
+| `mutex` | 0.995 [0.856, 1.014] | 0.959 [0.927, 0.998] |
+| `rwlock` | 1.057 [0.974, 1.211] | 0.961 [0.881, 1.109] |
+| `semaphore` | 0.971 [0.945, 1.087] | 0.934 [0.785, 1.176] |
+| `mpsc` | 0.954 [0.861, 1.024] | 0.994 [0.955, 1.070] |
+| `mpsc_heavy` | 0.996 [0.988, 1.003] | 0.940 [0.777, 1.060] |
+| `oneshot` | 1.291 [1.074, 1.462] | 1.270 [1.128, 1.517] |
+| `pingpong` | 0.982 [0.882, 1.113] | 0.940 [0.861, 1.117] |
+| `join` | 1.031 [0.858, 1.135] | 1.415 [1.241, 1.727] |
+| `select` | 0.929 [0.917, 0.978] | 0.995 [0.839, 1.157] |
+| `timeout` | 0.954 [0.858, 0.986] | 1.078 [0.936, 1.183] |
+| `read64k_x8` | 1.003 [0.990, 1.013] | 1.002 [0.989, 1.018] |
+| `tcp64_x16` | 0.998 [0.993, 0.999] | 0.997 [0.991, 1.005] |
+
+四线程下，`join` 和 `oneshot` 的配对吞吐中位数分别提高 41.5% 和 27.0%。单线程 `select`、批量 `spawn` 分别降低 7.1% 和 6.1%。四线程信号量降低 6.6%，其四分位区间跨过 1，波动较大。以上结果来自这一台机器，不能推及所有 CPU 和任务组合。
+
+另有 612 个 CPU 样本和 480 个亲和性对照样本。四线程 `join` 的每次操作累计 CPU 时间中位数从 118.9 ns 降至 112.1 ns，`oneshot` 从 54.5 ns 升至 56.0 ns。将来返回 4 KiB 数组的挂起任务，每任务 RSS 增量中位数从 429.5 B 降至 413.5 B。三个版本共 1,216,512 次正式睡眠未观察到提前返回。
 
 ## 重构前的对照
 
+[重构前报告](extended/report.md) · [逐轮数据](extended/rounds.csv) · [统计汇总](extended/summary.csv) · [环境与工作量](extended/environment.json) · [CPU 测量](extended/cpu.csv) · [亲和性对照](extended/affinity.csv)
+
 在 AMD Ryzen 7 H 255 上交错运行 `b2dfb7a`、当时的工作区和 Tokio 1.55.0。文件读取另测同一 Tokio 版本的实验性 io_uring 构建。两份 nanio 使用相同的 [Rattle 入口](main.rt)和[混合负载模块](mixed.rt)。环境记录中的 `revision` 是测量时的 HEAD，`runtime_modified` 表明工作区有改动。构建记录分别保存源码、负载、脚本和二进制的 SHA-256 摘要。
 
-28 种负载分别使用 1 和 4 个工作线程，每组 24 轮，共 4,224 个主测试进程样本。下表选取 4 个工作线程的结果，倍数为同一轮内当前版吞吐除以 `b2dfb7a` 吞吐后取中位数。区间为第一和第三四分位数。
+28 种负载分别使用 1 和 4 个工作线程，每组 24 轮，共 4,224 个主测试进程样本。下表选取 4 个工作线程的结果，倍数为同一轮内当时的工作区吞吐除以 `b2dfb7a` 吞吐后取中位数。区间为第一和第三四分位数。
 
-| 负载 | `b2dfb7a` | 当前版 | 配对倍数 [Q1, Q3] |
+| 负载 | `b2dfb7a` | 当时工作区 | 配对倍数 [Q1, Q3] |
 |---|---:|---:|---:|
 | MPSC 每条消息计算 4,096 轮，同时等待连接 | 56.0 万条/s | 124.4 万条/s | 2.197 [1.920, 2.518] |
 | MPSC 每条消息计算 256 轮，同时等待连接 | 798.3 万条/s | 798.9 万条/s | 0.990 [0.924, 1.083] |
@@ -38,13 +68,13 @@
 | `make bench` | 只比较当前版与 Tokio，默认 18 轮，输出到 `build/bench/results/` |
 | `make bench-build` | 构建当前 nanio、两个 Tokio 版本和独立 TCP 客户端，复用 `build/std/` |
 | `make bench-run` | 在源码、证明、程序等构建记录一致时重新测量，无须重新编译 |
-| `make bench-report BENCH_OUT=bench/extended` | 按已存的逐轮数据重建 Markdown、CSV 汇总与 SVG |
+| `make bench-report BENCH_OUT=bench/refactored` | 按已存的逐轮数据重建 Markdown、CSV 汇总与 SVG |
 | `make bench-check` | 测试计量、顺序轮换、CPU 分配、损坏样本检测和报告复现 |
 
 对照原版需要本地仓库包含对应提交。可通过 `BENCH_REV` 指定兼容的其他版本。命令在临时目录中解开归档，保持当前分支和工作区不变。以下命令适合分别检查整个流程、重跑完整对照和选择部分负载。
 
 ```sh
-make bench-compare BENCH_REV=b2dfb7a BENCH_ROUNDS=1 BENCH_CPU_ROUNDS=1 BENCH_OUT=build/bench/smoke
+make bench-compare BENCH_REV=efbf1e2 BENCH_ROUNDS=1 BENCH_CPU_ROUNDS=1 BENCH_OUT=build/bench/smoke
 make bench-run BENCH_ARGS=--before BENCH_ROUNDS=24 BENCH_OUT=build/bench/compare
 make bench-run BENCH_ROUNDS=12 BENCH_OUT=build/bench/selected \
   BENCH_ARGS="--workers 1 4 --cases mpsc mpsc_work mpsc_heavy tcp4k_x32"
@@ -56,11 +86,11 @@ make bench-run BENCH_ROUNDS=12 BENCH_OUT=build/bench/selected \
 
 ## 测量方法
 
-2026 年 12 月 24 日在 Guix、Linux 7.3.9 和 Btrfs 上测量。调频策略为 `powersave`，频率未锁定。运行时进程使用逻辑 CPU 6、8、10、12、14，独立 TCP 客户端使用 CPU 0、2、4。这八个逻辑 CPU 各自位于不同的物理核。1 和 4 指异步工作线程数，主线程单独计算。nanio 在根任务或回退路径首次使用驱动时增加一个完成队列线程。常规 Tokio 的文件操作可以使用阻塞线程池。
+2026 年 12 月 25 日的重构对照使用 Guix、Linux 7.3.10 和 Btrfs。12 月 24 日的历史对照使用 Linux 7.3.9。调频策略为 `powersave`，频率未锁定。运行时进程使用逻辑 CPU 6、8、10、12、14，独立 TCP 客户端使用 CPU 0、2、4。这八个逻辑 CPU 各自位于不同的物理核。1 和 4 指异步工作线程数，主线程单独计算。nanio 在根任务或回退路径首次使用驱动时增加一个完成队列线程。常规 Tokio 的文件操作可以使用阻塞线程池。
 
 两个版本均按各自的脚本做 release 验证并使用 `-O3 --whole-program`。基准使用原生任务入口。主库和基准入口将 `#![total]` 和 `#![never_panics]` 设为默认契约，当前链接裁决有 17 条 C 函数的外部无 panic 假设。详见[验证边界](../README.md#验证边界)。[Rust 负载](tokio/src/main.rs)使用 [Tokio 1.55.0](tokio/Cargo.toml)、Rust 1.98.1、release、LTO、单代码生成单元和 x86-64-v3。
 
-每个样本使用独立进程并关闭运行时日志。吞吐和延迟计时前做初始化与预热，计时结束后才输出结果。预热参数在[环境记录](extended/environment.json)中。脚本校验工作量、结果、样本数量和顺序，遇到错误或超时中止。挂起内存使用独立的空闲基线。
+每个样本使用独立进程并关闭运行时日志。吞吐和延迟计时前做初始化与预热，计时结束后才输出结果。预热参数在[环境记录](refactored/environment.json)中。脚本校验工作量、结果、样本数量和顺序，遇到错误或超时中止。挂起内存使用独立的空闲基线。
 
 | 负载 | 每个样本的正式工作量 |
 |---|---|
