@@ -8,18 +8,18 @@ from std.List use ◌∷◌
 from std.Path use ◌≡◌
 from RattleGenerated.Prelude use Poll
 from Rattle.std.contracts use sync-keyed_mutex-KeyedMutex-read-Hidden, sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden
-from Rattle.nanio.contracts use runtime-impl-Runtime-block_on-Generics, runtime-standard-impl-Runtime-block_on_std-Generics
+from Rattle.nanio.contracts use runtime-impl-Runtime-block_on-Generics, runtime-compat-block_on-Generics
 from Rattle.nanio.crate.given use
     driver-registry-timers-rise-given,
     driver-registry-timers-sink-given,
     io-read-given,
     io-write-given,
-    runtime-completion-impl-JoinHandle-T-P-2-join-given,
+    runtime-completion-impl-JoinHandle-T-P-blocking_join-given,
     runtime-control-impl-Control-signal-given,
     runtime-impl-Runtime-block_on-given,
-    runtime-standard-impl-Runtime-block_on_std-given,
+    runtime-compat-block_on-given,
     runtime-impl-Runtime-lanes-given,
-    runtime-impl-Runtime-with_depth-given,
+    runtime-impl-Runtime-start-given,
     runtime-Scheduler-is_parametric-goal,
     runtime-parking-Table-is_parametric-goal,
     runtime-queue-impl-Queue-take_half-given,
@@ -54,8 +54,8 @@ runtime-impl-Runtime-lanes = record {
   loop-lanes-measure = λ now. now.workers - length now.lanes;
 }
 
-abbrev pub runtime-impl-Runtime-with_depth {𝓁} : runtime-impl-Runtime-with_depth-given {𝓁, _}
-runtime-impl-Runtime-with_depth = record {
+abbrev pub runtime-impl-Runtime-start {𝓁} : runtime-impl-Runtime-start-given {𝓁, _}
+runtime-impl-Runtime-start = record {
   loop-runtime = λ now. length now.runtime.workers ≤ now.args.workers;
 }
 
@@ -65,10 +65,10 @@ runtime-impl-Runtime-block_on generics = record {
   loop-task = λ now. Active generics.F-Future generics.F-Drop now.task × Polling generics.F-Future now.args.future now.task;
 }
 
-abbrev pub runtime-standard-impl-Runtime-block_on_std {𝓁} :
-    (generics : runtime-standard-impl-Runtime-block_on_std-Generics {𝓁})
-    → runtime-standard-impl-Runtime-block_on_std-given {𝓁, _} generics
-runtime-standard-impl-Runtime-block_on_std generics = record {
+abbrev pub runtime-compat-block_on {𝓁} :
+    (generics : runtime-compat-block_on-Generics {𝓁})
+    → runtime-compat-block_on-given {𝓁, _} generics
+runtime-compat-block_on generics = record {
   loop-future = λ now.
       generics.F-Future.reaches now.args.future now.args.future Poll.Pending →
       generics.F-Future.reaches now.args.future now.future Poll.Pending;
@@ -139,11 +139,11 @@ driver-registry-timers-sink = record {
   loop-index-measure = λ now. length now.heap - now.index;
 }
 
-abbrev pub runtime-completion-impl-JoinHandle-T-P-2-join {𝓁} :
+abbrev pub runtime-completion-impl-JoinHandle-T-P-blocking_join {𝓁} :
     ⦃read : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄ →
     ⦃kept : sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden {𝓁}⦄ →
-    (g : _) → runtime-completion-impl-JoinHandle-T-P-2-join-given {𝓁, _} g
-runtime-completion-impl-JoinHandle-T-P-2-join g = record { loop-self = λ now. now.self ≡ now.args.self }
+    (g : _) → runtime-completion-impl-JoinHandle-T-P-blocking_join-given {𝓁, _} g
+runtime-completion-impl-JoinHandle-T-P-blocking_join g = record { loop-self = λ now. now.self.old ≡ now.args.self.old }
 abbrev pub io-read {𝓁} : io-read-given {𝓁, _}
 io-read = record {
   loop-done = λ now. (now.done ≤ length now.args.buf.old)

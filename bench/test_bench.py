@@ -20,6 +20,18 @@ REFACTORED = SNAPSHOT.with_name("refactored")
 
 
 class Measurements(unittest.TestCase):
+    def test_comparison_entry(self):
+        meta = dict(before_revision="892704c", before_entry="legacy.rt")
+        note = report.comparison_note(meta, False)
+        self.assertIn("legacy.rt", note)
+        self.assertIn("workload.rt", note)
+        self.assertNotIn("读取测试", note)
+        meta["before_entry"] = "main.rt"
+        self.assertIn("相同的 Rattle 测试入口", report.comparison_note(meta, True))
+        meta["before_entry"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "未知的对照版本入口"):
+            report.comparison_note(meta, True)
+
     def test_workload_digest_includes_all_modules(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

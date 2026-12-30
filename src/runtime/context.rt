@@ -54,20 +54,6 @@ std::thread_local! {
 }
 
 #[partial]
-pub fn current() -> Result<Signal> {
-    let signal = CURRENT.try_with(|local| {
-        let signal = local.signal.replace(None);
-        let copy = signal.clone();
-        local.signal.set(signal);
-        copy
-    });
-    match signal {
-        Ok(Some(signal)) => Ok(signal),
-        _ => Err(Error::OutsideRuntime),
-    }
-}
-
-#[partial]
 pub(super) fn local_worker(core: &Weak<Core>) -> usize {
     CURRENT.try_with(|local| {
         let signal = local.signal.replace(None);
@@ -164,6 +150,20 @@ pub(super) fn placement(owner: &Weak<Core>, id: u64, lanes: usize) -> usize
 }
 
 impl Signal {
+    #[partial]
+    pub fn current() -> Result<Signal> {
+        let signal = CURRENT.try_with(|local| {
+            let signal = local.signal.replace(None);
+            let copy = signal.clone();
+            local.signal.set(signal);
+            copy
+        });
+        match signal {
+            Ok(Some(signal)) => Ok(signal),
+            _ => Err(Error::OutsideRuntime),
+        }
+    }
+
     fn handle_ref(&self) -> &Handle {
         match &self.0 {
             Target::Root(root) => &root.handle,
@@ -227,39 +227,41 @@ pub fn yield_now() -> Yield {
 }
 
 impl Future for Yield {
-    type Output = Result<()>;
+    type Output = ();
 
     #[partial]
-    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        if self.0 { return Poll::Ready(Ok(())); }
-        let local = CURRENT.try_with(|local| {
-            if local.worker.get() == EXTERNAL { return false; }
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 { return Poll::Ready(()); }
+        self.0 = true;
+        let active = CURRENT.try_with(|local| {
+            if local.worker.get() == EXTERNAL {
+                let signal = local.signal.take();
+                if signal.is_none() { return false; }
+                local.signal.set(signal);
+            }
             local.yielded.set(true);
             true
         }).unwrap_or(false);
-        if !local {
-            match current() {
-                Ok(signal) => signal.wake(),
-                Err(error) => return Poll::Ready(Err(error)),
-            }
-        }
-        self.0 = true;
-        Poll::Pending
+        if active { return Poll::Pending; }
+        std::thread::yield_now();
+        Poll::Ready(())
     }
 
     fn finish(pin self) {}
 }
 
-#[partial]
-pub(super) fn current_handle() -> Result<Handle> {
-    let handle = CURRENT.try_with(|local| {
-        let signal = local.signal.replace(None);
-        let handle = signal.as_ref().map(|active| active.handle());
-        local.signal.set(signal);
-        handle
-    });
-    let Ok(Some(handle)) = handle else { return Err(Error::OutsideRuntime); };
-    Ok(handle)
+impl Handle {
+    #[partial]
+    pub fn current() -> Result<Handle> {
+        let handle = CURRENT.try_with(|local| {
+            let signal = local.signal.replace(None);
+            let handle = signal.as_ref().map(|active| active.handle());
+            local.signal.set(signal);
+            handle
+        });
+        let Ok(Some(handle)) = handle else { return Err(Error::OutsideRuntime); };
+        Ok(handle)
+    }
 }
 
 #[partial]

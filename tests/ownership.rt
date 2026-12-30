@@ -1,0 +1,79 @@
+use crate::require;
+use nanio::{Error, Handle, Result, Runtime};
+use nanio::sync::oneshot;
+use nanio::task::{Either, JoinHandle, Signal, select, spawn, yield_now};
+use nanio::time::{Duration, timeout};
+
+#[partial]
+async fn borrowed() -> Result<()> {
+    let (tx, rx) = oneshot::channel::<u8>();
+    let mut job = Handle::current()?.spawn(rx)?;
+    require(matches!(job.try_join(), Err(Error::WouldBlock)))?;
+    require(matches!(job.blocking_join(), Err(Error::BlockingInRuntime)))?;
+    let waited = timeout(Duration::from_millis(1), &mut job).await;
+    require(matches!(waited, Err(Error::TimedOut)))?;
+    require(!tx.is_closed() && !job.is_finished())?;
+    require(job.abort_and_wait().await? == None)?;
+    require(tx.is_closed() && job.is_finished())?;
+    require(matches!(job.try_join(), Err(Error::Consumed)))?;
+    let mut finished = Signal::current()?.handle().spawn(async { 57u32 })?;
+    while !finished.is_finished() { yield_now().await; }
+    require(finished.abort_and_wait().await? == Some(57))?;
+    require(matches!(finished.await, Err(Error::Consumed)))
+}
+
+#[partial]
+async fn wait_closed(tx: &oneshot::Sender<u8>) {
+    while !tx.is_closed() { yield_now().await; }
+}
+
+#[partial]
+async fn owned() -> Result<()> {
+    let (tx, rx) = oneshot::channel::<u8>();
+    let job = spawn(rx)?;
+    let expired = timeout(Duration::from_millis(1), job).await;
+    require(matches!(expired, Err(Error::TimedOut)))?;
+    timeout(Duration::from_secs(1), wait_closed(&tx)).await?;
+    let (tx, rx) = oneshot::channel::<u8>();
+    require(matches!(select(spawn(rx)?, async {}).await, Either::Right(())))?;
+    timeout(Duration::from_secs(1), wait_closed(&tx)).await?;
+    let (tx, rx) = oneshot::channel::<u8>();
+    let (started, ready) = oneshot::channel();
+    let parent = spawn(async move {
+        let child = spawn(rx)?;
+        started.send(())?;
+        child.await?
+    })?;
+    ready.await?;
+    require(!parent.is_finished() && !tx.is_closed())?;
+    drop(parent);
+    timeout(Duration::from_secs(1), wait_closed(&tx)).await?;
+    let (tx, rx) = oneshot::channel();
+    spawn(async move {
+        yield_now().await;
+        tx.send(79u8)
+    })?.detach();
+    require(timeout(Duration::from_secs(1), rx).await.flatten()? == 79)
+}
+
+#[partial]
+pub fn run() -> Result<()> {
+    require(std::mem::size_of::<JoinHandle<u8>>() == 16)?;
+    require(std::mem::size_of::<JoinHandle<[u8; 4096]>>() == 16)?;
+    require(matches!(Handle::current(), Err(Error::OutsideRuntime)))?;
+    require(matches!(Runtime::builder(2).compat_workers(0).build(), Err(Error::InvalidInput)))?;
+    require(matches!(Runtime::builder(2).compat_workers(257).build(), Err(Error::InvalidInput)))?;
+    require(matches!(Runtime::builder(2).ring_depth(32769).build(), Err(Error::InvalidInput)))?;
+    for threads in [1, 4] {
+        let rt = Runtime::new(threads)?;
+        rt.run(borrowed())?;
+        rt.spawn(owned())?.blocking_join().flatten()?;
+        let mut job = rt.spawn(async { 42u8 })?;
+        let id = job.id();
+        while !job.is_finished() { std::thread::yield_now(); }
+        require(job.try_join()? == 42)?;
+        require(job.id() == id && job.is_finished() && !job.abort())?;
+        require(matches!(job.blocking_join(), Err(Error::Consumed)))?;
+    }
+    Ok(())
+}

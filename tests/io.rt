@@ -1,7 +1,8 @@
 use crate::require;
-use nanio::{Either, Error, Result, Runtime, fs, join, select, spawn};
+use nanio::{Error, Result, Runtime, fs};
+use nanio::task::{Either, join, select_biased, spawn};
 use nanio::net::{TcpListener, TcpStream};
-use nanio::time::sleep_ms;
+use nanio::time::{Duration, sleep};
 
 #[partial]
 async fn files() -> Result<()> {
@@ -46,30 +47,32 @@ async fn files() -> Result<()> {
 async fn echo(listener: TcpListener) -> Result<()> {
     let conn = listener.accept().await?;
     conn.set_nodelay(true)?;
-    require(conn.peer_port()? > 0)?;
+    require(conn.peer_addr()?.port() > 0)?;
     let mut block = vec![0u8; 600011];
     conn.read_exact(&mut block).await?;
     let mut eof = [0u8; 4];
     require(conn.read(&mut eof).await? == 0)?;
     conn.write_all(&block).await?;
-    conn.shutdown().await
+    conn.shutdown_write().await
 }
 
 #[partial]
-async fn tcp(ip: &'static str) -> Result<()> {
-    let listener = TcpListener::bind(ip, 0)?;
-    let port = listener.local_port()?;
+async fn tcp(endpoint: &'static str) -> Result<()> {
+    let requested = endpoint.parse()?;
+    let listener = TcpListener::bind(requested)?;
+    let address = listener.local_addr()?;
+    require(address.ip() == requested.ip() && address.port() > 0)?;
     let task = spawn(echo(listener))?;
-    let conn = TcpStream::connect(ip, port).await?;
-    require(conn.peer_port()? == port)?;
+    let conn = TcpStream::connect(address).await?;
+    require(conn.peer_addr()? == address)?;
     let mut data = vec![100u8; 600010];
     data.push(101);
     conn.write_all(&data).await?;
-    conn.shutdown().await?;
+    conn.shutdown_write().await?;
     let mut back = vec![0u8; 600011];
     conn.read_exact(&mut back).await?;
     require(back == data)?;
-    task.await??;
+    task.await.flatten()?;
     Ok(())
 }
 
@@ -77,23 +80,24 @@ async fn immediate() {}
 
 #[partial]
 async fn cancel_io() -> Result<()> {
-    require(matches!(TcpListener::bind("invalid", 0), Err(Error::Os(22))))?;
-    let listener = TcpListener::bind("127.0.0.1", 0)?;
-    let port = listener.local_port()?;
+    require(matches!(tcp("invalid").await, Err(Error::InvalidInput)))?;
+    require(matches!(TcpListener::bind_with_backlog("127.0.0.1:0".parse()?, 0), Err(Error::InvalidInput)))?;
+    let listener = TcpListener::bind("127.0.0.1:0".parse()?)?;
+    let address = listener.local_addr()?;
     for _ in 0..96 {
-        let peer = TcpStream::connect("127.0.0.1", port).await?;
-        let result = select(listener.accept(), immediate()).await;
+        let peer = TcpStream::connect(address).await?;
+        let result = select_biased(listener.accept(), immediate()).await;
         require(matches!(result, Either::Right(())))?;
         drop(peer);
     }
-    let client = TcpStream::connect("127.0.0.1", port).await?;
+    let client = TcpStream::connect(address).await?;
     let conn = listener.accept().await?;
     let mut buf = [11u8; 32];
-    let pending = select(conn.read(&mut buf), immediate()).await;
+    let pending = select_biased(conn.read(&mut buf), immediate()).await;
     require(matches!(pending, Either::Right(())))?;
     client.write_all(b"late data").await?;
     require(buf == [11u8; 32])?;
-    client.shutdown().await?;
+    client.shutdown_write().await?;
     let mut data = [0u8; 9];
     conn.read_exact(&mut data).await?;
     require(&data == b"late data")
@@ -101,14 +105,14 @@ async fn cancel_io() -> Result<()> {
 
 #[partial]
 async fn published_read(size: usize) -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1", 0)?;
-    let peer = TcpStream::connect("127.0.0.1", listener.local_port()?).await?;
+    let listener = TcpListener::bind("127.0.0.1:0".parse()?)?;
+    let peer = TcpStream::connect(listener.local_addr()?).await?;
     let conn = listener.accept().await?;
     let mut buf = vec![41u8; size];
-    let race = select(sleep_ms(0), conn.read(&mut buf));
+    let race = select_biased(sleep(Duration::ZERO), conn.read(&mut buf));
     let (result, sent) = join(race, async move {
         peer.write_all(b"nanioXYZ").await?;
-        peer.shutdown().await
+        peer.shutdown_write().await
     }).await;
     sent?;
     let mut data = [0u8; 8];
@@ -131,32 +135,32 @@ async fn published_read(size: usize) -> Result<()> {
 #[partial]
 pub fn run() -> Result<()> {
     let rt = Runtime::new(1)?;
-    rt.block_on(files())??;
-    rt.block_on(cancel_io())??;
-    rt.block_on(tcp("127.0.0.1"))??;
-    rt.block_on(tcp("::1"))??;
-    let narrow = Runtime::with_depth(2, 2)?;
+    rt.run(files())?;
+    rt.run(cancel_io())?;
+    rt.run(tcp("127.0.0.1:0"))?;
+    rt.run(tcp("[::1]:0"))?;
+    let narrow = Runtime::builder(2).ring_depth(2).build()?;
     for size in [1usize, 4096, 8192, 16383, 16384, 65536] {
-        narrow.spawn(published_read(size))?.join()??;
+        narrow.spawn(published_read(size))?.blocking_join().flatten()?;
     }
-    narrow.spawn(staged_cancel())?.join()??;
-    narrow.spawn(cancel_files())?.join()??;
+    narrow.spawn(staged_cancel())?.blocking_join().flatten()?;
+    narrow.spawn(cancel_files())?.blocking_join().flatten()?;
     Ok(())
 }
 
 #[partial]
 async fn staged_cancel() -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1", 0)?;
-    let peer = TcpStream::connect("127.0.0.1", listener.local_port()?).await?;
+    let listener = TcpListener::bind("127.0.0.1:0".parse()?)?;
+    let peer = TcpStream::connect(listener.local_addr()?).await?;
     let conn = listener.accept().await?;
     let mut small = [0u8; 64];
     let mut large = vec![29u8; 65536];
     for i in 0..96u8 {
         if i & 1 == 0 {
-            let pending = select(conn.read(&mut large), immediate()).await;
+            let pending = select_biased(conn.read(&mut large), immediate()).await;
             require(matches!(pending, Either::Right(())))?;
         } else {
-            let pending = select(conn.read(&mut small), immediate()).await;
+            let pending = select_biased(conn.read(&mut small), immediate()).await;
             require(matches!(pending, Either::Right(())))?;
         }
         let block = [i; 64];
@@ -165,7 +169,7 @@ async fn staged_cancel() -> Result<()> {
         require(small == block)?;
     }
     require(large == vec![29u8; 65536])?;
-    peer.shutdown().await?;
+    peer.shutdown_write().await?;
     require(conn.read(&mut large).await? == 0)?;
     Ok(())
 }
@@ -175,7 +179,7 @@ async fn cancel_files() -> Result<()> {
     let path = "pending.bin";
     fs::write(path, b"ring").await?;
     for _ in 0..128 {
-        let result = select(fs::File::open(path), immediate()).await;
+        let result = select_biased(fs::File::open(path), immediate()).await;
         require(matches!(result, Either::Right(())))?;
         require(fs::read(path).await? == b"ring".to_vec())?;
     }

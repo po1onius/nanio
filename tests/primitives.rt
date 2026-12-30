@@ -1,17 +1,32 @@
 use crate::require;
-use nanio::{Either, Error, Result, Runtime, select, spawn, yield_now};
+use nanio::{Error, Result, Runtime};
+use nanio::task::{Either, select_biased, spawn, yield_now};
 use std::task::{Context, Poll};
-use nanio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, oneshot};
+use nanio::sync::{Mutex, Notify, RwLock, Semaphore, SendError, mpsc, oneshot};
 use nanio::time::{Duration, timeout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Drop)]
+struct Message(u32);
+
+#[partial]
+fn send_failure() -> Result<()> {
+    let (sender, receiver) = mpsc::channel(1)?;
+    drop(receiver);
+    let Err(failed) = sender.try_send(Message(42)) else { return Err(Error::InvalidData); };
+    require(std::error::Error::source(&failed).is_some())?;
+    require(format!("{failed}") == "资源已关闭")?;
+    require(format!("{failed:?}") == "SendError { error: Closed, .. }")?;
+    require(failed.value.0 == 42)
+}
 
 #[partial]
 async fn increment(lock: Arc<Mutex<u32>>) -> Result<()> {
     for _ in 0..32 {
         let mut counter = lock.lock().await?;
         let old = *counter;
-        yield_now().await?;
+        yield_now().await;
         *counter = old.saturating_add(1);
     }
     Ok(())
@@ -24,7 +39,7 @@ async fn exclusion() -> Result<()> {
     for _ in 0..16 {
         tasks.push(spawn(increment(lock.clone()))?);
     }
-    while let Some(task) = tasks.pop() { task.await??; }
+    while let Some(task) = tasks.pop() { task.await.flatten()?; }
     let guard = lock.lock().await?;
     require(*guard == 512)?;
     require(matches!(lock.try_lock(), Err(Error::WouldBlock)))?;
@@ -55,35 +70,46 @@ async fn waiting(note: Arc<Notify>) -> Result<()> {
 #[partial]
 async fn notices() -> Result<()> {
     let note = Arc::new(Notify::new());
+    let early = note.notified();
+    let another = note.notified();
+    note.notify_waiters();
+    let between = note.notified();
+    note.notify_waiters();
+    note.notify_one();
+    require(matches!(select_biased(early, async {}).await, Either::Left(Ok(()))))?;
+    require(matches!(select_biased(another, async {}).await, Either::Left(Ok(()))))?;
+    require(matches!(select_biased(between, async {}).await, Either::Left(Ok(()))))?;
+    require(matches!(select_biased(note.notified(), async {}).await, Either::Left(Ok(()))))?;
+    require(matches!(select_biased(note.notified(), async {}).await, Either::Right(())))?;
     note.notify_one();
     note.notify_one();
     note.notified().await?;
     require(matches!(timeout(Duration::from_millis(1), note.notified()).await, Err(Error::TimedOut)))?;
     let first = spawn(waiting(note.clone()))?;
     let second = spawn(waiting(note.clone()))?;
-    yield_now().await?;
+    yield_now().await;
     note.notify_waiters();
-    first.await??;
-    second.await??;
+    first.await.flatten()?;
+    second.await.flatten()?;
     let cancelled = spawn(waiting(note.clone()))?;
-    yield_now().await?;
+    yield_now().await;
     note.notify_one();
     require(cancelled.abort())?;
     require(matches!(cancelled.await, Err(Error::Cancelled)))?;
     note.notified().await?;
     let withdrawn = spawn(waiting(note.clone()))?;
     let successor = spawn(waiting(note.clone()))?;
-    yield_now().await?;
+    yield_now().await;
     note.notify_one();
     require(withdrawn.abort())?;
     require(matches!(withdrawn.await, Err(Error::Cancelled)))?;
-    successor.await??;
+    successor.await.flatten()?;
     let broadcast = spawn(waiting(note.clone()))?;
-    yield_now().await?;
+    yield_now().await;
     note.notify_waiters();
     require(broadcast.abort())?;
     require(matches!(broadcast.await, Err(Error::Cancelled)))?;
-    require(matches!(select(note.notified(), async {}).await, Either::Right(())))
+    require(matches!(select_biased(note.notified(), async {}).await, Either::Right(())))
 }
 
 #[partial]
@@ -99,7 +125,7 @@ async fn messages() -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<u32>(1)?;
     require(matches!(rx.try_recv(), Err(Error::WouldBlock)))?;
     tx.send(200).await?;
-    require(matches!(tx.try_send(201), Err((Error::WouldBlock, 201))))?;
+    require(matches!(tx.try_send(201), Err(SendError { error: Error::WouldBlock, value: 201 })))?;
     let full = timeout(Duration::from_millis(2), tx.send(300)).await;
     require(matches!(full, Err(Error::TimedOut)))?;
     require(rx.recv().await? == Some(200))?;
@@ -111,13 +137,13 @@ async fn messages() -> Result<()> {
         count = count.saturating_add(1);
         sum = sum.saturating_add(v);
     }
-    first.await??;
-    second.await??;
+    first.await.flatten()?;
+    second.await.flatten()?;
     require(count == 200 && sum == 19900)?;
     let (tx2, mut rx2) = mpsc::channel::<u32>(2)?;
     tx2.send(4).await?;
     rx2.close();
-    require(matches!(tx2.send(5).await, Err(Error::Closed)))?;
+    require(matches!(tx2.send(5).await, Err(SendError { error: Error::Closed, value: 5 })))?;
     require(rx2.recv().await? == Some(4))?;
     require(rx2.recv().await?.is_none())?;
     Ok(())
@@ -126,7 +152,7 @@ async fn messages() -> Result<()> {
 #[partial]
 async fn writer(lock: Arc<RwLock<u32>>) -> Result<()> {
     let mut guard = lock.write().await?;
-    yield_now().await?;
+    yield_now().await;
     *guard = guard.saturating_add(1);
     Ok(())
 }
@@ -139,15 +165,15 @@ async fn readers() -> Result<()> {
     require(*first == 4 && *second == 4)?;
     require(matches!(lock.try_write(), Err(Error::WouldBlock)))?;
     let job = spawn(writer(lock.clone()))?;
-    yield_now().await?;
+    yield_now().await;
     require(matches!(lock.try_read(), Err(Error::WouldBlock)))?;
     drop(first);
     drop(second);
-    job.await??;
+    job.await.flatten()?;
     let reader = lock.read().await?;
     require(*reader == 5)?;
     let cancelled = spawn(writer(lock.clone()))?;
-    yield_now().await?;
+    yield_now().await;
     require(cancelled.abort())?;
     require(matches!(cancelled.await, Err(Error::Cancelled)))?;
     require(*lock.try_read()? == 5)?;
@@ -159,7 +185,7 @@ async fn readers() -> Result<()> {
 
 #[partial]
 async fn blocked(tx: mpsc::Sender<u32>) -> Result<()> {
-    tx.send(3).await
+    tx.send(3).await.map_err(|e| e.error)
 }
 
 #[partial]
@@ -172,11 +198,11 @@ async fn disconnect() -> Result<()> {
     require(matches!(rx.await, Err(Error::Closed)))?;
     let (tx2, rx2) = oneshot::channel::<u8>();
     drop(rx2);
-    require(tx2.is_closed() && tx2.send(99) == Err(99))?;
+    require(tx2.is_closed() && tx2.send(99) == Err(SendError { error: Error::Closed, value: 99 }))?;
     let (producer, receiver) = mpsc::channel::<u32>(1)?;
     producer.send(1).await?;
     let wait = spawn(blocked(producer))?;
-    yield_now().await?;
+    yield_now().await;
     require(!wait.is_finished())?;
     drop(receiver);
     require(matches!(wait.await?, Err(Error::Closed)))?;
@@ -185,29 +211,107 @@ async fn disconnect() -> Result<()> {
 
 #[partial]
 pub fn run() -> Result<()> {
+    send_failure()?;
     let many = Runtime::new(4)?;
-    many.block_on(exclusion())??;
-    many.block_on(messages())??;
-    many.block_on(last_sender())??;
-    many.spawn(broadcasts())?.join()??;
+    many.run(exclusion())?;
+    many.run(messages())?;
+    many.run(concurrent_reservations())?;
+    many.run(last_sender())?;
+    many.spawn(broadcasts())?.blocking_join().flatten()?;
     let single = Runtime::new(1)?;
-    single.spawn(notices())?.join()??;
-    single.spawn(readers())?.join()??;
-    single.spawn(disconnect())?.join()??;
-    single.spawn(oneshot_cancellation())?.join()??;
-    single.spawn(permit_queue())?.join()??;
-    single.spawn(capacity_limits())?.join()??;
-    single.spawn(permit_wakes())?.join()??;
-    single.spawn(stable_values())?.join()??;
-    single.spawn(reservations())?.join()??;
-    single.spawn(lock_queue())?.join()??;
-    single.spawn(cooperation())?.join()??;
+    single.spawn(notices())?.blocking_join().flatten()?;
+    single.spawn(readers())?.blocking_join().flatten()?;
+    single.spawn(disconnect())?.blocking_join().flatten()?;
+    single.spawn(oneshot_cancellation())?.blocking_join().flatten()?;
+    single.spawn(permit_queue())?.blocking_join().flatten()?;
+    single.spawn(capacity_limits())?.blocking_join().flatten()?;
+    single.spawn(permit_wakes())?.blocking_join().flatten()?;
+    single.spawn(stable_values())?.blocking_join().flatten()?;
+    single.spawn(reservations())?.blocking_join().flatten()?;
+    single.spawn(reserved_send())?.blocking_join().flatten()?;
+    single.spawn(lock_queue())?.blocking_join().flatten()?;
+    single.spawn(cooperation())?.blocking_join().flatten()?;
     Ok(())
 }
 
 #[partial]
+async fn concurrent_reservations() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(3)?;
+    let mut producers = Vec::new();
+    for id in 0..8usize {
+        let sender = tx.clone();
+        producers.push(spawn(async move {
+            for seq in 0..64u32 {
+                if seq % 5 == 0 {
+                    let unused = sender.reserve().await?;
+                    yield_now().await;
+                    drop(unused);
+                }
+                if seq % 2 == 0 {
+                    let slot = sender.reserve().await?;
+                    yield_now().await;
+                    slot.send((id, seq))?;
+                } else {
+                    sender.send((id, seq)).await?;
+                }
+            }
+            Ok::<(), Error>(())
+        })?);
+    }
+    drop(tx);
+    let mut counts = [0u32; 8];
+    while let Some((id, seq)) = rx.recv().await? {
+        let count = counts.get_mut(id).ok_or(Error::InvalidData)?;
+        require(*count == seq)?;
+        *count = count.saturating_add(1);
+    }
+    for job in producers { job.await.flatten()?; }
+    require(counts == [64; 8])
+}
+
+#[partial]
+async fn reserved_send() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1)?;
+    let held = tx.try_reserve()?;
+    require(matches!(tx.try_reserve(), Err(Error::WouldBlock)))?;
+    let value = vec![19u8; 32];
+    let pending = timeout(Duration::from_millis(1), tx.reserve()).await;
+    require(matches!(pending, Err(Error::TimedOut)))?;
+    drop(pending);
+    let retry = tx.try_send(value);
+    let Err(SendError { error: Error::WouldBlock, value }) = retry else { return Err(Error::InvalidData); };
+    held.send(value)?;
+    require(rx.recv().await? == Some(vec![19u8; 32]))?;
+    let held = tx.reserve().await?;
+    let first = tx.clone();
+    let waiting = spawn(async move {
+        let permit = first.reserve().await?;
+        permit.send(vec![2]).map_err(|e| e.error)
+    })?;
+    let next = tx.clone();
+    let writing = spawn(async move { next.send(vec![3]).await.map_err(|e| e.error) })?;
+    yield_now().await;
+    drop(held);
+    require(matches!(tx.try_reserve(), Err(Error::WouldBlock)))?;
+    require(waiting.abort())?;
+    require(matches!(waiting.await, Err(Error::Cancelled)))?;
+    writing.await.flatten()?;
+    require(rx.recv().await? == Some(vec![3]))?;
+    let held = tx.try_reserve()?;
+    let last = tx.clone();
+    let pending = spawn(async move { last.send(vec![4]).await })?;
+    yield_now().await;
+    rx.close();
+    require(pending.await? == Err(SendError { error: Error::Closed, value: vec![4] }))?;
+    require(held.send(vec![5]) == Err(SendError { error: Error::Closed, value: vec![5] }))?;
+    require(tx.send(vec![6]).await == Err(SendError { error: Error::Closed, value: vec![6] }))?;
+    require(matches!(tx.reserve().await, Err(Error::Closed)))?;
+    require(rx.recv().await?.is_none())
+}
+
+#[partial]
 async fn send_one(tx: mpsc::Sender<u32>, number: u32) -> Result<()> {
-    tx.send(number).await
+    tx.send(number).await.map_err(|e| e.error)
 }
 
 #[partial]
@@ -219,14 +323,14 @@ async fn reservations() -> Result<()> {
         let first = spawn(send_one(tx.clone(), 1))?;
         let second = spawn(send_one(tx.clone(), 2))?;
         let third = spawn(send_one(tx.clone(), 3))?;
-        yield_now().await?;
+        yield_now().await;
         require(rx.try_recv()? == Some(7))?;
         require(rx.try_recv()? == Some(8))?;
-        require(matches!(tx.try_send(9), Err((Error::WouldBlock, 9))))?;
+        require(matches!(tx.try_send(9), Err(SendError { error: Error::WouldBlock, value: 9 })))?;
         require(first.abort())?;
         require(matches!(first.await, Err(Error::Cancelled)))?;
-        second.await??;
-        third.await??;
+        second.await.flatten()?;
+        third.await.flatten()?;
         require(rx.try_recv()? == Some(2))?;
         require(rx.try_recv()? == Some(3))?;
         require(matches!(rx.try_recv(), Err(Error::WouldBlock)))?;
@@ -235,7 +339,7 @@ async fn reservations() -> Result<()> {
     tx.send(8).await?;
     let assigned = spawn(send_one(tx.clone(), 1))?;
     let queued = spawn(send_one(tx.clone(), 2))?;
-    yield_now().await?;
+    yield_now().await;
     require(rx.try_recv()? == Some(7))?;
     rx.close();
     require(matches!(assigned.await?, Err(Error::Closed)))?;
@@ -259,15 +363,15 @@ async fn lock_queue() -> Result<()> {
     let second = spawn(set_value(lock.clone(), 2))?;
     let middle = spawn(set_value(lock.clone(), 3))?;
     let fourth = spawn(set_value(lock.clone(), 4))?;
-    yield_now().await?;
+    yield_now().await;
     require(middle.abort())?;
     require(matches!(middle.await, Err(Error::Cancelled)))?;
     drop(held);
     require(matches!(lock.try_lock(), Err(Error::WouldBlock)))?;
     require(first.abort())?;
     require(matches!(first.await, Err(Error::Cancelled)))?;
-    second.await??;
-    fourth.await??;
+    second.await.flatten()?;
+    fourth.await.flatten()?;
     require(*lock.try_lock()? == 24)?;
     Ok(())
 }
@@ -285,10 +389,10 @@ async fn always_ready(lock: Arc<Mutex<u32>>) -> Result<()> {
 async fn cooperation() -> Result<()> {
     let lock = Arc::new(Mutex::new(0u32));
     let busy = spawn(always_ready(lock.clone()))?;
-    yield_now().await?;
+    yield_now().await;
     let progress = *lock.lock().await?;
     require(progress > 0 && progress < 8192)?;
-    busy.await??;
+    busy.await.flatten()?;
     require(*lock.lock().await? == 8192)?;
     Ok(())
 }
@@ -300,7 +404,7 @@ async fn announce(count: Arc<AtomicUsize>) {
 
 #[partial]
 async fn attend(note: Arc<Notify>, ready: Arc<AtomicUsize>) -> Result<std::thread::ThreadId> {
-    let (notified, ()) = nanio::join(note.notified(), announce(ready)).await;
+    let (notified, ()) = nanio::task::join(note.notified(), announce(ready)).await;
     notified?;
     Ok(std::thread::current().id())
 }
@@ -314,12 +418,12 @@ async fn broadcasts() -> Result<()> {
         for _ in 0..512 {
             jobs.push(spawn(attend(note.clone(), count.clone()))?);
         }
-        while count.load(Ordering::Acquire) < 512 { yield_now().await?; }
+        while count.load(Ordering::Acquire) < 512 { yield_now().await; }
         note.notify_waiters();
         let mut first = None;
         let mut parallel = false;
         for job in jobs {
-            let thread = job.await??;
+            let thread = job.await.flatten()?;
             if let Some(previous) = first {
                 if thread != previous { parallel = true; }
             } else {
@@ -348,18 +452,18 @@ impl Future for Polls<'_> {
 #[partial]
 async fn oneshot_cancellation() -> Result<()> {
     let (sender, receiver) = oneshot::channel::<u8>();
-    require(matches!(select(receiver, async {}).await, Either::Right(())))?;
+    require(matches!(select_biased(receiver, async {}).await, Either::Right(())))?;
     require(sender.is_closed())?;
     drop(sender);
     let (tx, rx) = oneshot::channel();
     let next = spawn(async move {
-        yield_now().await?;
-        tx.send(7u8).map_err(|_| Error::Closed)
+        yield_now().await;
+        tx.send(7u8).map_err(|e| e.error)
     })?;
     let mut count = 0usize;
-    require(matches!(select(Polls(&mut count), rx).await, Either::Right(Ok(7))))?;
+    require(matches!(select_biased(Polls(&mut count), rx).await, Either::Right(Ok(7))))?;
     require(count == 2)?;
-    next.await??;
+    next.await.flatten()?;
     let (producer, mut consumer) = oneshot::channel::<u8>();
     require(consumer.try_recv() == Err(Error::WouldBlock))?;
     require(producer.send(9).is_ok())?;
@@ -370,7 +474,8 @@ async fn oneshot_cancellation() -> Result<()> {
 #[partial]
 async fn demand(gate: Arc<Semaphore>, count: usize) -> Result<()> {
     let _held = gate.acquire_many(count).await?;
-    yield_now().await
+    yield_now().await;
+    Ok(())
 }
 
 #[partial]
@@ -381,18 +486,18 @@ async fn permit_wakes() -> Result<()> {
     let waiting = gate.clone();
     let task = spawn(async move {
         let mut count = 0usize;
-        match select(Polls(&mut count), waiting.acquire_many(128)).await {
+        match select_biased(Polls(&mut count), waiting.acquire_many(128)).await {
             Either::Right(permit) => drop(permit?),
             Either::Left(()) => return Err(Error::InvalidData),
         }
         Ok(count)
     })?;
-    yield_now().await?;
+    yield_now().await;
     while let Some(permit) = held.pop() {
         drop(permit);
-        yield_now().await?;
+        yield_now().await;
     }
-    require(task.await?? == 2 && gate.available_permits() == 128)
+    require(task.await.flatten()? == 2 && gate.available_permits() == 128)
 }
 
 #[partial]
@@ -401,7 +506,7 @@ async fn permit_queue() -> Result<()> {
     let first = spawn(demand(gate.clone(), 3))?;
     let second = spawn(demand(gate.clone(), 1))?;
     let third = spawn(demand(gate.clone(), 2))?;
-    yield_now().await?;
+    yield_now().await;
     gate.add_permits(2)?;
     require(gate.available_permits() == 2)?;
     require(matches!(gate.try_acquire(), Err(Error::WouldBlock)))?;
@@ -409,20 +514,20 @@ async fn permit_queue() -> Result<()> {
     require(gate.available_permits() == 0)?;
     require(first.abort())?;
     require(matches!(first.await, Err(Error::Cancelled)))?;
-    second.await??;
-    third.await??;
+    second.await.flatten()?;
+    third.await.flatten()?;
     require(gate.available_permits() == 4)?;
     let held = gate.try_acquire_many(4)?;
     let large = spawn(demand(gate.clone(), 5))?;
     let small = spawn(demand(gate.clone(), 2))?;
-    yield_now().await?;
+    yield_now().await;
     drop(held);
     require(gate.available_permits() == 4 && large.abort())?;
     require(matches!(large.await, Err(Error::Cancelled)))?;
-    small.await??;
+    small.await.flatten()?;
     let all = gate.try_acquire_many(4)?;
     let waiting = spawn(demand(gate.clone(), 3))?;
-    yield_now().await?;
+    yield_now().await;
     drop(all);
     require(gate.available_permits() == 1)?;
     gate.close();
@@ -461,7 +566,7 @@ async fn capacity_limits() -> Result<()> {
     let all = spawn(demand(gate.clone(), usize::MAX))?;
     let middle = spawn(demand(gate.clone(), 3))?;
     let last = spawn(demand(gate.clone(), 1))?;
-    yield_now().await?;
+    yield_now().await;
     gate.add_permits(usize::MAX - 1)?;
     require(gate.available_permits() == usize::MAX - 1)?;
     require(matches!(gate.try_acquire(), Err(Error::WouldBlock)))?;
@@ -472,7 +577,7 @@ async fn capacity_limits() -> Result<()> {
     gate.add_permits(1)?;
     require(gate.available_permits() == 0 && all.abort())?;
     require(matches!(all.await, Err(Error::Cancelled)))?;
-    last.await??;
+    last.await.flatten()?;
     require(gate.available_permits() == usize::MAX)?;
     let lost = gate.try_acquire_many(17)?;
     std::mem::forget(lost);
@@ -509,7 +614,7 @@ async fn last_sender() -> Result<()> {
     let last = sender.clone();
     drop(sender);
     let dropper = spawn(async move {
-        let _ = yield_now().await;
+        yield_now().await;
         drop(last);
     })?;
     require(receiver.recv().await?.is_none())?;

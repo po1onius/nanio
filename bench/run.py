@@ -395,7 +395,7 @@ def metadata(server, client, cases, args):
         raise RuntimeError("测试程序尚未构建或源码已变更，请先运行 make bench-build")
     check_build(OUT, ("tokio", "tokio-ring", "client", "rattle/nanio", "rattle/nanio.axioms", "rattle/nanio.verdict"))
     if args.before:
-        check_build(OUT / "previous", ("nanio", "nanio.axioms", "nanio.verdict", "revision.txt"))
+        check_build(OUT / "previous", ("nanio", "nanio.axioms", "nanio.verdict", "revision.txt", "entry.txt"))
     cpuinfo = Path("/proc/cpuinfo").read_text()
     rust = (OUT / "rustc.txt").read_text().splitlines()
     gov = Path(f"/sys/devices/system/cpu/cpu{server[0]}/cpufreq/scaling_governor")
@@ -413,6 +413,7 @@ def metadata(server, client, cases, args):
         runner_sha256=digest_files(ROOT / "bench" / f for f in ("run.py", "report.py", "costs.py", "baseline.sh")),
         workload_sha256=workload_digest(),
         before_revision=(previous / "revision.txt").read_text().strip() if args.before else "",
+        before_entry=(previous / "entry.txt").read_text().strip() if args.before else "",
         started=stamp(), kernel=platform.release(), cpu=re.search(r"model name\s+: (.+)", cpuinfo)[1],
         governor=gov.read_text().strip() if gov.exists() else "unknown",
         server_cpus=server, client_cpus=client, cpu_siblings=core_groups(os.sched_getaffinity(0)),

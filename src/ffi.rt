@@ -53,9 +53,9 @@ unsafe extern "C" {
     #[never_panics]
     pub safe fn nio_close(fd: i32);
     #[never_panics]
-    pub safe fn nio_socket(ip: &[u8], port: u16, backlog: i32) -> i32;
+    pub safe fn nio_socket(address: &[u8], backlog: i32) -> i32;
     #[never_panics]
-    pub safe fn nio_port(fd: i32, peer: bool) -> i32;
+    pub safe fn nio_addr(fd: i32, peer: bool, address: &mut [u8]) -> i32;
     #[never_panics]
     pub safe fn nio_try_recv(fd: i32, data: &mut [u8]) -> i32;
     #[never_panics]

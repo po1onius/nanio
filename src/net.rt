@@ -1,6 +1,13 @@
 use crate::driver::{ACCEPT, CONNECT, Descriptor, Io, SHUTDOWN};
 use crate::{Error, Result, checked, ffi, io};
 use std::sync::Arc;
+pub use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+impl From<std::net::AddrParseError> for Error {
+    fn from(_: std::net::AddrParseError) -> Error {
+        Error::InvalidInput
+    }
+}
 
 #[partial]
 #[derive(Clone, Drop)]
@@ -14,28 +21,65 @@ pub struct TcpStream {
     fd: Arc<Descriptor>,
 }
 
+const INET: u16 = 2;
+const INET6: u16 = 10;
+
+fn encode(address: SocketAddr) -> [u8; 28] {
+    let mut raw = [0u8; 28];
+    raw[2..4].copy_from_slice(&address.port().to_be_bytes());
+    match address {
+        SocketAddr::V4(addr) => {
+            raw[..2].copy_from_slice(&INET.to_ne_bytes());
+            raw[4..8].copy_from_slice(&addr.ip().octets());
+        }
+        SocketAddr::V6(addr) => {
+            raw[..2].copy_from_slice(&INET6.to_ne_bytes());
+            raw[4..8].copy_from_slice(&addr.flowinfo().to_ne_bytes());
+            raw[8..24].copy_from_slice(&addr.ip().octets());
+            raw[24..].copy_from_slice(&addr.scope_id().to_ne_bytes());
+        }
+    }
+    raw
+}
+
+fn field<const N: usize>(bytes: &[u8], start: usize) -> Result<[u8; N]> {
+    Ok(*bytes.get(start..).and_then(|part| part.first_chunk::<N>()).ok_or(Error::InvalidData)?)
+}
+
 #[partial]
-fn port(fd: &Descriptor, peer: bool) -> Result<u16> {
-    let value = checked(ffi::nio_port(fd.0, peer))?;
-    u16::try_from(value).map_err(|_| Error::InvalidData)
+fn address(fd: &Descriptor, peer: bool) -> Result<SocketAddr> {
+    let mut raw = [0u8; 28];
+    checked(ffi::nio_addr(fd.0, peer, &mut raw))?;
+    let port = u16::from_be_bytes(field(&raw, 2)?);
+    match u16::from_ne_bytes(field(&raw, 0)?) {
+        INET => Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from_octets(field(&raw, 4)?), port))),
+        INET6 => {
+            let ip = Ipv6Addr::from_octets(field(&raw, 8)?);
+            let flow = u32::from_ne_bytes(field(&raw, 4)?);
+            let scope = u32::from_ne_bytes(field(&raw, 24)?);
+            Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, flow, scope)))
+        }
+        _ => Err(Error::InvalidData),
+    }
 }
 
 impl TcpListener {
     #[partial]
-    pub fn bind(ip: &str, port: u16) -> Result<TcpListener> {
-        Self::bind_with_backlog(ip, port, 128)
+    pub fn bind(address: SocketAddr) -> Result<TcpListener> {
+        Self::bind_with_backlog(address, 128)
     }
 
     #[partial]
-    pub fn bind_with_backlog(ip: &str, port: u16, backlog: i32) -> Result<TcpListener> {
+    pub fn bind_with_backlog(address: SocketAddr, backlog: i32) -> Result<TcpListener> {
         if backlog < 1 { return Err(Error::InvalidInput); }
-        let fd = checked(ffi::nio_socket(ip.as_bytes(), port, backlog))?;
+        let fd = checked(ffi::nio_socket(&encode(address), backlog))?;
+        ffi::nio_log("已绑定监听套接字".as_bytes(), address.port() as u64, fd);
         Ok(TcpListener { fd: Arc::new(Descriptor(fd)) })
     }
 
     #[partial]
-    pub fn local_port(&self) -> Result<u16> {
-        port(&self.fd, false)
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        address(&self.fd, false)
     }
 
     #[partial]
@@ -47,20 +91,21 @@ impl TcpListener {
 
 impl TcpStream {
     #[partial]
-    pub async fn connect(ip: &str, port: u16) -> Result<TcpStream> {
-        let fd = Arc::new(Descriptor(checked(ffi::nio_socket(ip.as_bytes(), port, 0))?));
-        Io::new(CONNECT, 0, port as u32, ip.as_bytes()).on(&fd).await?;
+    pub async fn connect(address: SocketAddr) -> Result<TcpStream> {
+        let raw = encode(address);
+        let fd = Arc::new(Descriptor(checked(ffi::nio_socket(&raw, 0))?));
+        Io::new(CONNECT, 0, 0, &raw).on(&fd).await?;
         Ok(TcpStream { fd })
     }
 
     #[partial]
-    pub fn local_port(&self) -> Result<u16> {
-        port(&self.fd, false)
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        address(&self.fd, false)
     }
 
     #[partial]
-    pub fn peer_port(&self) -> Result<u16> {
-        port(&self.fd, true)
+    pub fn peer_addr(&self) -> Result<SocketAddr> {
+        address(&self.fd, true)
     }
 
     #[partial]
@@ -96,7 +141,7 @@ impl TcpStream {
     }
 
     #[partial]
-    pub async fn shutdown(&self) -> Result<()> {
+    pub async fn shutdown_write(&self) -> Result<()> {
         Io::new(SHUTDOWN, 0, 1, &[]).on(&self.fd).await?;
         Ok(())
     }

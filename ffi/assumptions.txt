@@ -58,14 +58,14 @@ axiom nanio::ffi::nio_close, of the symbol `nio_close`
     pub safe fn nio_close(fd: i32);
 
 axiom nanio::ffi::nio_socket, of the symbol `nio_socket`
-    // Its type is `fn(core::slice::RefSlice<'0, u8>, u16, i32) -> i32`.
+    // Its type is `fn(core::slice::RefSlice<'0, u8>, i32) -> i32`.
     #[never_panics]
-    pub safe fn nio_socket(ip: &[u8], port: u16, backlog: i32) -> i32;
+    pub safe fn nio_socket(address: &[u8], backlog: i32) -> i32;
 
-axiom nanio::ffi::nio_port, of the symbol `nio_port`
-    // Its type is `fn(i32, bool) -> i32`.
+axiom nanio::ffi::nio_addr, of the symbol `nio_addr`
+    // Its type is `fn(i32, bool, core::slice::MutSlice<'0, u8>) -> i32`.
     #[never_panics]
-    pub safe fn nio_port(fd: i32, peer: bool) -> i32;
+    pub safe fn nio_addr(fd: i32, peer: bool, address: &mut [u8]) -> i32;
 
 axiom nanio::ffi::nio_try_recv, of the symbol `nio_try_recv`
     // Its type is `fn(i32, core::slice::MutSlice<'0, u8>) -> i32`.

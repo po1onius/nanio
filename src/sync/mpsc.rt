@@ -1,6 +1,6 @@
-use super::{Ticket, Waiters, Wake};
+use super::{SendError, SendResult, Ticket, Waiters, Wake};
 use super::waiters::Drained;
-use crate::{Error, Result, Signal, current};
+use crate::{Error, Result, Signal, ffi};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -126,6 +126,46 @@ impl<T: Drop> State<T> {
         if ticket.empty() { self.available() } else { self.writers.assigned(ticket).is_some() }
     }
 
+    fn hold(&mut self) -> Result<Ticket>
+        requires room { length self.old.values + self.old.reserved < self.old.capacity }
+        requires open { self.old.closed ≡ false }
+        ensures held {
+            (i : _) → result ≡ Ok i → (i ≢ specs.order.end)
+                × (self.new.reserved ≡ self.old.reserved + 1)
+                × (specs.waiters.award self.new.writers.line.slots i ≡ Some (Some 1))
+        }
+        ensures buffered { self.new.values ≡ self.old.values }
+    {
+        let ticket = self.writers.hold()?;
+        self.reserved += 1;
+        Ok(ticket)
+    }
+
+    #[partial]
+    fn poll_slot(&mut self, ticket: &mut Ticket) -> Poll<Result<()>>
+        ensures open { result ≡ Poll.Ready (Ok tt) → self.new.closed ≡ false }
+        ensures room {
+            result ≡ Poll.Ready (Ok tt) → ticket.new ≡ specs.order.end →
+            length self.new.values + self.new.reserved < self.new.capacity
+        }
+        ensures held {
+            result ≡ Poll.Ready (Ok tt) → ticket.new ≢ specs.order.end →
+            specs.waiters.award self.new.writers.line.slots ticket.new ≢ None
+        }
+        ensures buffered { self.new.values ≡ self.old.values }
+    {
+        if self.closed { return Poll::Ready(Err(Error::Closed)); }
+        if self.admitted(ticket) { return Poll::Ready(Ok(())); }
+        let signal = match Signal::current() {
+            Ok(signal) => signal,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        match self.writers.register(ticket, signal) {
+            Ok(()) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
     fn close(&mut self) -> (Drained, Wake)
         ensures reader { (result.1 ≡ self.old.reader) × (self.new.reader ≡ None) }
         ensures buffered { self.new.values ≡ self.old.values }
@@ -173,24 +213,45 @@ impl<T: Drop> State<T> {
 
 impl<T: Drop> Sender<T> {
     pub fn send(&self, value: T) -> Sending<'_, T>
-        ensures pending { (result.sender ≡ self) × (result.value ≡ Some value) × (result.ticket ≡ specs.order.end) }
+        ensures pending {
+            (result.slot.sender ≡ self) × (result.value ≡ Some value) × (result.slot.ticket ≡ specs.order.end)
+        }
     {
-        Sending { sender: self, value: Some(value), ticket: Ticket::new() }
+        Sending { slot: Slot::new(self), value: Some(value) }
     }
 
     #[partial]
-    pub fn try_send(&self, value: T) -> std::result::Result<(), (Error, T)>
-        ensures returned { (e : _) (item : T) → result ≡ Err (e, item) → item ≡ value }
+    pub fn try_send(&self, value: T) -> SendResult<T>
+        ensures returned { (e : _) → result ≡ Err e → e.value ≡ value }
     {
         let mut state = self.producers.state.lock();
-        if state.closed { return Err((Error::Closed, value)); }
-        if !state.available() {
-            return Err((Error::WouldBlock, value));
-        }
+        if state.closed { return Err(SendError { error: Error::Closed, value }); }
+        if !state.available() { return Err(SendError { error: Error::WouldBlock, value }); }
         let reader = state.push(&mut Ticket::new(), value);
         drop(state);
         reader.send();
         Ok(())
+    }
+
+    pub fn reserve(&self) -> Reserve<'_, T>
+        ensures pending {
+            (result.slot.sender ≡ self) × (result.slot.ticket ≡ specs.order.end) × (result.done ≡ false)
+        }
+    {
+        Reserve { slot: Slot::new(self), done: false }
+    }
+
+    #[partial]
+    pub fn try_reserve(&self) -> Result<Permit<'_, T>>
+        ensures source { (p : _) → result ≡ Ok p → p.slot.sender ≡ self }
+    {
+        let mut state = self.producers.state.lock();
+        if state.closed { return Err(Error::Closed); }
+        if !state.available() { return Err(Error::WouldBlock); }
+        let ticket = state.hold()?;
+        drop(state);
+        ffi::nio_log("通道已立即预留发送名额".as_bytes(), ticket.id(), 0);
+        Ok(Permit { slot: Slot { sender: self, ticket } })
     }
 
     #[partial]
@@ -199,59 +260,135 @@ impl<T: Drop> Sender<T> {
     }
 }
 
-pub struct Sending<'a, T: Drop> {
+struct Slot<'a, T: Drop> {
     sender: &'a Sender<T>,
-    value: Option<T>,
     ticket: Ticket,
 }
 
+impl<'a, T: Drop> Slot<'a, T> {
+    fn new(sender: &'a Sender<T>) -> Slot<'a, T>
+        ensures fresh { (result.sender ≡ sender) × (result.ticket ≡ specs.order.end) }
+    {
+        Slot { sender, ticket: Ticket::new() }
+    }
+}
+
+impl<T: Drop> Drop for Slot<'_, T> {
+    #[partial]
+    fn drop(&mut self) {
+        if !self.ticket.empty() {
+            let id = self.ticket.id();
+            let next = self.sender.producers.state.lock().cancel(&mut self.ticket);
+            next.send();
+            ffi::nio_log("已撤回通道等待或预留名额".as_bytes(), id, 0);
+        }
+    }
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct Sending<'a, T: Drop> {
+    slot: Slot<'a, T>,
+    value: Option<T>,
+}
+
 impl<T: Drop> Future for Sending<'_, T> {
-    type Output = Result<()>;
+    type Output = SendResult<T>;
 
     ghost reaches = {
         λ start now status. Lift (
-            (now.sender ≡ start.sender) × elim status [
-                Poll.Ready (Ok _) ↦ (start.value ≢ None) × (now.value ≡ None) × (now.ticket ≡ specs.order.end)
-                | _ ↦ now.value ≡ start.value
+            (now.slot.sender ≡ start.slot.sender) × elim status [
+                Poll.Pending ↦ (start.value ≢ None) × (now.value ≡ start.value)
+                | Poll.Ready (Ok _) ↦ (start.value ≢ None) × (now.value ≡ None) × (now.slot.ticket ≡ specs.order.end)
+                | Poll.Ready (Err e) ↦ (start.value ≡ Some e.value) × (now.value ≡ None)
             ])
     };
 
     #[partial]
-    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
-        if self.ticket.empty() && !crate::runtime::cooperate() { return Poll::Pending; }
-        if self.value.is_none() { return Poll::Ready(Err(Error::Consumed)); }
-        let mut state = self.sender.producers.state.lock();
-        if state.closed { return Poll::Ready(Err(Error::Closed)); }
-        if state.admitted(&self.ticket) {
-            let Some(value) = self.value.take() else { return Poll::Ready(Err(Error::Consumed)); };
-            let reader = state.push(&mut self.ticket, value);
-            drop(state);
-            reader.send();
-            return Poll::Ready(Ok(()));
-        }
-        let signal = match current() {
-            Ok(signal) => signal,
-            Err(error) => return Poll::Ready(Err(error)),
-        };
-        match state.writers.register(&mut self.ticket, signal) {
-            Ok(()) => Poll::Pending,
-            Err(error) => Poll::Ready(Err(error)),
-        }
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.value.is_none() { return Poll::Pending; }
+        if self.slot.ticket.empty() && !crate::runtime::cooperate() { return Poll::Pending; }
+        let mut state = self.slot.sender.producers.state.lock();
+        let Poll::Ready(result) = state.poll_slot(&mut self.slot.ticket) else { return Poll::Pending; };
+        let Some(value) = self.value.take() else { unreachable!(); };
+        if let Err(error) = result { return Poll::Ready(Err(SendError { error, value })); }
+        let reader = state.push(&mut self.slot.ticket, value);
+        drop(state);
+        reader.send();
+        Poll::Ready(Ok(()))
     }
 
     #[partial]
     fn finish(pin self) {}
 }
 
-impl<T: Drop> Drop for Sending<'_, T> {
+#[partial]
+#[derive(Drop)]
+pub struct Reserve<'a, T: Drop> {
+    slot: Slot<'a, T>,
+    done: bool,
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct Permit<'a, T: Drop> {
+    slot: Slot<'a, T>,
+    ghost held: { slot.ticket ≢ specs.order.end },
+}
+
+impl<'a, T: Drop> Future for Reserve<'a, T> {
+    type Output = Result<Permit<'a, T>>;
+
+    ghost reaches = {
+        λ start now status. Lift (
+            (now.slot.sender ≡ start.slot.sender)
+            × (status ≡ Poll.Pending → now.done ≡ start.done)
+            × ((p : _) → status ≡ Poll.Ready (Ok p) →
+                (p.slot.sender ≡ start.slot.sender) × (start.done ≡ false)
+                × (now.done ≡ true) × (now.slot.ticket ≡ specs.order.end)))
+    };
+
     #[partial]
-    fn drop(&mut self) {
-        if !self.ticket.empty() {
-            let mut state = self.sender.producers.state.lock();
-            let next = state.cancel(&mut self.ticket);
-            drop(state);
-            next.send();
-        }
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.done { return Poll::Ready(Err(Error::Consumed)); }
+        if self.slot.ticket.empty() && !crate::runtime::cooperate() { return Poll::Pending; }
+        let sender = self.slot.sender;
+        let mut state = sender.producers.state.lock();
+        let Poll::Ready(result) = state.poll_slot(&mut self.slot.ticket) else { return Poll::Pending; };
+        self.done = true;
+        if let Err(error) = result { return Poll::Ready(Err(error)); }
+        let ticket = if self.slot.ticket.empty() {
+            match state.hold() {
+                Ok(ticket) => ticket,
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        } else {
+            std::mem::replace(&mut self.slot.ticket, Ticket::new())
+        };
+        drop(state);
+        ffi::nio_log("通道已预留发送名额".as_bytes(), ticket.id(), 0);
+        Poll::Ready(Ok(Permit { slot: Slot { sender, ticket } }))
+    }
+
+    #[partial]
+    fn finish(pin self) {}
+}
+
+impl<T: Drop> Permit<'_, T> {
+    #[partial]
+    pub fn send(self, value: T) -> SendResult<T>
+        ensures returned { (e : _) → result ≡ Err e → e.value ≡ value }
+    {
+        let Permit { mut slot } = self;
+        let mut state = slot.sender.producers.state.lock();
+        if state.closed { return Err(SendError { error: Error::Closed, value }); }
+        if !state.admitted(&slot.ticket) { return Err(SendError { error: Error::InvalidData, value }); }
+        let id = slot.ticket.id();
+        let reader = state.push(&mut slot.ticket, value);
+        drop(state);
+        ffi::nio_log("已使用预留名额发送消息".as_bytes(), id, 0);
+        reader.send();
+        Ok(())
     }
 }
 
@@ -288,7 +425,7 @@ impl<T: Drop> Receiver<T> {
             state.reader = None;
             return Poll::Ready(Ok(None));
         }
-        match current() {
+        match Signal::current() {
             Ok(signal) => {
                 state.reader = Some(signal);
                 Poll::Pending

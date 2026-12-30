@@ -1,6 +1,6 @@
 use super::{Ticket, Waiters, Wake};
 use super::ledger::{Exclusive, Share};
-use crate::{Error, Result, current};
+use crate::{Error, Result, Signal};
 use std::cell::HasKey;
 use std::ops::{Deref, DerefMut};
 use std::sync::KeyedMutex;
@@ -146,7 +146,7 @@ impl<'a, T: Drop> Future for Locking<'a, T> {
                 let lease = Lease { value: Some(value), owner };
                 return Poll::Ready(Ok(MutexGuard { lease }));
             }
-            let signal = match current() {
+            let signal = match Signal::current() {
                 Ok(signal) => signal,
                 Err(error) => return Poll::Ready(Err(error)),
             };

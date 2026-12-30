@@ -6,7 +6,7 @@
 
 [本轮报告](refactored/report.md) · [逐轮数据](refactored/rounds.csv) · [统计汇总](refactored/summary.csv) · [环境与工作量](refactored/environment.json) · [CPU 测量](refactored/cpu.csv) · [亲和性对照](refactored/affinity.csv)
 
-被测提交为 `7f56e32`，基线为 `efbf1e2`。两版 nanio 使用同一套 Rattle 负载，最终裁决的外部假设均与[审查清单](../ffi/assumptions.txt)逐字相同。基准同时运行 Tokio 1.55.0，文件读取另测其实验性 io_uring 版本。
+被测提交为 `7f56e32`，基线为 `efbf1e2`。两版 nanio 使用同一套 Rattle 负载，最终裁决的外部假设均与当时的审查清单逐字相同。当前版本已改用二进制套接字地址，保留[独立清单](../ffi/assumptions.txt)。基准同时运行 Tokio 1.55.0，文件读取另测其实验性 io_uring 版本。
 
 下表列出重构版相对基线的吞吐倍数。每格给出 24 轮配对比值的中位数和四分位区间，超过 1 表示重构版吞吐更高。主测试共 4,224 个进程样本。各实现的绝对数值、延迟和内存见完整报告。
 
@@ -70,6 +70,8 @@
 | `make bench-run` | 在源码、证明、程序等构建记录一致时重新测量，无须重新编译 |
 | `make bench-report BENCH_OUT=bench/refactored` | 按已存的逐轮数据重建 Markdown、CSV 汇总与 SVG |
 | `make bench-check` | 测试计量、顺序轮换、CPU 分配、损坏样本检测和报告复现 |
+
+当前版从 [main.rt](main.rt) 构建。对照脚本为尚未公开 `task` 模块的历史版本选择 [legacy.rt](legacy.rt)，并将入口文件名记入构建校验清单和环境记录。两套入口负责适配句柄、计时、让出和套接字调用，共用 [workload.rt](workload.rt) 和 [mixed.rt](mixed.rt)。所有 Rattle 文件都计入负载摘要。为保证取消定时器的工作量不变，当前入口使用先轮询左侧的 `select_biased`。
 
 对照原版需要本地仓库包含对应提交。可通过 `BENCH_REV` 指定兼容的其他版本。命令在临时目录中解开归档，保持当前分支和工作区不变。以下命令适合分别检查整个流程、重跑完整对照和选择部分负载。
 

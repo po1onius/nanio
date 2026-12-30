@@ -1,5 +1,5 @@
 use super::{Descriptor, Driver, Started};
-use crate::{Error, Result, Signal, checked, current, ffi};
+use crate::{Error, Result, Signal, checked, ffi};
 use crate::ffi::Operation::*;
 use std::marker::Model;
 use std::sync::Arc;
@@ -164,7 +164,7 @@ impl Future for Io<'_> {
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<i32>> {
         if matches!(self.registration, Registration::Complete) { return Poll::Ready(Err(Error::Consumed)); }
         if matches!(self.registration, Registration::Fresh) && !crate::runtime::cooperate() { return Poll::Pending; }
-        let result = match current() {
+        let result = match Signal::current() {
             Ok(signal) => match self.check(signal) {
                 Ok(None) => return Poll::Pending,
                 Ok(Some(code)) => Ok(code),

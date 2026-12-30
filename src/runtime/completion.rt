@@ -1,5 +1,5 @@
-use super::{Control, Signal, Work, cooperate, current};
-use crate::{Error, Result};
+use super::{Control, Signal, Work, cooperate};
+use crate::{Error, Result, ffi};
 use crate::output::Output;
 use crate::task::Active;
 use dispatch::Step;
@@ -21,6 +21,20 @@ impl Model for Interest {
     ghost Idle = { None };
     ghost Thread = { Some None };
     ghost Task = { λ s. Some (Some s) };
+}
+
+#[derive(Clone, Copy)]
+enum Wait {
+    Try,
+    Async,
+    Blocking,
+}
+
+impl Model for Wait {
+    ghost Value = { Option Bool };
+    ghost Try = { None };
+    ghost Async = { Some false };
+    ghost Blocking = { Some true };
 }
 
 pub trait Promise<level m, T>: Drop {
@@ -122,7 +136,7 @@ impl<T: Drop, P: Promise<T>> Completion<T, P> {
     }
 
     #[partial]
-    fn poll(&self, consumer: &mut Half, blocking: bool) -> Poll<Result<T>>
+    fn poll(&self, consumer: &mut Half, wait: Wait) -> Poll<Result<T>>
         requires reader { self.now.state.first.read.name ≡ consumer.old.name }
         ensures reader { consumer.new.name ≡ consumer.old.name }
         ensures waiting { result ≡ Poll.Pending → consumer.new ≡ consumer.old }
@@ -136,10 +150,11 @@ impl<T: Drop, P: Promise<T>> Completion<T, P> {
             ensures source { (slot.new.source ≡ slot.old.source) × (slot.new.written ≡ slot.old.written) }
             ensures reader { (slot.new.read.name ≡ slot.old.read.name) × (consumer.new.name ≡ consumer.old.name) }
             ensures waiting { result ≡ Poll.Pending → consumer.new ≡ consumer.old }
+            ensures untouched { wait ≡ None → result ≡ Poll.Pending → slot.new ≡ slot.old }
             ensures subscribed {
-                result ≡ Poll.Pending → elim slot.new.output [
-                    inl (Some None) ↦ blocking ≡ true
-                    | inl (Some (Some _)) ↦ blocking ≡ false
+                wait ≢ None → result ≡ Poll.Pending → elim slot.new.output [
+                    inl (Some None) ↦ wait ≡ Some true
+                    | inl (Some (Some _)) ↦ wait ≡ Some false
                     | _ ↦ ⊥
                 ]
             }
@@ -149,13 +164,13 @@ impl<T: Drop, P: Promise<T>> Completion<T, P> {
             ensures sound { (v : T) → result ≡ Poll.Ready (Ok v) → P-Promise.accepts slot.old.source v }
         {
             if slot.output.done() { return Poll::Ready(Self::receive(slot, consumer)); }
-            let waiter = if blocking {
-                Interest::Thread
-            } else {
-                match current() {
+            let waiter = match wait {
+                Wait::Try => return Poll::Pending,
+                Wait::Blocking => Interest::Thread,
+                Wait::Async => match Signal::current() {
                     Ok(signal) => Interest::Task(signal),
                     Err(error) => return Poll::Ready(Err(error)),
-                }
+                },
             };
             slot.output.subscribe(waiter);
             Poll::Pending
@@ -163,24 +178,37 @@ impl<T: Drop, P: Promise<T>> Completion<T, P> {
     }
 }
 
-#[derive(Drop)]
 #[keyed_by(Promise)]
-pub struct JoinHandle<T, P: Promise<T> = Plain> {
+pub struct JoinHandle<T: Drop, P: Promise<T> = Plain> {
     control: Arc<Control>,
-    completion: Arc<Completion<T, P>>,
+    completion: Option<Arc<Completion<T, P>>>,
+    submitted: Seen<Arc<Completion<T, P>>>,
     consumer: Half,
-    ghost reader: { consumer.name ≡ completion.state.first.read.name },
+    ghost reader: { consumer.name ≡ submitted.1.state.first.read.name },
+    ghost attached: { (slot : _) → completion ≡ Some slot → slot ≡ submitted.1 },
+}
+
+impl<T: Drop, P: Promise<T>> Drop for JoinHandle<T, P> {
+    #[partial]
+    fn drop(&mut self) {
+        if self.completion.is_some() && self.control.abort() {
+            ffi::nio_log("句柄释放，已请求取消任务".as_bytes(), self.control.id, 0);
+        }
+    }
 }
 
 pub type TrackedJoinHandle<F: Work> = JoinHandle<F::Output, Origin<F>>;
 
-impl<T, P: Promise<T>> JoinHandle<T, P> {
+impl<T: Drop, P: Promise<T>> JoinHandle<T, P> {
     pub(super) fn new(control: Arc<Control>, completion: Arc<Completion<T, P>>, consumer: Half) -> JoinHandle<T, P>
         requires reader { consumer.name ≡ completion.state.first.read.name }
         ensures consumer { result.consumer ≡ consumer }
-        ensures { (result.control ≡ control) × (result.completion ≡ completion) }
+        ensures attached {
+            (result.control ≡ control) × (result.completion ≡ Some completion) × (result.submitted.1 ≡ completion)
+        }
     {
-        JoinHandle { control, completion, consumer }
+        let submitted = Seen::of(&completion);
+        JoinHandle { control, completion: Some(completion), submitted, consumer }
     }
 
     pub fn id(&self) -> u64
@@ -197,23 +225,75 @@ impl<T, P: Promise<T>> JoinHandle<T, P> {
 
     #[partial]
     pub fn is_finished(&self) -> bool {
-        self.completion.state.with(|slot| slot.output.done())
+        match &self.completion {
+            None => true,
+            Some(completion) => completion.state.with(|slot| slot.output.done()),
+        }
     }
-}
 
-impl<T: Drop, P: Promise<T>> JoinHandle<T, P> {
     #[partial]
-    pub fn join(mut self) -> Result<T>
-        ensures fresh { (v : T) → result ≡ Ok v → specs.count self.consumer ≡ 0 }
-        ensures sound { (v : T) → result ≡ Ok v → P-Promise.accepts self.completion.state.first.source v }
+    pub fn detach(mut self) {
+        self.completion = None;
+        ffi::nio_log("任务已显式分离".as_bytes(), self.id(), 0);
+    }
+
+    #[partial]
+    fn receive(&mut self, wait: Wait) -> Poll<Result<T>>
+        ensures pending { result ≡ Poll.Pending → self.new ≡ self.old }
+        ensures once {
+            (v : T) → result ≡ Poll.Ready (Ok v) →
+            (specs.count self.old.consumer ≡ 0) × (specs.count self.new.consumer ≡ 1) × (self.new.completion ≡ None)
+        }
+        ensures sound { (v : T) → result ≡ Poll.Ready (Ok v) → P-Promise.accepts self.old.submitted.1.state.first.source v }
     {
-        if current().is_ok() { return Err(Error::WouldBlock); }
+        let Some(completion) = &self.completion else { return Poll::Ready(Err(Error::Consumed)); };
+        let result = completion.poll(&mut self.consumer, wait);
+        if matches!(&result, Poll::Ready(Ok(_) | Err(Error::Cancelled | Error::Consumed))) {
+            self.completion = None;
+        }
+        result
+    }
+
+    #[partial]
+    pub fn try_join(&mut self) -> Result<T>
+        ensures once {
+            (v : T) → result ≡ Ok v → (specs.count self.old.consumer ≡ 0) × (specs.count self.new.consumer ≡ 1)
+        }
+        ensures sound { (v : T) → result ≡ Ok v → P-Promise.accepts self.old.submitted.1.state.first.source v }
+    {
+        match self.receive(Wait::Try) {
+            Poll::Ready(value) => value,
+            Poll::Pending => Err(Error::WouldBlock),
+        }
+    }
+
+    #[partial]
+    pub fn blocking_join(&mut self) -> Result<T>
+        ensures once {
+            (v : T) → result ≡ Ok v → (specs.count self.old.consumer ≡ 0) × (specs.count self.new.consumer ≡ 1)
+        }
+        ensures sound { (v : T) → result ≡ Ok v → P-Promise.accepts self.old.submitted.1.state.first.source v }
+    {
+        if Signal::current().is_ok() { return Err(Error::BlockingInRuntime); }
+        let completion = self.completion.as_ref().ok_or(Error::Consumed)?.clone();
         loop {
-            let listener = self.completion.changed.listen();
-            match self.completion.poll(&mut self.consumer, true) {
+            let listener = completion.changed.listen();
+            match self.receive(Wait::Blocking) {
                 Poll::Ready(value) => return value,
                 Poll::Pending => listener.wait(),
             }
+        }
+    }
+
+    #[partial]
+    pub async fn abort_and_wait(&mut self) -> Result<Option<T>>
+        ensures sound { (v : T) → result ≡ Ok (Some v) → P-Promise.accepts self.old.submitted.1.state.first.source v }
+    {
+        self.abort();
+        match self.await {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Cancelled) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }
@@ -224,15 +304,16 @@ impl<T: Drop, P: Promise<T>> Future for JoinHandle<T, P> {
     ghost reaches = {
         λ start now state. (state ≡ Poll.Pending → start ≡ now)
             × specs.Received (specs.count start.consumer) (specs.count now.consumer) state
-            × specs.Answer (P-Promise.accepts start.completion.state.first.source) state
+            × specs.Answer (P-Promise.accepts start.submitted.1.state.first.source) state
     };
 
     #[partial]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<T>> {
         if !cooperate() { return Poll::Pending; }
-        self.completion.poll(&mut self.consumer, false)
+        self.receive(Wait::Async)
     }
 
+    #[partial]
     fn finish(pin self) {}
 }
 

@@ -2,12 +2,14 @@
 #![never_panics]
 #![targets("x86_64-linux")]
 
-use nanio::{Runtime, Result, yield_now};
+use nanio::{Result, Runtime};
+use nanio::time::{Duration, sleep};
+use nanio::task::{spawn, yield_now};
 
 #[partial]
 async fn work() -> Result<u8> {
-    yield_now().await?;
-    nanio::time::sleep_ms(10).await?;
+    yield_now().await;
+    sleep(Duration::from_millis(10)).await?;
     Ok(42)
 }
 
@@ -15,13 +17,13 @@ async fn work() -> Result<u8> {
 #[unconfined]
 fn main() -> u8 {
     let result = Runtime::new(2).and_then(|rt| {
-        rt.block_on(async {
-            let job = nanio::spawn(work())?;
+        rt.run(async {
+            let job = spawn(work())?;
             job.await?
         })
     });
     match result {
-        Ok(Ok(42)) => 0,
+        Ok(42) => 0,
         _ => {
             let _ = writeln!(std::io::stderr(), "调度验证失败 {result:?}");
             1

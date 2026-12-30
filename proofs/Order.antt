@@ -7,7 +7,7 @@ from Rattle.nanio.specs.Slots use changed, pushed
 from Rattle.nanio.specs.Waiters use fits, empty, live
 from Rattle.nanio.specs.Slots use overwrite, extend as extended
 from native.List use get_elem?-eq-none, get_elem?, length, lengths
-from Rattle.nanio.specs.Waiters use Queue, OrderedQueue, view, Same, Adds, Removes, Slot, wait, free, held, links, waiting
+from Rattle.nanio.specs.Waiters use Queue, OrderedQueue, view, Same, Removes, Slot, wait, free, held, links, waiting
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Bool use true, false
 from Prim.Native.Nat use ℕ, ◌+◌, zero, suc, ◌<◌, ◌≤◌
@@ -88,6 +88,19 @@ sync-waiters-impl-Waiters-new-invariant_of-result-2 k = record {
     counted = grind;
 }
 
+pub sync-waiters-impl-Waiters-hold-invariant_of-self-2 {𝓁} :
+    needs.sync-waiters-impl-Waiters-hold-invariant_of-self-2-goal {𝓁}
+sync-waiters-impl-Waiters-hold-invariant_of-self-2 k = record {
+    ordered = unchanged k.args.self.old.line k.borrow-line.new k.ranges.self-invariant.ordered (λ i. grind table);
+    reusable =
+      let q = k.args.self.old.line in
+      let r = k.borrow-line.new in
+      allocate (holes q) (holes r) q.free r.free (spare q) (spare r)
+          k.ranges.self-invariant.reusable (λ absent. grind counts) (λ j present. grind counts)
+          (λ i different. grind table);
+    counted = grind (counts);
+}
+
 pub sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty {𝓁} :
     needs.sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty-goal {𝓁}
 sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty k = record {
@@ -99,16 +112,13 @@ sync-waiters-impl-Waiters-register_with-invariant_of-self-then-not-empty k = rec
     counted = grind (counts);
 }
 
-adds {𝓁} : (k : needs.sync-waiters-impl-Waiters-register_with-known-30 {𝓁}) →
-    Adds k.args.self.old.line k.borrow-line.new k.args.ticket.new
-adds k =
-    let valid = ends k.args.self.old.line k.ranges.self-invariant.ordered in
-    (grind table, grind table, λ i. grind table, λ i live. grind table)
-
 pub sync-waiters-impl-Waiters-register_with-invariant_of-self-2 {𝓁} :
     needs.sync-waiters-impl-Waiters-register_with-invariant_of-self-2-goal {𝓁}
 sync-waiters-impl-Waiters-register_with-invariant_of-self-2 k = record {
-    ordered = appended (view k.args.self.old.line) (view k.borrow-line.new) k.args.ticket.new k.ranges.self-invariant.ordered (adds k);
+    ordered =
+      let valid = ends k.args.self.old.line k.ranges.self-invariant.ordered in
+      appended (view k.args.self.old.line) (view k.borrow-line.new) k.args.ticket.new k.ranges.self-invariant.ordered
+        (grind table, grind table, λ i. grind table, λ i live. grind table);
     reusable =
       let q = k.args.self.old.line in
       let r = k.borrow-line.new in
@@ -120,7 +130,9 @@ sync-waiters-impl-Waiters-register_with-invariant_of-self-2 k = record {
 
 pub sync-waiters-impl-Waiters-register_with-returns-clause-added {𝓁} :
     needs.sync-waiters-impl-Waiters-register_with-returns-clause-added-goal {𝓁}
-sync-waiters-impl-Waiters-register_with-returns-clause-added k _ _ _ = rw k.end-self (adds k.at-invariant_of-self-2)
+sync-waiters-impl-Waiters-register_with-returns-clause-added k _ _ _ =
+    let valid = ends k.args.self.old.line k.ranges.self-invariant.ordered in
+    (grind table, grind table, λ i. grind table, λ i live. grind table)
 
 deletes {𝓁} : (k : needs.sync-waiters-impl-Waiters-unregister-known-14 {𝓁}) →
     (view k.args.self.old.line k.args.ticket.old).active ≡ true →

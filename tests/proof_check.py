@@ -28,6 +28,24 @@ class Probe(Mutation):
     goal: str
 
 
+@dataclass(frozen=True)
+class InvalidCall(Mutation):
+    diagnostic: str
+
+
+INVALID_CALLS = (
+    InvalidCall("把时长用作截止时刻", "scheduling.rt",
+                "nanio::time::sleep_until(at)", "nanio::time::sleep_until(Duration::ZERO)",
+                "expected `Instant`, found `Duration`"),
+    InvalidCall("重复使用通道发送许可", "contracts.rt",
+                "slot.send(42)?;", "slot.send(42)?; slot.send(17)?;",
+                "this value may have been moved"),
+    InvalidCall("任务分离后继续等待", "ownership.rt",
+                "drop(parent);", "parent.detach(); let _ = parent.await;",
+                "this value may have been moved"),
+)
+
+
 LINEAR = (
     Mutation("关闭时遗忘未完成任务", "runtime.rt",
              "prev.cancel();", "let lost_task = prev;"),
@@ -42,8 +60,14 @@ LINEAR = (
     Mutation("丢弃完成处理动作", "driver/registry.rt",
              "match self.requests.complete(id, value) {",
              "let lost_arrival = self.requests.complete(id, value);\n        match Arrival::Stale {"),
-    Mutation("发送消息后忘记通知接收端", "sync/mpsc.rt",
-             "reader.send();\n        Ok(())", "let lost_reader = reader;\n        Ok(())"),
+    Mutation("立即发送后忘记通知接收端", "sync/mpsc.rt",
+             "reader.send();\n        Ok(())\n    }\n\n    pub fn reserve",
+             "let lost_reader = reader;\n        Ok(())\n    }\n\n    pub fn reserve"),
+    Mutation("预留发送后忘记通知接收端", "sync/mpsc.rt",
+             "reader.send();\n        Ok(())\n    }\n}\n\nimpl<T: Drop> Receiver",
+             "let lost_permit = reader;\n        Ok(())\n    }\n}\n\nimpl<T: Drop> Receiver"),
+    Mutation("异步发送后忘记通知接收端", "sync/mpsc.rt",
+             "reader.send();\n        Poll::Ready(Ok(()))", "let lost_async = reader;\n        Poll::Ready(Ok(()))"),
     Mutation("释放许可后丢弃唤醒责任", "sync/semaphore.rt",
              "self.count = 0;\n        wakes.send();",
              "let lost_wakes = wakes;\n        self.count = 0;"),
@@ -54,6 +78,15 @@ LINEAR = (
 
 
 LIBRARY = (
+    Probe("预留一个发送名额却登记两个", "sync/waiters.rt",
+          "let node = Node::Assigned(Grant::One(1));", "let node = Node::Assigned(Grant::One(2));",
+          "sync-waiters-impl-Waiters-hold", "returns-clause-received"),
+    Probe("新建句柄即分离任务", "runtime/completion.rt",
+          "completion: Some(completion), submitted, consumer", "completion: None, submitted, consumer",
+          "runtime-completion-impl-JoinHandle-T-P-new", "returns-clause-attached"),
+    Probe("颠倒固定选择优先级", "task.rt",
+          "Select { right_first: false,", "Select { right_first: true,",
+          "task-select_biased", "returns-clause-priority"),
     Probe("丢弃提前完成的输出", "task.rt",
           "self.output = Some(value);", "self.output = None;",
           "task-impl-Stored-F-put", "returns-clause-saved"),
@@ -175,6 +208,21 @@ LIBRARY = (
 )
 
 CALLERS = (
+    Probe("发送失败时取回了另一条消息", "contracts.rt",
+          "e.value ≡ item", "e.value ≡ item + 1",
+          "contracts-returned", "returns"),
+    Probe("把截止时间间隔读成零", "contracts.rt",
+          "nanos d ≡ nanos period", "nanos d ≡ 0",
+          "contracts-elapsed", "returns-clause-precise"),
+    Probe("合并错误后篡改根任务返回值", "contracts.rt",
+          "result ≡ Ok v → v ≡ input", "result ≡ Ok v → v ≡ input + 1",
+          "contracts-checked_run", "returns-clause-output"),
+    Probe("非阻塞领取后再次阻塞领取", "contracts.rt",
+          "ensures unique { result.0 ≡ true → result.1 ≢ true }", "ensures unique { result.0 ≡ true → result.1 ≡ true }",
+          "contracts-try_then_block", "returns-clause-unique"),
+    Probe("轮换优先级时落选分支也已写入", "contracts.rt",
+          "(x.new ≡ x.old) × (y.new ≡ 4)", "(x.new ≡ 9) × (y.new ≡ 4)",
+          "contracts-alternating", "returns-clause-writes"),
     Probe("成功构造后报告相邻线程数", "contracts.rt",
           "(n ≡ workers) × (0 < n)", "(n ≡ workers + 1) × (0 < n)",
           "contracts-configured", "returns-clause-width"),
@@ -182,7 +230,7 @@ CALLERS = (
           "(part.count ≡ count)", "(part.count ≡ 0)",
           "contracts-permit", "returns"),
     Probe("同一个单次通道重复领取", "contracts.rt",
-          "result.0 ≡ true → result.1 ≢ true", "result.0 ≡ true → result.1 ≡ true",
+          "ensures single { result.0 ≡ true → result.1 ≢ true }", "ensures single { result.0 ≡ true → result.1 ≡ true }",
           "contracts-try_twice", "returns-clause-single"),
     Probe("把只读守卫的值当成固定值", "contracts.rt",
           "result ≡ guard.now", "result ≡ 0",
@@ -214,11 +262,43 @@ CALLERS = (
 )
 
 
+WAKE = (
+    Probe("把标准唤醒任务投递给原生线程", "standard.rt",
+          "let external = compat::spawn(Twice(false))?", "let external = spawn(Twice(false))?",
+          "nested", "spawn-external-requires-clause-ready"),
+    Probe("用空操作唤醒器驱动标准根任务", "standard.rt",
+          "compat::block_on(&rt, Twice(false))?", "rt.block_on(Twice(false))?",
+          "run", "block_on-requires-clause-ready"),
+)
+
+
 STANDARD = (
     Probe("标准唤醒返回了错误输入", "standard.rt",
           "result ≡ Ok v → v ≡ value", "result ≡ Ok v → v ≡ 0",
           "standard_result", "returns-clause-returned"),
 )
+
+
+def check_calls(project, out, flags):
+    command = ["rattle", "bodies", "--crate-name", "app"]
+    for i, flag in enumerate(flags):
+        if flag in ("--interface", "--codegen-interface"):
+            command.extend(flags[i:i + 2])
+    command.extend(["--interface", out / "nanio.rti", "--codegen-interface", out / "nanio.rtc"])
+    for probe in INVALID_CALLS:
+        with tempfile.TemporaryDirectory(prefix="invalid-", dir=out) as temp:
+            root = Path(temp) / "tests"
+            shutil.copytree(project / "tests", root)
+            probe.apply(root)
+            path = root / probe.path
+            code = path.read_text()
+            line = code.count("\n", 0, code.index(probe.mutant)) + 1
+            result = subprocess.run([*command, "--output", root / "app.rtb", "--export-output", root / "app.rtg",
+                                     root / "main.rt"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+            errors = re.findall(r"^error: (.+)\n +--> (.+\.rt):([0-9]+):[0-9]+$", result.stdout, flags=re.M)
+            if result.returncode != 1 or errors != [(probe.diagnostic, str(path), str(line))]:
+                raise SystemExit(f"「{probe.name}」未在预期调用处被拒绝\n{result.stdout}")
+            print(f"已拒绝「{probe.name}」  {probe.path} 第 {line} 行")
 
 
 def failed_goals(diagnostic, proofs):
@@ -256,7 +336,7 @@ def check_linear(diagnostic, root, probes, log):
         print(f"已拒绝「{probe.name}」  {probe.path} 第 {line} 行")
 
 
-def check(project, out, flags, entry, probes, *, linear=False):
+def check(project, out, flags, entry, probes, *, linear=False, label=None):
     app = entry != "lib.rt"
     crate = "app" if app else "nanio"
     source = "tests" if app else "src"
@@ -273,7 +353,7 @@ def check(project, out, flags, entry, probes, *, linear=False):
     for folder, option in (("specs", "--spec"), ("proofs", "--antt")):
         for path in sorted((module / folder).glob("*.antt")):
             command += [option, f"{path.name}={path}"]
-    label = "linear" if linear else Path(entry).stem
+    label = label or ("linear" if linear else Path(entry).stem)
     log = out / f"rejected-{label}.log"
     with tempfile.TemporaryDirectory(prefix="probe-", dir=out) as temp:
         root = Path(temp) / source
@@ -302,8 +382,11 @@ def check(project, out, flags, entry, probes, *, linear=False):
 if __name__ == "__main__":
     project, out = map(Path, sys.argv[1:3])
     flags = sys.argv[3:]
+    check_calls(project, out, flags)
     check(project, out, flags, "lib.rt", LINEAR, linear=True)
     check(project, out, flags, "lib.rt", LIBRARY)
     check(project, out, flags, "main.rt", CALLERS)
+    check(project, out, flags, "standard.rt", WAKE, label="wake")
     check(project, out, flags, "standard.rt", STANDARD)
-    print(f"已核对 {len(LINEAR)} 个线性资源反例和 {len(LIBRARY) + len(CALLERS) + len(STANDARD)} 个证明反例")
+    count = len(LIBRARY) + len(CALLERS) + len(WAKE) + len(STANDARD)
+    print(f"已核对 {len(INVALID_CALLS)} 个调用反例、{len(LINEAR)} 个线性资源反例和 {count} 个证明反例")

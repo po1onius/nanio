@@ -1,14 +1,45 @@
 use crate::require;
 use std::task::{Context, Poll, Waker};
-use nanio::{Either, Error, Result, Runtime, join, select, yield_now};
-use nanio::time::{Duration, timeout};
-use nanio::sync::{Mutex, MutexGuard, Permit, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, oneshot};
+use nanio::{Error, Result, Runtime};
+use nanio::task::{Either, JoinHandle, join, select, select_biased, yield_now};
+use nanio::time::{Duration, Instant, timeout};
+use nanio::sync::{Mutex, MutexGuard, Permit, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, SendResult, mpsc, oneshot};
+
+ghost { from Rattle.nanio.specs use nanos };
+
+fn elapsed(at: Instant, period: Duration) -> Option<Duration>
+    ensures precise { (d : _) → result ≡ Some d → nanos d ≡ nanos period }
+{
+    Some(at.checked_add(period)?.duration_since(at))
+}
+
+#[partial]
+async fn success(input: u8) -> Result<u8>
+    ensures exact { result ≡ Ok input }
+{
+    yield_now().await;
+    Ok(input)
+}
+
+#[partial]
+fn checked_run(rt: &Runtime, input: u8) -> Result<u8>
+    ensures output { (v : _) → result ≡ Ok v → v ≡ input }
+{
+    rt.run(success(input))
+}
+
+#[partial]
+fn try_then_block(mut task: JoinHandle<u8>) -> (bool, bool)
+    ensures unique { result.0 ≡ true → result.1 ≢ true }
+{
+    (task.try_join().is_ok(), task.blocking_join().is_ok())
+}
 
 #[partial]
 async fn delayed(value: u8, pause: bool) -> u8
     ensures { result ≡ value }
 {
-    if pause { let _ = yield_now().await; }
+    if pause { yield_now().await; }
     value
 }
 
@@ -31,7 +62,7 @@ async fn assign(place: &mut u8, value: u8, pause: bool) -> u8
     ensures { (result ≡ value) × (place.new ≡ value) }
     canceled { place.new ≡ place.old }
 {
-    if pause { let _ = yield_now().await; }
+    if pause { yield_now().await; }
     *place = value;
     value
 }
@@ -48,7 +79,7 @@ fn race(rt: &Runtime, a: &mut u8, b: &mut u8, first: bool) -> Result<Either<u8, 
         ]
     }
 {
-    rt.block_on(select(assign(a, 31, first), assign(b, 72, false)))
+    rt.block_on(select_biased(assign(a, 31, first), assign(b, 72, false)))
 }
 
 #[partial]
@@ -65,7 +96,7 @@ fn interrupted(rt: &Runtime, a: &mut u8, b: &mut u8, left: bool, right: bool) ->
     }
 {
     let both = join(assign(a, 13, left), assign(b, 56, right));
-    rt.block_on(select(both, delayed(7, false)))
+    rt.block_on(select_biased(both, delayed(7, false)))
 }
 
 #[partial]
@@ -87,7 +118,7 @@ fn bounded(rt: &Runtime, place: &mut u8, duration: Duration) -> Result<Result<u8
 fn submitted(rt: &Runtime, value: u8) -> Result<u8>
     ensures output { (v : _) → result ≡ Ok v → v ≡ value }
 {
-    rt.spawn_tracked(delayed(value, true))?.join()
+    rt.spawn_tracked(delayed(value, true))?.blocking_join()
 }
 
 #[partial]
@@ -95,13 +126,13 @@ async fn children(owner: nanio::Handle, a: u8, b: u8) -> Result<(u8, u8)>
     ensures outputs { (values : _) → result ≡ Ok values → values ≡ (a, b) }
 {
     let left = owner.spawn_tracked(delayed(a, true))?;
-    let right = nanio::spawn_tracked(delayed(b, false))?;
+    let right = nanio::task::spawn_tracked(delayed(b, false))?;
     let (x, y) = join(left, right).await;
     Ok((x?, y?))
 }
 
 #[partial]
-fn read_twice(task: nanio::JoinHandle<u8>) -> (bool, bool)
+fn read_twice(task: JoinHandle<u8>) -> (bool, bool)
     ensures once { result.0 ≡ true → result.1 ≡ false }
 {
     let mut task = Box::pin(task);
@@ -112,10 +143,36 @@ fn read_twice(task: nanio::JoinHandle<u8>) -> (bool, bool)
 }
 
 #[partial]
+fn alternating(rt: &Runtime, x: &mut u8, y: &mut u8) -> Result<Either<u8, u8>>
+    ensures writes {
+        (side : _) → result ≡ Ok side → elim side [
+            inl a ↦ (a ≡ 9) × (x.new ≡ 9) × (y.new ≡ y.old)
+            | inr b ↦ (b ≡ 4) × (x.new ≡ x.old) × (y.new ≡ 4)
+        ]
+    }
+{
+    rt.block_on(select(assign(x, 9, false), assign(y, 4, false)))
+}
+
+#[partial]
 fn try_twice(mut receiver: oneshot::Receiver<u8>) -> (bool, bool)
     ensures single { result.0 ≡ true → result.1 ≢ true }
 {
     (receiver.try_recv().is_ok(), receiver.try_recv().is_ok())
+}
+
+#[partial]
+async fn returned(tx: &mpsc::Sender<u8>, item: u8) -> SendResult<u8>
+    ensures message { (e : _) → result ≡ Err e → e.value ≡ item }
+{
+    tx.send(item).await
+}
+
+#[partial]
+async fn reserved<'a>(tx: &'a mpsc::Sender<u8>) -> Result<mpsc::Permit<'a, u8>>
+    ensures source { (p : _) → result ≡ Ok p → p.slot.sender ≡ tx }
+{
+    tx.reserve().await
 }
 
 #[partial]
@@ -127,7 +184,7 @@ pub async fn file_race(file: &nanio::fs::File, bytes: &mut [u8]) -> Either<Resul
         ]
     }
 {
-    select(file.read_at(0, bytes), delayed(0, false)).await
+    select_biased(file.read_at(0, bytes), delayed(0, false)).await
 }
 
 fn update(guard: &mut MutexGuard<'_, u8>, value: u8) -> u8
@@ -165,7 +222,7 @@ fn configured(workers: usize, depth: u32) -> Result<usize>
         (n : _) → result ≡ Ok n → (n ≡ workers) × (0 < n) × (n ≤ 256) × (2 ≤ depth) × (depth ≤ 32768)
     }
 {
-    Ok(Runtime::with_depth(workers, depth)?.metrics().workers)
+    Ok(Runtime::builder(workers).ring_depth(depth).build()?.metrics().workers)
 }
 
 #[partial]
@@ -181,8 +238,27 @@ pub fn run() -> Result<()> {
     require(configured(2, 2)? == 2)?;
     require(configured(0, 2) == Err(Error::InvalidInput))?;
     let rt = Runtime::new(1)?;
+    require(checked_run(&rt, 46)? == 46)?;
+    let step = Duration::from_millis(31);
+    require(elapsed(Instant::now()?, step) == Some(step))?;
+    let ready = rt.spawn(delayed(29, false))?;
+    while !ready.is_finished() { std::thread::yield_now(); }
+    require(try_then_block(ready) == (true, false))?;
+    let mut x = 1u8;
+    let mut y = 2u8;
+    match alternating(&rt, &mut x, &mut y)? {
+        Either::Left(a) => require(a == 9 && (x, y) == (9, 2))?,
+        Either::Right(b) => require(b == 4 && (x, y) == (1, 4))?,
+    }
+    let (sender, mut receiver) = mpsc::channel(1)?;
+    let slot = rt.run(reserved(&sender))?;
+    slot.send(42)?;
+    require(receiver.try_recv()? == Some(42))?;
+    receiver.close();
+    let Err(failed) = rt.block_on(returned(&sender, 37))? else { return Err(Error::InvalidData); };
+    require(failed.error == Error::Closed && failed.value == 37)?;
     let gate = Semaphore::new(3);
-    let held = rt.block_on(permit(&gate, 2))??;
+    let held = rt.run(permit(&gate, 2))?;
     require(gate.available_permits() == 1)?;
     drop(held);
     require(gate.available_permits() == 3)?;
@@ -190,7 +266,7 @@ pub fn run() -> Result<()> {
     let task = rt.spawn(delayed(21, false))?;
     while !task.is_finished() { std::thread::yield_now(); }
     require(read_twice(task) == (true, false))?;
-    require(rt.block_on(children(rt.handle(), 17, 32))?? == (17, 32))?;
+    require(rt.run(children(rt.handle(), 17, 32))? == (17, 32))?;
     require(pair(&rt, 37, 5, true)? == (37, 5))?;
     require(pair(&rt, 3, 71, false)? == (3, 71))?;
     require(rt.block_on(nested(95, 21))? == (95, 21))?;
@@ -214,5 +290,5 @@ pub fn run() -> Result<()> {
     require((x, y) == (13, 56))?;
     let invalid = Duration::from_secs(u64::MAX);
     require(bounded(&rt, &mut a, invalid)? == Err(Error::InvalidInput) && a == 9)?;
-    require(bounded(&rt, &mut a, Duration::ZERO)?? == 19 && a == 19)
+    require(bounded(&rt, &mut a, Duration::ZERO).flatten()? == 19 && a == 19)
 }

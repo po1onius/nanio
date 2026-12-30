@@ -1,3 +1,5 @@
+pub use crate::runtime::{JoinHandle, Signal, TrackedJoinHandle, Yield, spawn, spawn_tracked, yield_now};
+use std::cell::Cell;
 use std::task::{Context, Poll};
 
 pub trait Work: Future + Drop where Self::Output: Drop {}
@@ -90,11 +92,22 @@ impl<L, R> std::marker::Model for Either<L, R> {
     ghost Right = { λ v. inr v };
 }
 
+std::thread_local! {
+    static RIGHT_FIRST: Cell<bool> = const { Cell::new(false) };
+}
+
+#[partial]
+fn next_priority() -> bool {
+    RIGHT_FIRST.try_with(|turn| turn.replace(!turn.get())).unwrap_or(false)
+}
+
 pub struct Select<A: Work, B: Work> {
+    right_first: bool,
     pin left: Active<A>,
     pin right: Active<B>,
 }
 
+#[partial]
 pub fn select<A: Work, B: Work>(left: A, right: B) -> Select<A, B>
     requires left_ready { specs.SafeAt A-Future A-Drop left left }
     requires right_ready { specs.SafeAt B-Future B-Drop right right }
@@ -103,10 +116,26 @@ pub fn select<A: Work, B: Work>(left: A, right: B) -> Select<A, B>
     ensures right_live { specs.Active B-Future B-Drop result.right }
     ensures left_pending { specs.Running A-Future result.left result.left }
     ensures right_pending { specs.Running B-Future result.right result.right }
+    panics_only_if { ⊥ }
+{
+    let mut race = select_biased(left, right);
+    race.right_first = next_priority();
+    race
+}
+
+pub fn select_biased<A: Work, B: Work>(left: A, right: B) -> Select<A, B>
+    requires left_ready { specs.SafeAt A-Future A-Drop left left }
+    requires right_ready { specs.SafeAt B-Future B-Drop right right }
+    ensures initialized { (result.left ≡ Some left) × (result.right ≡ Some right) }
+    ensures left_live { specs.Active A-Future A-Drop result.left }
+    ensures right_live { specs.Active B-Future B-Drop result.right }
+    ensures left_pending { specs.Running A-Future result.left result.left }
+    ensures right_pending { specs.Running B-Future result.right result.right }
+    ensures priority { result.right_first ≡ false }
     total_if { ⊤ }
     panics_only_if { ⊥ }
 {
-    Select { left: Active::new(left), right: Active::new(right) }
+    Select { right_first: false, left: Active::new(left), right: Active::new(right) }
 }
 
 impl<A: Work, B: Work> Drop for Select<A, B> {
@@ -138,13 +167,24 @@ impl<A: Work, B: Work> Future for Select<A, B> {
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output>
         panics_only_if { (specs.Active A-Future A-Drop self.old.left × specs.Active B-Future B-Drop self.old.right) → ⊥ }
     {
-        if let Poll::Ready(value) = self.left.poll(cx) {
-            self.right.cancel();
-            return Poll::Ready(Either::Left(value));
+        if !self.right_first {
+            if let Poll::Ready(value) = self.left.poll(cx) {
+                self.right.cancel();
+                return Poll::Ready(Either::Left(value));
+            }
+            if let Poll::Ready(value) = self.right.poll(cx) {
+                self.left.cancel();
+                return Poll::Ready(Either::Right(value));
+            }
+            return Poll::Pending;
         }
         if let Poll::Ready(value) = self.right.poll(cx) {
             self.left.cancel();
             return Poll::Ready(Either::Right(value));
+        }
+        if let Poll::Ready(value) = self.left.poll(cx) {
+            self.right.cancel();
+            return Poll::Ready(Either::Left(value));
         }
         Poll::Pending
     }

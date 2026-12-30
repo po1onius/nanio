@@ -11,12 +11,11 @@ pub mod net;
 mod output;
 mod runtime;
 pub mod sync;
-mod task;
+pub mod task;
 pub mod time;
 
-pub use runtime::{Handle, JoinHandle, Metrics, Runtime, Signal, TrackedJoinHandle, Yield,
-    current, spawn, spawn_std, spawn_tracked, yield_now};
-pub use task::{Either, Join, Select, Work, join, select};
+pub use runtime::{Builder, Handle, Metrics, Runtime, compat};
+use runtime::Signal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -25,6 +24,7 @@ pub enum Error {
     InvalidData,
     OutsideRuntime,
     WouldBlock,
+    BlockingInRuntime,
     Closed,
     Cancelled,
     Consumed,
@@ -35,6 +35,8 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl std::error::Error for Error {}
 
 fn checked(code: i32) -> Result<i32>
     ensures success { (value : ℤ) → result ≡ Ok value → (value ≡ code) × (pos 0 ≤ℤ value) }
@@ -58,6 +60,7 @@ impl std::fmt::Display for Error {
             Error::InvalidInput => "参数无效",
             Error::InvalidData => "数据不符合预期",
             Error::OutsideRuntime => "当前线程没有活动的异步任务",
+            Error::BlockingInRuntime => "异步任务中不能阻塞等待",
             Error::WouldBlock => "当前操作需要等待",
             Error::Closed => "资源已关闭",
             Error::Cancelled => "任务已取消",

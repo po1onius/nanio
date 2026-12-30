@@ -3,16 +3,15 @@ mod context;
 mod control;
 mod parking;
 mod queue;
-mod standard;
+pub mod compat;
 
 use completion::{Completion, Delivery, Origin, Plain, Promise, Running};
 pub use completion::{JoinHandle, TrackedJoinHandle};
 pub(crate) use context::{Event, cooperate};
-use context::{Target, current_handle, enter, placement, replenish, set_driver};
-pub use context::{Signal, Yield, current, yield_now};
+use context::{Target, enter, placement, replenish, set_driver};
+pub use context::{Signal, Yield, yield_now};
 use control::{Control, MAX_WORKERS};
 use queue::{MOVE_LIMIT, Notice, Queue};
-pub use standard::spawn_std;
 
 use crate::{Error, Result, ffi};
 use crate::driver::Driver;
@@ -241,7 +240,7 @@ impl<D, P, W> std::marker::Model for Scheduler<D, P, W> {
     ghost Scheduler = { λ _ _ depth _ lanes _ _. record { depth = depth; workers = length lanes } };
 }
 
-type Core = Scheduler<Driver, standard::Pool, Worker>;
+type Core = Scheduler<Driver, compat::Pool, Worker>;
 
 #[inline]
 fn peer(index: usize, step: usize, workers: usize) -> usize
@@ -509,7 +508,7 @@ impl Handle {
         F::Output: Send + 'static,
         requires ready { specs.SafeAt F-Future F-Drop future future }
         requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
-        ensures origin { (handle : _) → result ≡ Ok handle → handle.completion.state.first.source ≡ future }
+        ensures origin { (handle : _) → result ≡ Ok handle → handle.submitted.1.state.first.source ≡ future }
         panics_only_if { ⊥ }
     {
         let source = Origin(Seen::of(&future));
@@ -526,7 +525,7 @@ impl Handle {
         requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
         requires safe { (call : _) (it : P) → P-Drop.drop-allows call it panic → ⊥ }
         requires sound { (v : _) → specs.Completed F-Future F-Drop future v → P-Promise.accepts source v }
-        ensures linked { (handle : _) → result ≡ Ok handle → handle.completion.state.first.source ≡ source }
+        ensures linked { (handle : _) → result ≡ Ok handle → handle.submitted.1.state.first.source ≡ source }
         panics_only_if { ⊥ }
     {
         let (completion, producer, consumer) = Completion::new(source);
@@ -545,7 +544,7 @@ where
     requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
     panics_only_if { ⊥ }
 {
-    current_handle()?.submit(future, Plain)
+    Handle::current()?.submit(future, Plain)
 }
 
 #[partial]
@@ -554,18 +553,60 @@ where
     F::Output: Send + 'static,
     requires ready { specs.SafeAt F-Future F-Drop future future }
     requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
-    ensures origin { (handle : _) → result ≡ Ok handle → handle.completion.state.first.source ≡ future }
+    ensures origin { (handle : _) → result ≡ Ok handle → handle.submitted.1.state.first.source ≡ future }
     panics_only_if { ⊥ }
 {
-    current_handle()?.spawn_tracked(future)
+    Handle::current()?.spawn_tracked(future)
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
     pub workers: usize,
+    pub compat_workers: usize,
     pub tasks: usize,
     pub ready: usize,
     pub pending_io: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Builder {
+    workers: usize,
+    depth: u32,
+    compat_workers: usize,
+}
+
+impl Builder {
+    pub fn ring_depth(mut self, depth: u32) -> Builder
+        ensures config {
+            (result.depth ≡ depth) × (result.workers ≡ self.workers) × (result.compat_workers ≡ self.compat_workers)
+        }
+    {
+        self.depth = depth;
+        self
+    }
+
+    pub fn compat_workers(mut self, limit: usize) -> Builder
+        ensures config {
+            (result.compat_workers ≡ limit) × (result.workers ≡ self.workers) × (result.depth ≡ self.depth)
+        }
+    {
+        self.compat_workers = limit;
+        self
+    }
+
+    #[partial]
+    pub fn build(self) -> Result<Runtime>
+        ensures configuration {
+            (rt : _) → result ≡ Ok rt →
+            (rt.core.workers ≡ self.workers) × (length rt.workers ≡ self.workers) × (rt.core.depth ≡ self.depth)
+        }
+        ensures bounds {
+            (rt : _) → result ≡ Ok rt → (0 < self.workers) × (self.workers ≤ 256) × (2 ≤ self.depth)
+                × (self.depth ≤ 32768) × (0 < self.compat_workers) × (self.compat_workers ≤ 256)
+        }
+    {
+        Runtime::start(self.workers, self.depth, self.compat_workers)
+    }
 }
 
 pub struct Runtime {
@@ -595,26 +636,35 @@ impl Runtime {
             (rt.core.workers ≡ workers) × (length rt.workers ≡ workers) × (rt.core.depth ≡ 256)
         }
     {
-        Self::with_depth(workers, 256)
+        Self::builder(workers).build()
+    }
+
+    pub fn builder(workers: usize) -> Builder
+        ensures config { (result.workers ≡ workers) × (result.depth ≡ 256) × (result.compat_workers ≡ workers) }
+    {
+        Builder { workers, depth: 256, compat_workers: workers }
     }
 
     #[partial]
-    pub fn with_depth(workers: usize, depth: u32) -> Result<Runtime>
+    fn start(workers: usize, depth: u32, compat_workers: usize) -> Result<Runtime>
         ensures configuration {
             (rt : _) → result ≡ Ok rt →
             (rt.core.workers ≡ workers) × (length rt.workers ≡ workers) × (rt.core.depth ≡ depth)
         }
         ensures bounds {
             (rt : _) → result ≡ Ok rt → (0 < workers) × (workers ≤ 256) × (2 ≤ depth) × (depth ≤ 32768)
+                × (0 < compat_workers) × (compat_workers ≤ 256)
         }
     {
-        if workers == 0 || workers > MAX_WORKERS || depth < 2 || depth > 32768 {
+        if workers == 0 || workers > MAX_WORKERS || compat_workers == 0 || compat_workers > MAX_WORKERS
+            || depth < 2 || depth > 32768 {
             return Err(Error::InvalidInput);
         }
+        ffi::nio_log("启动运行时，工作线程数与环深度".as_bytes(), workers as u64, depth as i32);
         let driver = Arc::new(Driver::new(depth, true)?);
         let lanes = Self::lanes(workers);
         let core = Arc::new(Core {
-            driver, depth, lanes, standard: standard::Pool::new(), collector: Mutex::new(None),
+            driver, depth, lanes, standard: compat::Pool::new(compat_workers), collector: Mutex::new(None),
             closed: AtomicBool::new(false), next: AtomicU64::new(1),
         });
         let mut runtime = Runtime { core, workers: Vec::new() };
@@ -633,7 +683,7 @@ impl Runtime {
     pub fn metrics(&self) -> Metrics
         ensures configured { result.workers ≡ self.now.core.workers }
     {
-        let (mut tasks, mut ready) = self.core.standard.counts();
+        let (compat_workers, mut tasks, mut ready) = self.core.standard.counts();
         let mut pending_io = self.core.driver.pending();
         for worker in &self.core.lanes {
             if let Some(driver) = worker.io() {
@@ -646,6 +696,7 @@ impl Runtime {
         }
         Metrics {
             workers: self.core.lanes.len(),
+            compat_workers,
             tasks,
             ready,
             pending_io,
@@ -673,7 +724,7 @@ impl Runtime {
         F::Output: Send + 'static,
         requires ready { specs.SafeAt F-Future F-Drop future future }
         requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
-        ensures origin { (handle : _) → result ≡ Ok handle → handle.completion.state.first.source ≡ future }
+        ensures origin { (handle : _) → result ≡ Ok handle → handle.submitted.1.state.first.source ≡ future }
         panics_only_if { ⊥ }
     {
         self.handle().spawn_tracked(future)
@@ -681,7 +732,7 @@ impl Runtime {
 
     #[partial]
     fn enter_root(&self) -> Result<Arc<Parker>> {
-        if current().is_ok() { return Err(Error::WouldBlock); }
+        if Signal::current().is_ok() { return Err(Error::BlockingInRuntime); }
         let id = self.core.next_id()?;
         let parker = Arc::new(Parker {
             id, handle: self.handle(),
@@ -689,6 +740,19 @@ impl Runtime {
         });
         enter(Some(Event(Target::Root(parker.clone()))), EXTERNAL);
         Ok(parker)
+    }
+
+    #[partial]
+    pub fn run<T: Drop, F: Work<Output = Result<T>>>(&self, future: F) -> Result<T>
+        requires ready { specs.SafeAt F-Future F-Drop future future }
+        ensures completed { (v : _) → result ≡ Ok v → specs.Completed F-Future F-Drop future (Ok v) }
+        ensures failed {
+            (e : _) → result ≡ Err e →
+            F-Drop.dropped future ⊎ specs.Completed F-Future F-Drop future (Err e)
+        }
+        panics_only_if { ⊥ }
+    {
+        self.block_on(future).flatten()
     }
 
     #[partial]
@@ -723,7 +787,7 @@ impl Drop for Runtime {
     #[partial]
     fn drop(&mut self) {
         self.core.stop();
-        if current().is_err() {
+        if Signal::current().is_err() {
             while let Some(worker) = self.workers.pop() { worker.join(); }
             self.core.standard.join();
             let collector = self.core.collector.lock().take();

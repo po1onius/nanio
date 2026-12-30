@@ -104,7 +104,7 @@ link_app() (
     fi
     local axioms=() symbol
     local trusted=(nio_log nio_ring nio_exit nio_wait nio_interrupt nio_peek nio_cancel nio_submit
-        nio_copy nio_release nio_close nio_socket nio_port nio_try_recv nio_try_send nio_nodelay nio_clock)
+        nio_copy nio_release nio_close nio_socket nio_addr nio_try_recv nio_try_send nio_nodelay nio_clock)
     for symbol in "${trusted[@]}"; do
         axioms+=(--axiom "nanio::ffi::$symbol")
     done

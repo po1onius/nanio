@@ -1,5 +1,5 @@
-use super::Wake;
-use crate::{Error, Result, Signal, current};
+use super::{SendError, SendResult, Wake};
+use crate::{Error, Result, Signal};
 use crate::output::Output;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -19,13 +19,13 @@ pub fn channel<T: Drop>() -> (Sender<T>, Receiver<T>) {
 
 impl<T: Drop> Sender<T> {
     #[partial]
-    pub fn send(mut self, value: T) -> std::result::Result<(), T>
-        ensures returned { (v : T) → result ≡ Err v → v ≡ value }
+    pub fn send(mut self, value: T) -> SendResult<T>
+        ensures returned { (e : _) → result ≡ Err e → e.value ≡ value }
     {
-        let Some(shared) = self.0.take() else { return Err(value); };
+        let Some(shared) = self.0.take() else { return Err(SendError { error: Error::Closed, value }); };
         let reader = {
             let mut state = shared.lock();
-            if state.done() { return Err(value); }
+            if state.done() { return Err(SendError { error: Error::Closed, value }); }
             state.publish(value)
         };
         Wake(reader).send();
@@ -65,7 +65,7 @@ impl<T: Drop> Receiver<T> {
             return Poll::Ready(result);
         }
         if !subscribe { return Poll::Pending; }
-        match current() {
+        match Signal::current() {
             Ok(signal) => {
                 state.subscribe(Some(signal));
                 Poll::Pending

@@ -1,5 +1,5 @@
 use super::{Completion, Control, Core, Delivery, EXTERNAL, Event, Handle, JoinHandle, Parker, Plain,
-    Runtime, Signal, Target, Work, current_handle, enter, replenish, set_driver};
+    Runtime, Signal, Target, Work, enter, replenish, set_driver};
 use crate::{Error, Result, ffi};
 use crate::task::Active;
 use std::cell::Seen;
@@ -26,15 +26,13 @@ impl Wake for Control {
     fn wake_by_ref(self: &Arc<Self>) { Control::wake(&self, false); }
 }
 
-impl Signal {
-    #[partial]
-    pub fn waker(&self) -> Waker
-        panics_only_if { ⊤ }
-    {
-        match &self.0 {
-            Target::Root(parker) => Waker::from(parker.clone()),
-            Target::Task(task) => Waker::from(task.clone()),
-        }
+#[partial]
+pub fn waker(signal: &Signal) -> Waker
+    panics_only_if { ⊤ }
+{
+    match &signal.0 {
+        Target::Root(parker) => Waker::from(parker.clone()),
+        Target::Task(task) => Waker::from(task.clone()),
     }
 }
 
@@ -97,13 +95,15 @@ struct State {
 #[partial]
 #[derive(Drop)]
 pub(super) struct Pool {
+    limit: usize,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Pool {
-    pub(super) fn new() -> Pool {
+    pub(super) fn new(limit: usize) -> Pool {
         Pool {
+            limit,
             state: Mutex::new(State {
                 jobs: Weak::new(), threads: Vec::new(), ready: VecDeque::new(), tasks: 0, closed: false,
             }),
@@ -126,7 +126,7 @@ impl Pool {
                 jobs
             }
         };
-        if state.threads.len() < core.lanes.len() && state.threads.len() <= state.tasks {
+        if state.threads.len() < pool.limit && state.threads.len() <= state.tasks {
             let owner = core.clone();
             let shared = Arc::downgrade(&jobs);
             let started = Arc::new(Barrier::new(2));
@@ -176,9 +176,9 @@ impl Pool {
     }
 
     #[partial]
-    pub(super) fn counts(&self) -> (usize, usize) {
+    pub(super) fn counts(&self) -> (usize, usize, usize) {
         let state = self.state.lock();
-        (state.tasks, state.ready.len())
+        (state.threads.len(), state.tasks, state.ready.len())
     }
 
     #[partial]
@@ -224,68 +224,54 @@ fn worker(core: Arc<Core>, jobs: Arc<Jobs>, index: usize)
     ffi::nio_log("标准唤醒线程退出".as_bytes(), index as u64, 0);
 }
 
-impl Handle {
-    #[partial]
-    pub fn spawn_std<F: Work + Send + 'static>(&self, future: F) -> Result<JoinHandle<F::Output>>
-    where
-        F::Output: Send + 'static,
-        requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
-        panics_only_if { ⊤ }
-    {
-        let core = self.core.upgrade().ok_or(Error::Closed)?;
-        let id = core.next_id()?;
-        let control = Control::standard(self.clone(), id);
-        let (completion, producer, consumer) = Completion::new(Plain);
-        let delivery = Delivery::<F>::new(completion.clone(), producer, Seen::of(&future));
-        let waker = Waker::from(control.clone());
-        let task = Task { control: control.clone(), waker, job: Box::pin(Running { future: Active::new(future), delivery }) };
-        Pool::submit(&core, task)?;
-        Ok(JoinHandle::new(control, completion, consumer))
-    }
-}
-
 #[partial]
-pub fn spawn_std<F: Work + Send + 'static>(future: F) -> Result<JoinHandle<F::Output>>
+pub fn spawn_on<F: Work + Send + 'static>(handle: &Handle, future: F) -> Result<JoinHandle<F::Output>>
 where
     F::Output: Send + 'static,
     requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
     panics_only_if { ⊤ }
 {
-    current_handle()?.spawn_std(future)
+    let core = handle.core.upgrade().ok_or(Error::Closed)?;
+    let id = core.next_id()?;
+    let control = Control::standard(handle.clone(), id);
+    let (completion, producer, consumer) = Completion::new(Plain);
+    let delivery = Delivery::<F>::new(completion.clone(), producer, Seen::of(&future));
+    let waker = Waker::from(control.clone());
+    let task = Task { control: control.clone(), waker, job: Box::pin(Running { future: Active::new(future), delivery }) };
+    Pool::submit(&core, task)?;
+    Ok(JoinHandle::new(control, completion, consumer))
 }
 
-impl Runtime {
-    #[partial]
-    pub fn spawn_std<F: Work + Send + 'static>(&self, future: F) -> Result<JoinHandle<F::Output>>
-    where
-        F::Output: Send + 'static,
-        requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
-        panics_only_if { ⊤ }
-    {
-        self.handle().spawn_std(future)
-    }
+#[partial]
+pub fn spawn<F: Work + Send + 'static>(future: F) -> Result<JoinHandle<F::Output>>
+where
+    F::Output: Send + 'static,
+    requires output { (call : _) (it : _) → F-Output-Drop.drop-allows call it panic → ⊥ }
+    panics_only_if { ⊤ }
+{
+    spawn_on(&Handle::current()?, future)
+}
 
-    #[partial]
-    pub fn block_on_std<F: Work>(&self, mut future: F) -> Result<F::Output>
-        ensures completed {
-            F-Future.reaches future future Poll.Pending →
-            (v : _) → result ≡ Ok v → specs.Completed F-Future F-Drop future v
-        }
-        ensures canceled { (e : _) → result ≡ Err e → F-Drop.dropped future }
-        panics_only_if { ⊤ }
-    {
-        let parker = self.enter_root()?;
-        let waker = Waker::from(parker.clone());
-        let mut cx = Context::from_waker(&waker);
-        loop {
-            match future.poll(&mut cx) {
-                Poll::Ready(value) => {
-                    enter(None, EXTERNAL);
-                    set_driver(Weak::new());
-                    return Ok(value);
-                }
-                Poll::Pending => if !replenish() { parker.wait(); },
+#[partial]
+pub fn block_on<F: Work>(runtime: &Runtime, mut future: F) -> Result<F::Output>
+    ensures completed {
+        F-Future.reaches future future Poll.Pending →
+        (v : _) → result ≡ Ok v → specs.Completed F-Future F-Drop future v
+    }
+    ensures canceled { (e : _) → result ≡ Err e → F-Drop.dropped future }
+    panics_only_if { ⊤ }
+{
+    let parker = runtime.enter_root()?;
+    let waker = Waker::from(parker.clone());
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match future.poll(&mut cx) {
+            Poll::Ready(value) => {
+                enter(None, EXTERNAL);
+                set_driver(Weak::new());
+                return Ok(value);
             }
+            Poll::Pending => if !replenish() { parker.wait(); },
         }
     }
 }

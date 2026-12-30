@@ -17,17 +17,17 @@ unsafe extern "C" {
 
 #[partial]
 fn run() -> Result<()> {
-    let rt = Runtime::with_depth(1, 2)?;
-    let listener = TcpListener::bind("127.0.0.1", 0)?;
+    let rt = Runtime::builder(1).ring_depth(2).build()?;
+    let listener = TcpListener::bind("127.0.0.1:0".parse()?)?;
     let socket = listener.clone();
-    let blocked = rt.spawn(async move { socket.accept().await })?;
+    let mut blocked = rt.spawn(async move { socket.accept().await })?;
     while test_waits() == 0 { thread::yield_now(); }
     let first = rt.spawn(async { 42u8 });
     let second = rt.spawn(async { 43u8 });
-    if test_resume() < 6 || first?.join()? != 42 || second?.join()? != 43 {
+    if test_resume() < 6 || first?.blocking_join()? != 42 || second?.blocking_join()? != 43 {
         return Err(Error::InvalidData);
     }
-    if !blocked.abort() || !matches!(blocked.join(), Err(Error::Cancelled)) {
+    if !blocked.abort() || !matches!(blocked.blocking_join(), Err(Error::Cancelled)) {
         return Err(Error::InvalidData);
     }
     while rt.metrics().pending_io != 0 { thread::yield_now(); }
@@ -39,8 +39,8 @@ fn run() -> Result<()> {
     }
     while rt.metrics().pending_io < pending.len() { thread::yield_now(); }
     rt.shutdown();
-    for task in pending {
-        if !matches!(task.join(), Err(Error::Cancelled)) { return Err(Error::InvalidData); }
+    for mut task in pending {
+        if !matches!(task.blocking_join(), Err(Error::Cancelled)) { return Err(Error::InvalidData); }
     }
     Ok(())
 }

@@ -1,5 +1,4 @@
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -228,27 +227,20 @@ int nio_cancel(uintptr_t handle, uint64_t id, uint64_t tag) {
     return publish(ring, &entry);
 }
 
-static int address_of(struct sockaddr_storage *addr, const uint8_t *ip, size_t len, uint32_t port) {
-    char text[INET6_ADDRSTRLEN];
-    if (!len || len >= sizeof(text) || memchr(ip, 0, len) || port > 65535) return -EINVAL;
-    memcpy(text, ip, len);
-    text[len] = 0;
-    struct sockaddr_in *v4 = (void *)addr;
-    if (inet_pton(AF_INET, text, &v4->sin_addr) == 1) {
-        v4->sin_family = AF_INET;
-        v4->sin_port = htons((uint16_t)port);
-        return sizeof(*v4);
-    }
-    struct sockaddr_in6 *v6 = (void *)addr;
-    if (inet_pton(AF_INET6, text, &v6->sin6_addr) != 1) return -EINVAL;
-    v6->sin6_family = AF_INET6;
-    v6->sin6_port = htons((uint16_t)port);
-    return sizeof(*v6);
+_Static_assert(sizeof(struct sockaddr_in) == 16 && sizeof(struct sockaddr_in6) == 28, "套接字地址布局不匹配");
+_Static_assert(AF_INET == 2 && AF_INET6 == 10, "地址族编号不匹配");
+
+static int address_of(struct sockaddr_storage *addr, const uint8_t *raw, size_t len) {
+    if (len != sizeof(struct sockaddr_in6)) return -EINVAL;
+    memcpy(addr, raw, len);
+    if (addr->ss_family == AF_INET) return sizeof(struct sockaddr_in);
+    if (addr->ss_family == AF_INET6) return sizeof(struct sockaddr_in6);
+    return -EAFNOSUPPORT;
 }
 
-int nio_socket(const uint8_t *ip, size_t len, uint16_t port, int32_t backlog) {
+int nio_socket(const uint8_t *raw, size_t len, int32_t backlog) {
     struct sockaddr_storage address = {0};
-    int n = address_of(&address, ip, len, port);
+    int n = address_of(&address, raw, len);
     if (n < 0) return n;
     int fd = socket(address.ss_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
     if (fd < 0) return -errno;
@@ -264,14 +256,17 @@ int nio_socket(const uint8_t *ip, size_t len, uint16_t port, int32_t backlog) {
     return fd;
 }
 
-int nio_port(int32_t fd, bool peer) {
-    struct sockaddr_storage address;
+int nio_addr(int32_t fd, bool peer, uint8_t *raw, size_t capacity) {
+    struct sockaddr_storage address = {0};
     socklen_t len = sizeof(address);
     int rc = peer ? getpeername(fd, (struct sockaddr *)&address, &len)
                   : getsockname(fd, (struct sockaddr *)&address, &len);
     if (rc < 0) return -errno;
-    if (address.ss_family == AF_INET6) return ntohs(((struct sockaddr_in6 *)&address)->sin6_port);
-    return ntohs(((struct sockaddr_in *)&address)->sin_port);
+    if (len > capacity || len > sizeof(address)) return -EOVERFLOW;
+    if ((address.ss_family != AF_INET || len != sizeof(struct sockaddr_in)) &&
+        (address.ss_family != AF_INET6 || len != sizeof(struct sockaddr_in6))) return -EAFNOSUPPORT;
+    memcpy(raw, &address, len);
+    return 0;
 }
 
 int nio_try_recv(int32_t fd, uint8_t *data, size_t len) {
@@ -351,7 +346,7 @@ static int prepare(struct io_uring_sqe *sqe, struct packet *p, const struct requ
         break;
     case CONNECT: {
         memset(&p->address, 0, sizeof(p->address));
-        int len = address_of(&p->address, p->data, p->size, flags);
+        int len = address_of(&p->address, p->data, p->size);
         if (len < 0) return len;
         io_uring_prep_connect(sqe, fd, (struct sockaddr *)&p->address, (socklen_t)len);
         break;

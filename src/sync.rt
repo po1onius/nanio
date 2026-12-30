@@ -12,8 +12,51 @@ pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub use notify::{Notified, Notify};
 pub use semaphore::{Acquire, Permit, Semaphore};
 
-use crate::Signal;
+use crate::{Error, Signal};
 use waiters::{Grant, Ticket, Waiters};
+
+#[derive(Drop, PartialEq, Eq)]
+pub struct SendError<T> {
+    pub error: Error,
+    pub value: T,
+}
+
+pub type SendResult<T> = std::result::Result<(), SendError<T>>;
+
+ghost { from Rattle.std.specs.Fmt use message };
+ghost { from Rattle.std.specs.Debug use Gives, stated, anything };
+
+impl<T> std::fmt::Display for SendError<T> {
+    ghost shows = { λ _. Some message };
+
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, out)
+    }
+}
+
+impl<T> std::fmt::Debug for SendError<T> {
+    ghost fmt_gives = { Gives anything };
+    ghost shows = { stated anything };
+
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "SendError {{ error: {:?}, .. }}", self.error)
+    }
+}
+
+impl<T> std::error::Error for SendError<T> {
+    fn source(&self) -> Option<&(dyn std::error::Error + Drop + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl<T: Drop> From<SendError<T>> for Error {
+    ghost from_gives = { λ failed result. result ≡ failed.error };
+
+    #[partial]
+    fn from(failed: SendError<T>) -> Error {
+        failed.error
+    }
+}
 
 struct Wake(Option<Signal>);
 

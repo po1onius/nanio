@@ -11,7 +11,7 @@
 async fn delayed(value: u8, pause: bool) -> u8
     ensures { result ≡ value }
 {
-    if pause { let _ = yield_now().await; }
+    if pause { yield_now().await; }
     value
 }
 
@@ -19,7 +19,7 @@ async fn delayed(value: u8, pause: bool) -> u8
 fn submitted(rt: &Runtime, value: u8) -> Result<u8>
     ensures output { (v : _) → result ≡ Ok v → v ≡ value }
 {
-    rt.spawn_tracked(delayed(value, true))?.join()
+    rt.spawn_tracked(delayed(value, true))?.blocking_join()
 }
 ```
 
@@ -27,14 +27,17 @@ fn submitted(rt: &Runtime, value: u8) -> Result<u8>
 
 | 入口 | 可用的结论 | 负责传递的模块 |
 | --- | --- | --- |
-| `Runtime::with_depth(n, d)` | 构造成功后有 n 个工作队列和 n 个线程句柄，`metrics().workers` 返回 n。工作线程数为 1 至 256，环深度为 2 至 32768 | [构造与指标](../src/runtime.rt) |
-| `block_on_std(f)` | 初态可轮询且正常返回成功时，可使用传入 Future 的完成契约。允许 panic 的条件保持不变 | [标准唤醒入口](../src/runtime/standard.rt)、[调用者](../tests/standard.rt) |
+| `Runtime::builder(n).ring_depth(d).build()` | 构造成功后有 n 个工作队列和 n 个线程句柄，`metrics().workers` 返回 n。工作线程数为 1 至 256，环深度为 2 至 32768 | [构造与指标](../src/runtime.rt) |
+| `compat::block_on(&rt, f)` | 初态可轮询且正常返回成功时，可使用传入 Future 的完成契约。允许 panic 的条件保持不变 | [标准唤醒入口](../src/runtime/compat.rt)、[调用者](../tests/standard.rt) |
+| `run(f)` | 合并同类错误后成功值仍来自原 Future。错误来自进入运行时前的失败或 Future 自己返回的错误 | [根任务](../src/runtime.rt)、[示例](../tests/contracts.rt) |
 | `block_on(f)` | 成功值来自传入的 Future，失败时该 Future 已析构 | [根任务](../src/runtime.rt)、[循环不变量](../proofs/Invariants.antt) |
 | `join(a, b)` | 输出按输入顺序对应两个分支，即使其中一方提前很多轮完成 | [原位分支](../src/task.rt)、[组合子证明](../proofs/Combinators.antt) |
-| `select(a, b)`、`timeout(d, f)` | 可使用完成分支的返回契约和被丢弃分支的取消契约 | [进度关系](../specs/Progress.antt)、[超时](../src/time.rt) |
-| `spawn(f)`、`spawn_std(f)` | 同一个句柄不能成功领取两次，签名保留普通 `JoinHandle<T>` | [完成槽](../src/runtime/completion.rt) |
+| `select`、`select_biased`、`timeout`、`timeout_at` | 可使用完成分支的返回契约和被丢弃分支的取消契约 | [进度关系](../specs/Progress.antt)、[超时](../src/time.rt) |
+| `task::spawn(f)`、`compat::spawn(f)` | 同一个句柄不能成功领取两次，签名保留普通 `JoinHandle<T>` | [完成槽](../src/runtime/completion.rt) |
 | `spawn_tracked(f)` | 在普通句柄的约束上，成功值还满足这次提交的 Future 的完成关系 | [提交](../src/runtime.rt)、[交付](../src/runtime/completion.rt) |
 | `MutexGuard`、读写锁守卫 | 解引用读到守卫持有的值，可写借用结束时把新值写回守卫 | [互斥锁](../src/sync/mutex.rt)、[读写锁](../src/sync/rwlock.rt) |
+| `mpsc::Sender` | 发送失败交还传入的值，异步预留成功时许可来自传入的发送端 | [有界通道](../src/sync/mpsc.rt)、[调用者](../tests/contracts.rt) |
+| `Instant` | 可表示范围内的加减得到精确时刻。加上时长后与起点相减得到原时长 | [时间接口](../src/time.rt)、[调用者](../tests/contracts.rt) |
 | `oneshot::Receiver` | `try_recv` 和轮询只允许一次成功领取 | [单次通道](../src/sync/oneshot.rt) |
 | `File::read_at` | 成功字节数不超过缓冲区长度，取消时缓冲区保持原值 | [分段读取](../src/io.rt)、[文件接口](../src/fs.rt) |
 | `Interval::tick` | 成功返回原截止时间并前进一个周期，失败和取消都保留原进度 | [周期定时器](../src/time.rt) |
@@ -61,18 +64,20 @@ fn submitted(rt: &Runtime, value: u8) -> Result<u8>
 
 任务完成槽用 `KeyedMutex` 固定来源、写端名和读端名。每个端点各有一对 `Half`，一半在锁内，另一半由发布端或领取端独占。锁内计数与结果槽的阶段相符。两半共同更新时需要名称相同且计数一致，因此不能重复发布或成功领取两次。原生任务先析构已完成的 Future，再发布结果。仍持有发布端的任务被丢弃时会发布取消。
 
+调用者用 `try_then_block` 证明非阻塞领取与阻塞领取不能同时成功，`read_twice` 验证重复轮询的同一性质。`JoinHandle` 持有控制块和可选的完成槽引用。构造时绑定完成槽，领取或分离时取走该引用，析构时仅对仍持有完成槽的句柄请求取消。`submitted` 通过 `Seen` 在逻辑中记录初始完成槽。槽位仍存在时必须与记录相符，领取后仍可用这份记录说明结果来源。该记录和领取端的 `Half` 在运行时都不占存储，当前目标平台的句柄共两个指针宽。取消请求能否在下一轮恢复任务、用户 Future 是否会及时让出等活性问题由[运行测试](../tests/ownership.rt)覆盖具体情形。
+
 普通 `spawn` 隐去具体 Future 类型。跟踪版通过 `Seen<F>` 保存初始模型，并要求每个成功值满足 `Completed`。这两条路径复用运行时代码。跟踪版句柄的类型包含 `F`，适合需要交付证明的调用者。标准 Waker 入口保留其允许 panic 的契约。
 
 ## 把共享状态拆成可验证的转换
 
-[等待队列](../src/sync/waiters.rt)把节点分成空闲、等待、已分配三种。逻辑视图分别记录有序链、空闲链、请求量和分配结果。双向链的顺序由带界的秩和首尾哨兵约束。移除中间节点时只允许变化相邻链接，其他槽的请求和分配不变。空闲链的 [Stack](../specs/Free.antt) 也用于任务等待表和请求登记表。
+[等待队列](../src/sync/waiters.rt)把节点分成空闲、等待、已分配三种。逻辑视图分别记录有序链、空闲链、请求量和分配结果。普通排队和直接预留共用槽位插入操作。它只会复用空闲链首或在表尾追加，并按新节点的等待、持有和许可数量更新计数。双向链的顺序由带界的秩和首尾哨兵约束。移除中间节点时只允许变化相邻链接，其他槽的请求和分配不变。空闲链的 [Stack](../specs/Free.antt) 也用于任务等待表和请求登记表。
 
 | 对象 | 锁内不变量或单步契约 | 取消或归还 |
 | --- | --- | --- |
 | [信号量](../src/sync/semaphore.rt) | 可用量 + 预留量 + 已签发量 = 总容量，预留量等于已分配槽的许可之和 | 撤销排队申请时退回预留并重新分配，遗忘的守卫仍计入已签发量 |
 | [互斥锁](../src/sync/mutex.rt)、[读写锁](../src/sync/rwlock.rt) | 有值时独占槽签发量为零，无值时恰为一 | 守卫只能向原来的空槽归还值。互斥锁只给队首预留，获选者取消后转交下一位 |
-| [有界通道](../src/sync/mpsc.rt) | 消息数 + 预留名额 ≤ 容量，预留名额等于已分配槽数。有等待者时没有可抢占的空位。消息从队尾加入，按队首取出 | 取消发送退还名额。所有发送端共享一个所有者，最后一个发送端释放时关闭写入 |
-| [通知](../src/sync/notify.rt) | 存有单次通知时无排队请求。广播返回的信号数等于原排队数 | 单次通知转交或存回，广播取消不补发 |
+| [有界通道](../src/sync/mpsc.rt) | 消息数 + 预留名额 ≤ 容量，预留名额等于已分配槽数。有等待者时没有可抢占的空位。立即预留直接分配已持有的票且保留等待次序。消息从队尾加入，按队首取出 | 取消等待或丢弃许可退还名额。所有发送端共享一个所有者，最后一个发送端释放时关闭写入 |
+| [通知](../src/sync/notify.rt) | 存有单次通知时无排队请求。广播返回的信号数等于原排队数。首次轮询前的广播代切换由运行测试检查 | 单次通知转交或存回，广播取消不补发 |
 
 [签发与归还](../src/sync/ledger.rt)建立在 Rattle 的 `Element` 上。[组合律证明](../proofs/Permits.antt)检查额度合并与拆分的代数要求。把凭据名和锁的键绑定，可以在放开锁、等待或转移守卫后重新证明返还量没有超过未结清的额度。分配循环以等待者数为递减量，退出时没有仍可满足的正数队首请求。
 
@@ -114,7 +119,7 @@ fn submitted(rt: &Runtime, value: u8) -> Result<u8>
 
 - 新增操作时先给出成功、失败、Pending 和取消各自适用的结论。纯转换尽量保留默认的终止性和无 panic 检查。需要等待、调度或调用外部服务的部分另设边界。
 - `specs/` 存放逻辑关系，`src/` 中的契约把它们绑定到实际路径，`proofs/` 处理跨步骤推理、循环度量、类型擦除和原子所有权。更改分支或调用顺序后，要复核手写证明引用的生成字段。
-- [反例检查](../tests/proof_check.py)由 `make proof-check` 启动。先用未修改源码正式验证库及两种唤醒方式的调用程序，再在临时副本上分组注入错误。每个替换必须唯一命中。逻辑反例检查预期函数和证明目标，遗失线性资源的反例检查诊断种类和资源来源行。语法错误、失效的替换和编译器异常都会让检查失败。
+- [反例检查](../tests/proof_check.py)由 `make proof-check` 启动。先用未修改源码正式验证库及两种唤醒方式的调用程序，再在临时副本上分组注入错误。每个替换必须唯一命中。调用反例核对类型或移动错误与具体行号，逻辑反例检查预期函数和证明目标，遗失线性资源的反例检查诊断种类和资源来源行。误把标准唤醒测试中的 `Twice` 交给原生入口时，`SafeAt` 要求的无 panic 前提无法成立。这个反例只检查具体契约，并不能判定所有 Future 是否使用标准 Waker。语法错误、失效的替换和编译器异常都会让检查失败。
 - `make check` 运行原生与标准入口、示例、互操作和故障注入。`make stress` 验证优化构建并做重复运行。`make sanitize` 针对 C 层。正式链接同时核对[外部假设](../ffi/assumptions.txt)的完整文本，更改外部声明时需审查差异。
 
 `#![total]` 是默认终止契约，异步函数对应每次轮询。`#[partial]` 的路径须单独看其条件。证明依赖 Rattle 的 MIR 模型、验证过的标准库及外部假设。C、内核、链接器、机器码，以及内存耗尽、线程公平性和全局死锁均有独立的信任或测试边界。

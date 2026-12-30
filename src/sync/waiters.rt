@@ -19,6 +19,12 @@ impl Ticket {
     {
         self.0 == NONE
     }
+
+    pub(super) fn id(&self) -> u64
+        ensures { result ≡ self.now }
+    {
+        self.0 as u64
+    }
 }
 
 impl Model for Ticket {
@@ -101,6 +107,39 @@ impl Drained {
     }
 }
 
+ghost { from native.List use set };
+
+#[inline]
+fn insert(slots: &mut Vec<Node<Signal>>, head: &mut usize, node: Node<Signal>) -> Result<usize>
+    ensures placed {
+        (i : ℕ) → result ≡ Ok i →
+        ((i ≡ head.old) × (i < length slots.old) × (specs.slots.at slots.old i ≡ Some (specs.waiters.free head.new))
+            × (slots.new ≡ set slots.old i node))
+        ⊎ ((i ≡ length slots.old) × (i ≤ head.old) × (head.new ≡ head.old) × (slots.new ≡ slots.old ++ [ node ]))
+    }
+    ensures installed { (i : _) → result ≡ Ok i → specs.slots.at slots.new i ≡ Some node }
+    ensures untouched { (j : ℕ) → result ≢ Ok j → specs.slots.at slots.new j ≡ specs.slots.at slots.old j }
+    ensures counts {
+        (i : _) → result ≡ Ok i →
+        (specs.waiters.waiting slots.new ≡ specs.waiters.waiting slots.old + specs.waiters.queued node)
+        × (specs.waiters.assigned slots.new ≡ specs.waiters.assigned slots.old + specs.waiters.held_count node)
+        × (specs.waiters.reserved slots.new ≡ specs.waiters.reserved slots.old + specs.waiters.units node)
+    }
+    ensures failed { (e : _) → result ≡ Err e → (slots.new ≡ slots.old) × (head.new ≡ head.old) }
+{
+    let index = *head;
+    if let Some(slot) = slots.get_mut(index) {
+        let Node::Free(next) = &*slot else { return Err(Error::InvalidData); };
+        *head = *next;
+        *slot = node;
+        Ok(index)
+    } else {
+        let index = slots.len();
+        slots.push(node);
+        Ok(index)
+    }
+}
+
 impl Waiters {
     pub(super) fn new() -> Waiters
         ensures { result.line.slots ≡ [] }
@@ -121,6 +160,29 @@ impl Waiters {
         ensures { result ≡ ltb 0 (specs.waiters.live self.now.line.slots) }
     {
         self.line.live != 0
+    }
+
+    pub(super) fn hold(&mut self) -> Result<Ticket>
+        ensures assigned {
+            specs.waiters.assigned self.new.line.slots ≡ specs.waiters.assigned self.old.line.slots
+                + elim result [ Ok _ ↦ 1 | Err _ ↦ 0 ]
+        }
+        ensures waiting { specs.waiters.waiting self.new.line.slots ≡ specs.waiters.waiting self.old.line.slots }
+        ensures received {
+            (i : _) → result ≡ Ok i → (i ≢ specs.order.end)
+                × (specs.waiters.award self.new.line.slots i ≡ Some (Some 1))
+                × (specs.waiters.award self.old.line.slots i ≡ None)
+        }
+        ensures untouched {
+            (i : ℕ) → (specs.waiters.request self.new.line i ≡ specs.waiters.request self.old.line i)
+                × (result ≢ Ok i → specs.waiters.award self.new.line.slots i ≡ specs.waiters.award self.old.line.slots i)
+        }
+    {
+        let line = &mut self.line;
+        let node = Node::Assigned(Grant::One(1));
+        let index = insert(&mut line.slots, &mut line.free, node)?;
+        line.live += 1;
+        Ok(Ticket(index))
     }
 
     pub(super) fn register(&mut self, ticket: &mut Ticket, signal: Signal) -> Result<()>
@@ -169,17 +231,7 @@ impl Waiters {
             return Ok(());
         }
         let node = Node::Waiting { previous: line.last, next: NONE, count, signal };
-        let index = line.free;
-        let index = if let Some(free) = line.slots.get_mut(index) {
-            let Node::Free(next) = &*free else { return Err(Error::InvalidData); };
-            line.free = *next;
-            *free = node;
-            index
-        } else {
-            let index = line.slots.len();
-            line.slots.push(node);
-            index
-        };
+        let index = insert(&mut line.slots, &mut line.free, node)?;
         if let Some(Node::Waiting { next, .. }) = line.slots.get_mut(line.last) {
             *next = index;
         } else {

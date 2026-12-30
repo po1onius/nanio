@@ -1,12 +1,13 @@
 use super::{Grant, Ticket, Waiters, Wake};
-use crate::{Error, Result, current};
-use std::sync::Mutex;
+use crate::{Error, Result, Signal, ffi};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 #[derive(Drop)]
 struct State {
     waiters: Waiters,
     stored: bool,
+    generation: Arc<()>,
     ghost idle: { stored ≡ true → specs.waiters.waiting waiters.line.slots ≡ 0 },
 }
 
@@ -98,6 +99,7 @@ pub struct Notify {
 
 pub struct Notified<'a> {
     owner: &'a Notify,
+    generation: Arc<()>,
     ticket: Ticket,
     done: bool,
 }
@@ -105,12 +107,14 @@ pub struct Notified<'a> {
 impl Notify {
     pub fn new() -> Notify {
         Notify { state: Mutex::new(State {
-            waiters: Waiters::new(), stored: false,
+            waiters: Waiters::new(), stored: false, generation: Arc::new(()),
         }) }
     }
 
+    #[partial]
     pub fn notified(&self) -> Notified<'_> {
-        Notified { owner: self, ticket: Ticket::new(), done: false }
+        let generation = self.state.lock().generation.clone();
+        Notified { owner: self, generation, ticket: Ticket::new(), done: false }
     }
 
     #[partial]
@@ -121,7 +125,12 @@ impl Notify {
 
     #[partial]
     pub fn notify_waiters(&self) {
-        let queue = self.state.lock().waiters.broadcast();
+        let mut state = self.state.lock();
+        if Arc::get_mut(&mut state.generation).is_none() {
+            state.generation = Arc::new(());
+        }
+        let queue = state.waiters.broadcast();
+        drop(state);
         queue.send();
     }
 }
@@ -134,11 +143,17 @@ impl Future for Notified<'_> {
         if self.ticket.empty() && !crate::runtime::cooperate() { return Poll::Pending; }
         if self.done { return Poll::Ready(Err(Error::Consumed)); }
         let mut state = self.owner.state.lock();
+        if self.ticket.empty() && !Arc::ptr_eq(&self.generation, &state.generation) {
+            drop(state);
+            self.done = true;
+            ffi::nio_log("等待通知前已收到广播".as_bytes(), 0, 0);
+            return Poll::Ready(Ok(()));
+        }
         if state.take(&mut self.ticket) {
             self.done = true;
             return Poll::Ready(Ok(()));
         }
-        let signal = match current() {
+        let signal = match Signal::current() {
             Ok(signal) => signal,
             Err(error) => return Poll::Ready(Err(error)),
         };

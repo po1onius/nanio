@@ -1,5 +1,5 @@
 use super::{Grant, Ticket, Waiters, ledger};
-use crate::{Error, Result, Signal, current};
+use crate::{Error, Result, Signal};
 use std::cell::HasKey;
 use std::sync::KeyedMutex;
 use std::task::{Context, Poll};
@@ -271,7 +271,7 @@ impl<'a> Future for Acquire<'a> {
                 Ok(Some(share)) => Poll::Ready(Ok(Permit { owner, count, share })),
                 Err(error) => Poll::Ready(Err(error)),
                 Ok(None) => {
-                    let signal = match current() {
+                    let signal = match Signal::current() {
                         Ok(signal) => signal,
                         Err(error) => return Poll::Ready(Err(error)),
                     };

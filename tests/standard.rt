@@ -1,9 +1,10 @@
 #![total]
 #![targets("x86_64-linux")]
 
-use nanio::{Error, Result, Runtime, Signal, current, spawn, spawn_std, yield_now};
+use nanio::{Error, Result, Runtime, compat};
+use nanio::task::{Signal, spawn, yield_now};
 use nanio::sync::oneshot;
-use nanio::time::sleep_ms;
+use nanio::time::{Duration, sleep};
 use std::task::{Context, Poll, Waker};
 
 #[derive(Drop)]
@@ -18,8 +19,8 @@ impl Future for Twice {
         self.0 = true;
         let first = cx.waker().clone();
         let second = first.clone();
-        let Ok(active) = current() else { return Poll::Ready(0); };
-        if !first.will_wake(&second) || !first.will_wake(&active.waker()) {
+        let Ok(active) = Signal::current() else { return Poll::Ready(0); };
+        if !first.will_wake(&second) || !first.will_wake(&compat::waker(&active)) {
             return Poll::Ready(0);
         }
         first.wake_by_ref();
@@ -44,7 +45,7 @@ impl Future for Bridge {
     #[partial]
     #[never_panics]
     fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Result<u64>> {
-        let signal = match current() {
+        let signal = match Signal::current() {
             Ok(signal) => signal,
             Err(error) => return Poll::Ready(Err(error)),
         };
@@ -85,12 +86,12 @@ async fn native_value() -> u32 { 11 }
 
 #[partial]
 async fn nested() -> Result<u32> {
-    let id = current()?.id();
-    let external = spawn_std(Twice(false))?;
+    let id = Signal::current()?.id();
+    let external = compat::spawn(Twice(false))?;
     let native = spawn(native_value())?;
-    sleep_ms(1).await?;
-    yield_now().await?;
-    if current()?.id() != id { return Err(Error::InvalidData); }
+    sleep(Duration::from_millis(1)).await?;
+    yield_now().await;
+    if Signal::current()?.id() != id { return Err(Error::InvalidData); }
     Ok(native.await?.saturating_add(external.await?))
 }
 
@@ -106,49 +107,84 @@ async fn delayed(value: u32) -> u32
 fn standard_result(rt: &Runtime, value: u32) -> Result<u32>
     ensures returned { (v : _) → result ≡ Ok v → v ≡ value }
 {
-    rt.block_on_std(delayed(value))
+    compat::block_on(rt, delayed(value))
+}
+
+#[partial]
+fn independent_limits() -> Result<()> {
+    let rt = Runtime::builder(1).compat_workers(2).build()?;
+    let handle = rt.handle();
+    let (a, first) = oneshot::channel();
+    let (b, second) = oneshot::channel();
+    let mut left = compat::spawn_on(&handle, first)?;
+    let mut right = compat::spawn_on(&handle, second)?;
+    let metrics = rt.metrics();
+    if metrics.workers != 1 || metrics.compat_workers != 2 || metrics.tasks != 2 {
+        return Err(Error::InvalidData);
+    }
+    a.send(12u8)?;
+    b.send(23u8)?;
+    if left.blocking_join().flatten()? != 12 || right.blocking_join().flatten()? != 23 {
+        return Err(Error::InvalidData);
+    }
+    Ok(())
 }
 
 #[partial]
 fn run() -> Result<()> {
-    let rt = Runtime::with_depth(2, 2)?;
+    independent_limits()?;
+    let rt = Runtime::builder(2).ring_depth(2).compat_workers(1).build()?;
+    let handle = rt.handle();
+    if rt.metrics().compat_workers != 0 { return Err(Error::InvalidData); }
     if standard_result(&rt, 73)? != 73 { return Err(Error::InvalidData); }
-    if rt.block_on_std(Twice(false))? != 42 { return Err(Error::InvalidData); }
+    if compat::block_on(&rt, Twice(false))? != 42 { return Err(Error::InvalidData); }
     let number = std::rc::Rc::new(8u32);
-    let root = rt.block_on_std(async move { number.saturating_add(Twice(false).await) })?;
+    let root = compat::block_on(&rt, async move { number.saturating_add(Twice(false).await) })?;
     if root != 50 { return Err(Error::InvalidData); }
     let (bridge_tx, bridge_rx) = oneshot::channel();
-    let native = rt.spawn(Bridge(Some(bridge_tx)))?;
-    let signal = rt.block_on_std(bridge_rx)??;
-    let external = signal.waker();
+    let mut native = rt.spawn(Bridge(Some(bridge_tx)))?;
+    let signal = compat::block_on(&rt, bridge_rx).flatten()?;
+    let external = compat::waker(&signal);
     external.wake_by_ref();
-    if native.join()?? != signal.id() { return Err(Error::InvalidData); }
+    if native.blocking_join().flatten()? != signal.id() { return Err(Error::InvalidData); }
     external.wake();
     let mut jobs = Vec::new();
-    for _ in 0..64 { jobs.push(rt.spawn_std(nested())?); }
+    for _ in 0..64 { jobs.push(compat::spawn_on(&handle, nested())?); }
+    if rt.metrics().compat_workers != 1 { return Err(Error::InvalidData); }
     for job in jobs {
-        if rt.block_on(job)??? != 53 { return Err(Error::InvalidData); }
+        if rt.run(job).flatten()? != 53 { return Err(Error::InvalidData); }
     }
+    let (hold, wait) = oneshot::channel::<u8>();
+    let (sent, done) = oneshot::channel();
+    let abandoned = compat::spawn_on(&handle, async move {
+        let _ = wait.await;
+        sent.send(())
+    })?;
+    drop(abandoned);
+    if !matches!(compat::block_on(&rt, done)?, Err(Error::Closed)) { return Err(Error::InvalidData); }
+    drop(hold);
+    let (sent, done) = oneshot::channel();
+    compat::spawn_on(&handle, async move { sent.send(Twice(false).await) })?.detach();
+    if compat::block_on(&rt, done).flatten()? != 42 { return Err(Error::InvalidData); }
     let (tx, rx) = oneshot::channel();
-    let first = rt.handle().spawn_std(External(Some(tx)))?;
-    let first_wake = rt.block_on_std(rx)??;
+    let mut first = compat::spawn_on(&handle, External(Some(tx)))?;
+    let first_wake = compat::block_on(&rt, rx).flatten()?;
     let (tx2, rx2) = oneshot::channel();
-    let second = rt.spawn_std(External(Some(tx2)))?;
-    let second_wake = rt.block_on_std(rx2)??;
+    let mut second = compat::spawn_on(&handle, External(Some(tx2)))?;
+    let second_wake = compat::block_on(&rt, rx2).flatten()?;
     if first_wake.will_wake(&second_wake) { return Err(Error::InvalidData); }
     for _ in 0..64 { first_wake.wake_by_ref(); }
-    if first.join()? != 17 || !second.abort() || !matches!(second.join(), Err(Error::Cancelled)) {
+    if first.blocking_join()? != 17 || !second.abort() || !matches!(second.blocking_join(), Err(Error::Cancelled)) {
         return Err(Error::InvalidData);
     }
     let (tx3, rx3) = oneshot::channel();
-    let last = rt.spawn_std(External(Some(tx3)))?;
-    let stale = rt.block_on_std(rx3)??;
-    let handle = rt.handle();
+    let mut last = compat::spawn_on(&handle, External(Some(tx3)))?;
+    let stale = compat::block_on(&rt, rx3).flatten()?;
     rt.shutdown();
     first_wake.wake();
     second_wake.wake();
     stale.wake_by_ref();
-    if !matches!(last.join(), Err(Error::Cancelled)) || !matches!(handle.spawn_std(Twice(false)), Err(Error::Closed)) {
+    if !matches!(last.blocking_join(), Err(Error::Cancelled)) || !matches!(compat::spawn_on(&handle, Twice(false)), Err(Error::Closed)) {
         return Err(Error::InvalidData);
     }
     Ok(())

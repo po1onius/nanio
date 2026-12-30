@@ -275,6 +275,21 @@ def affinity_table(directory, meta, cases):
     return lines
 
 
+def comparison_note(meta, reads):
+    current = "当前工作区"
+    if meta.get("revision") and meta.get("runtime_modified") is False:
+        current = f"提交 `{meta['revision'][:12]}`"
+    entry = meta.get("before_entry", "main.rt")
+    if entry == "legacy.rt":
+        source = f"{current}使用 `main.rt`，原版使用 `legacy.rt`。两者共用 `workload.rt` 和 `mixed.rt`。"
+    elif entry == "main.rt":
+        source = f"{current}和原版使用相同的 Rattle 测试入口。"
+    else:
+        raise ValueError(f"未知的对照版本入口 {entry}")
+    extra = "，读取测试另加入 Tokio 实验性 io_uring 构建" if reads else ""
+    return f"原版为 nanio 的 Git 提交 `{meta['before_revision'][:12]}`。{source}三种实现逐轮交错{extra}。"
+
+
 def report(directory, meta, cases, table):
     rows = list(table.values())
     with (directory / "summary.csv").open("w", newline="") as out:
@@ -294,10 +309,7 @@ def report(directory, meta, cases, table):
     columns = {"nanio": "nanio", "tokio": "Tokio"}
     if before:
         columns = {"before": "原版", **columns}
-        current = "当前工作区"
-        if meta.get("revision") and meta.get("runtime_modified") is False:
-            current = f"提交 `{meta['revision'][:12]}`"
-        lines.extend(["", f"原版为 nanio 的 Git 提交 `{before[:12]}`。{current}和原版使用相同的 Rattle 测试入口。三种实现逐轮交错，读取测试另加入 Tokio 实验性 io_uring 构建。"])
+        lines.extend(["", comparison_note(meta, reads)])
     if tasks:
         lines += ["", "## 端到端吞吐量", "",
                   "表中吞吐量为各轮中位数，越高越好。M 表示百万。比值先按轮次计算 nanio ÷ 常规 Tokio，再取中位数及四分位区间。TCP 按每秒完整往返次数或请求方向的 MiB/s 计算。", ""]
