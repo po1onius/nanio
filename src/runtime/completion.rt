@@ -192,7 +192,7 @@ impl<T: Drop, P: Promise<T>> Drop for JoinHandle<T, P> {
     #[partial]
     fn drop(&mut self) {
         if self.completion.is_some() && self.control.abort() {
-            ffi::nio_log("句柄释放，已请求取消任务".as_bytes(), self.control.id, 0);
+            ffi::nio_log("Handle dropped, cancellation requested".as_bytes(), self.control.id, 0);
         }
     }
 }
@@ -234,7 +234,7 @@ impl<T: Drop, P: Promise<T>> JoinHandle<T, P> {
     #[partial]
     pub fn detach(mut self) {
         self.completion = None;
-        ffi::nio_log("任务已显式分离".as_bytes(), self.id(), 0);
+        ffi::nio_log("Task explicitly detached".as_bytes(), self.id(), 0);
     }
 
     #[partial]

@@ -73,7 +73,7 @@ impl TcpListener {
     pub fn bind_with_backlog(address: SocketAddr, backlog: i32) -> Result<TcpListener> {
         if backlog < 1 { return Err(Error::InvalidInput); }
         let fd = checked(ffi::nio_socket(&encode(address), backlog))?;
-        ffi::nio_log("已绑定监听套接字".as_bytes(), address.port() as u64, fd);
+        ffi::nio_log("Bound TCP listener".as_bytes(), address.port() as u64, fd);
         Ok(TcpListener { fd: Arc::new(Descriptor(fd)) })
     }
 

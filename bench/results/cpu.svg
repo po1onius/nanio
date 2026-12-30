@@ -1,0 +1,260 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1038 1663" width="1038" height="1663" role="img" aria-labelledby="title desc">
+<title id="title">CPU cost per operation</title>
+<desc id="desc">Nanoseconds per operation   /   Lower is better. Bars share a scale within each row only.</desc>
+<rect width="100%" height="100%" rx="16" fill="white"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#172642">
+<text x="26" y="39" font-size="25" fill="#172642" text-anchor="start" font-weight="700">CPU cost per operation</text>
+<text x="26" y="67" font-size="14" fill="#495d78" text-anchor="start" font-weight="400">Nanoseconds per operation   /   Lower is better. Bars share a scale within each row only.</text>
+<text x="26" y="109" font-size="15" fill="#172642" text-anchor="start" font-weight="700">Workload</text>
+<text x="302" y="109" font-size="15" fill="#172642" text-anchor="middle" font-weight="700">Workers</text>
+<text x="864" y="109" font-size="15" fill="#007769" text-anchor="end" font-weight="700">nanio</text>
+<text x="1008" y="109" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">Tokio</text>
+<rect x="16" y="123" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="148" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Spawn in batches</text>
+<text x="302" y="148" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="132" width="189.5" height="9" rx="3" fill="#007769"/>
+<text x="864" y="148" font-size="15" fill="#007769" text-anchor="end" font-weight="700">358.31</text>
+<rect x="380" y="145" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="148" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">658.00</text>
+<text x="26" y="188" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Spawn in batches</text>
+<text x="302" y="188" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="172" width="234.768" height="9" rx="3" fill="#007769"/>
+<text x="864" y="188" font-size="15" fill="#007769" text-anchor="end" font-weight="700">573.84</text>
+<rect x="380" y="185" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="188" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">850.61</text>
+<rect x="16" y="203" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="228" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Spawn then await</text>
+<text x="302" y="228" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="212" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="228" font-size="15" fill="#007769" text-anchor="end" font-weight="700">251.89</text>
+<rect x="380" y="225" width="300.403" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="228" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">217.43</text>
+<text x="26" y="268" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Spawn then await</text>
+<text x="302" y="268" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="252" width="215.762" height="9" rx="3" fill="#007769"/>
+<text x="864" y="268" font-size="15" fill="#007769" text-anchor="end" font-weight="700">276.58</text>
+<rect x="380" y="265" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="268" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">446.10</text>
+<rect x="16" y="283" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="308" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Spawn then await (long)</text>
+<text x="302" y="308" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="292" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="308" font-size="15" fill="#007769" text-anchor="end" font-weight="700">173.76</text>
+<rect x="380" y="305" width="293.935" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="308" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">146.77</text>
+<text x="26" y="348" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Spawn then await (long)</text>
+<text x="302" y="348" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="332" width="159.806" height="9" rx="3" fill="#007769"/>
+<text x="864" y="348" font-size="15" fill="#007769" text-anchor="end" font-weight="700">175.86</text>
+<rect x="380" y="345" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="348" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">382.96</text>
+<rect x="16" y="363" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="388" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Yield</text>
+<text x="302" y="388" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="372" width="163.571" height="9" rx="3" fill="#007769"/>
+<text x="864" y="388" font-size="15" fill="#007769" text-anchor="end" font-weight="700">21.98</text>
+<rect x="380" y="385" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="388" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">46.76</text>
+<text x="26" y="428" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Yield</text>
+<text x="302" y="428" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="412" width="97.6056" height="9" rx="3" fill="#007769"/>
+<text x="864" y="428" font-size="15" fill="#007769" text-anchor="end" font-weight="700">26.41</text>
+<rect x="380" y="425" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="428" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">94.16</text>
+<rect x="16" y="443" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="468" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Mutex</text>
+<text x="302" y="468" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="452" width="318.792" height="9" rx="3" fill="#007769"/>
+<text x="864" y="468" font-size="15" fill="#007769" text-anchor="end" font-weight="700">29.48</text>
+<rect x="380" y="465" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="468" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">32.18</text>
+<text x="26" y="508" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Mutex</text>
+<text x="302" y="508" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="492" width="127.79" height="9" rx="3" fill="#007769"/>
+<text x="864" y="508" font-size="15" fill="#007769" text-anchor="end" font-weight="700">89.68</text>
+<rect x="380" y="505" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="508" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">244.22</text>
+<rect x="16" y="523" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="548" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC send</text>
+<text x="302" y="548" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="532" width="216.8" height="9" rx="3" fill="#007769"/>
+<text x="864" y="548" font-size="15" fill="#007769" text-anchor="end" font-weight="700">40.30</text>
+<rect x="380" y="545" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="548" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">64.68</text>
+<text x="26" y="588" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC send</text>
+<text x="302" y="588" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="572" width="26.7998" height="9" rx="3" fill="#007769"/>
+<text x="864" y="588" font-size="15" fill="#007769" text-anchor="end" font-weight="700">43.82</text>
+<rect x="380" y="585" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="588" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">569.01</text>
+<rect x="16" y="603" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="628" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC reserve + send</text>
+<text x="302" y="628" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="612" width="295.399" height="9" rx="3" fill="#007769"/>
+<text x="864" y="628" font-size="15" fill="#007769" text-anchor="end" font-weight="700">54.42</text>
+<rect x="380" y="625" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="628" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">64.11</text>
+<text x="26" y="668" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC reserve + send</text>
+<text x="302" y="668" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="652" width="36.4289" height="9" rx="3" fill="#007769"/>
+<text x="864" y="668" font-size="15" fill="#007769" text-anchor="end" font-weight="700">59.67</text>
+<rect x="380" y="665" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="668" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">569.97</text>
+<rect x="16" y="683" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="708" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC + 256 steps + I/O</text>
+<text x="302" y="708" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="692" width="256.761" height="9" rx="3" fill="#007769"/>
+<text x="864" y="708" font-size="15" fill="#007769" text-anchor="end" font-weight="700">155.98</text>
+<rect x="380" y="705" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="708" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">211.41</text>
+<text x="26" y="748" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC + 256 steps + I/O</text>
+<text x="302" y="748" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="732" width="123.647" height="9" rx="3" fill="#007769"/>
+<text x="864" y="748" font-size="15" fill="#007769" text-anchor="end" font-weight="700">191.23</text>
+<rect x="380" y="745" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="748" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">538.21</text>
+<rect x="16" y="763" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="788" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC + 4,096 steps + I/O</text>
+<text x="302" y="788" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="772" width="265.864" height="9" rx="3" fill="#007769"/>
+<text x="864" y="788" font-size="15" fill="#007769" text-anchor="end" font-weight="700">2,023.76</text>
+<rect x="380" y="785" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="788" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">2,648.98</text>
+<text x="26" y="828" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC + 4,096 steps + I/O</text>
+<text x="302" y="828" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="812" width="269.959" height="9" rx="3" fill="#007769"/>
+<text x="864" y="828" font-size="15" fill="#007769" text-anchor="end" font-weight="700">2,239.69</text>
+<rect x="380" y="825" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="828" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">2,887.15</text>
+<rect x="16" y="843" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="868" font-size="15" fill="#172642" text-anchor="start" font-weight="400">RwLock (7 reads / 1 write)</text>
+<text x="302" y="868" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="852" width="301.876" height="9" rx="3" fill="#007769"/>
+<text x="864" y="868" font-size="15" fill="#007769" text-anchor="end" font-weight="700">93.52</text>
+<rect x="380" y="865" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="868" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">107.81</text>
+<text x="26" y="908" font-size="15" fill="#172642" text-anchor="start" font-weight="400">RwLock (7 reads / 1 write)</text>
+<text x="302" y="908" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="892" width="163.55" height="9" rx="3" fill="#007769"/>
+<text x="864" y="908" font-size="15" fill="#007769" text-anchor="end" font-weight="700">151.25</text>
+<rect x="380" y="905" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="908" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">321.83</text>
+<rect x="16" y="923" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="948" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Semaphore (1–4 permits)</text>
+<text x="302" y="948" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="932" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="948" font-size="15" fill="#007769" text-anchor="end" font-weight="700">135.38</text>
+<rect x="380" y="945" width="346.71" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="948" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">134.87</text>
+<text x="26" y="988" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Semaphore (1–4 permits)</text>
+<text x="302" y="988" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="972" width="159.622" height="9" rx="3" fill="#007769"/>
+<text x="864" y="988" font-size="15" fill="#007769" text-anchor="end" font-weight="700">141.92</text>
+<rect x="380" y="985" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="988" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">309.41</text>
+<rect x="16" y="1003" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1028" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Oneshot</text>
+<text x="302" y="1028" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1012" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1028" font-size="15" fill="#007769" text-anchor="end" font-weight="700">53.97</text>
+<rect x="380" y="1025" width="312.992" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1028" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">48.54</text>
+<text x="26" y="1068" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Oneshot</text>
+<text x="302" y="1068" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1052" width="226.516" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1068" font-size="15" fill="#007769" text-anchor="end" font-weight="700">64.29</text>
+<rect x="380" y="1065" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1068" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">98.77</text>
+<rect x="16" y="1083" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1108" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Select + cancel timer</text>
+<text x="302" y="1108" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1092" width="201.116" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1108" font-size="15" fill="#007769" text-anchor="end" font-weight="700">124.14</text>
+<rect x="380" y="1105" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1108" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">214.80</text>
+<text x="26" y="1148" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Select + cancel timer</text>
+<text x="302" y="1148" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1132" width="38.9362" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1148" font-size="15" fill="#007769" text-anchor="end" font-weight="700">177.10</text>
+<rect x="380" y="1145" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1148" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">1,582.90</text>
+<rect x="16" y="1163" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1188" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Join + yield</text>
+<text x="302" y="1188" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1172" width="222.163" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1188" font-size="15" fill="#007769" text-anchor="end" font-weight="700">69.02</text>
+<rect x="380" y="1185" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1188" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">108.12</text>
+<text x="26" y="1228" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Join + yield</text>
+<text x="302" y="1228" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1212" width="99.4651" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1228" font-size="15" fill="#007769" text-anchor="end" font-weight="700">92.43</text>
+<rect x="380" y="1225" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1228" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">323.38</text>
+<rect x="16" y="1243" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1268" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Yield with timeout</text>
+<text x="302" y="1268" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1252" width="234.072" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1268" font-size="15" fill="#007769" text-anchor="end" font-weight="700">122.57</text>
+<rect x="380" y="1265" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1268" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">182.23</text>
+<text x="26" y="1308" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Yield with timeout</text>
+<text x="302" y="1308" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1292" width="34.5607" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1308" font-size="15" fill="#007769" text-anchor="end" font-weight="700">200.85</text>
+<rect x="380" y="1305" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1308" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">2,022.44</text>
+<rect x="16" y="1323" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1348" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC round trip</text>
+<text x="302" y="1348" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1332" width="314.749" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1348" font-size="15" fill="#007769" text-anchor="end" font-weight="700">224.30</text>
+<rect x="380" y="1345" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1348" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">247.99</text>
+<text x="26" y="1388" font-size="15" fill="#172642" text-anchor="start" font-weight="400">MPSC round trip</text>
+<text x="302" y="1388" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1372" width="177.221" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1388" font-size="15" fill="#007769" text-anchor="end" font-weight="700">263.45</text>
+<rect x="380" y="1385" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1388" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">517.33</text>
+<rect x="16" y="1403" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1428" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Notify round trip</text>
+<text x="302" y="1428" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1412" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1428" font-size="15" fill="#007769" text-anchor="end" font-weight="700">290.74</text>
+<rect x="380" y="1425" width="243.597" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1428" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">203.52</text>
+<text x="26" y="1468" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Notify round trip</text>
+<text x="302" y="1468" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1452" width="253.89" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1468" font-size="15" fill="#007769" text-anchor="end" font-weight="700">300.89</text>
+<rect x="380" y="1465" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1468" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">412.42</text>
+<rect x="16" y="1483" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1508" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms</text>
+<text x="302" y="1508" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1492" width="324.708" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1508" font-size="15" fill="#007769" text-anchor="end" font-weight="700">32,801.47</text>
+<rect x="380" y="1505" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1508" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">35,154.41</text>
+<text x="26" y="1548" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms</text>
+<text x="302" y="1548" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1532" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1548" font-size="15" fill="#007769" text-anchor="end" font-weight="700">40,485.29</text>
+<rect x="380" y="1545" width="326.574" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1548" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">37,992.65</text>
+<rect x="16" y="1563" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="1588" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms × 64</text>
+<text x="302" y="1588" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="1572" width="309.058" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1588" font-size="15" fill="#007769" text-anchor="end" font-weight="700">1,385.15</text>
+<rect x="380" y="1585" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1588" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">1,559.68</text>
+<text x="26" y="1628" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms × 64</text>
+<text x="302" y="1628" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="1612" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="1628" font-size="15" fill="#007769" text-anchor="end" font-weight="700">2,800.78</text>
+<rect x="380" y="1625" width="235.809" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="1628" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">1,897.84</text>
+</g>
+</svg>

@@ -24,7 +24,7 @@ while read -r key dir; do
     args+=(--logic "$key=$(realpath "$dir")")
 done < "$out/libraries"
 if [[ ! -f "$out/logic.ok" ]]; then
-    printf '正在校验 Rattle 逻辑和 Linux 调用模型\n'
+    printf 'Checking Rattle logic and Linux syscall models\n'
     while read -r key dir; do
         mapfile -t files < <(find -L "$dir" -name '*.antt' -printf '%P\n' | sort)
         bash bazel/hash_library.sh "$key" "$dir" "${files[@]}"
@@ -37,7 +37,7 @@ for unit in $(crates library/std); do
     key=$(name "$unit")
     base=$out/$key
     [[ ! -f "$base.ok" ]] || continue
-    printf '正在验证标准库 %s\n' "$key"
+    printf 'Verifying standard library module %s\n' "$key"
     flags=(--crate-name "$key" "${args[@]}")
     for dep in $(dependencies "$unit"); do
         stem=$RATTLE_LIB/$(name "$dep")

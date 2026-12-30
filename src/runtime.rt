@@ -140,7 +140,7 @@ impl Runnable {
             return Some(if again { AfterPoll::Yielded(run) } else { AfterPoll::Waiting(run) });
         }
         control.finish();
-        ffi::nio_log("任务结束".as_bytes(), id, if cancel { 1 } else { 0 });
+        ffi::nio_log("Task finished".as_bytes(), id, if cancel { 1 } else { 0 });
         context::recycle(control);
         Some(AfterPoll::Idle)
     }
@@ -213,7 +213,7 @@ impl Worker {
                 if let Some(driver) = self.io() {
                     if !driver.interrupt() {
                         self.queue.lock().retry();
-                        ffi::nio_log("环唤醒失败，保留通知并等待限时唤醒".as_bytes(), 0, 0);
+                        ffi::nio_log("Ring wake failed, retaining notification until next timed wake".as_bytes(), 0, 0);
                     }
                 }
             }
@@ -261,11 +261,11 @@ impl Core {
             let driver = lane.driver.get_or_init(|| {
                 match Driver::new(self.depth, false) {
                     Ok(driver) => {
-                        ffi::nio_log("工作线程启用独立 io_uring".as_bytes(), index as u64, 0);
+                        ffi::nio_log("Worker using dedicated io_uring".as_bytes(), index as u64, 0);
                         Some(Arc::new(driver))
                     }
                     Err(_) => {
-                        ffi::nio_log("工作线程改用共享 io_uring".as_bytes(), index as u64, 0);
+                        ffi::nio_log("Worker falling back to shared io_uring".as_bytes(), index as u64, 0);
                         None
                     }
                 }
@@ -352,7 +352,7 @@ impl Core {
             worker.incoming.store(true, Ordering::Release);
             drop(target);
             worker.notify(notice);
-            ffi::nio_log("分发积压任务".as_bytes(), other as u64, i32::try_from(count).unwrap_or(-1));
+            ffi::nio_log("Distributing queued tasks".as_bytes(), other as u64, i32::try_from(count).unwrap_or(-1));
             return;
         }
     }
@@ -372,7 +372,7 @@ impl Core {
                 let count = own.take_half(&mut from);
                 worker.incoming.store(true, Ordering::Release);
                 drop(from);
-                ffi::nio_log("窃取就绪任务".as_bytes(), index as u64, i32::try_from(count).unwrap_or(-1));
+                ffi::nio_log("Stealing ready tasks".as_bytes(), index as u64, i32::try_from(count).unwrap_or(-1));
                 return own.pop();
             }
         }
@@ -440,7 +440,7 @@ impl Core {
 #[partial]
 fn worker(core: Arc<Core>, index: usize) {
     let Some(worker) = core.lanes.get(index) else { return; };
-    ffi::nio_log("工作线程启动".as_bytes(), index as u64, 0);
+    ffi::nio_log("Worker started".as_bytes(), index as u64, 0);
     let mut events = Events {
         owner: Arc::downgrade(&core), wakes: VecDeque::new(), sampled: 0,
     };
@@ -454,7 +454,7 @@ fn worker(core: Arc<Core>, index: usize) {
                 let until = events.sample();
                 if until != 0 {
                     worker.queue.lock().prefer_until(until);
-                    ffi::nio_log("轮询耗时较长，尝试分发任务".as_bytes(), index as u64, 0);
+                    ffi::nio_log("Long poll detected, checking for work to share".as_bytes(), index as u64, 0);
                     core.distribute(worker, index);
                 }
             }
@@ -468,7 +468,7 @@ fn worker(core: Arc<Core>, index: usize) {
         driver.stop();
         driver.drive();
     }
-    ffi::nio_log("工作线程退出".as_bytes(), index as u64, 0);
+    ffi::nio_log("Worker stopped".as_bytes(), index as u64, 0);
 }
 
 #[derive(Clone, Drop)]
@@ -487,7 +487,7 @@ impl Handle {
         let index = placement(&self.core, id, core.lanes.len());
         let control = Control::allocate(self, id);
         if !core.enqueue(index, Runnable { control: control.clone(), job }) { return Err(Error::Closed); }
-        ffi::nio_log("任务入队".as_bytes(), id, i32::try_from(index).unwrap_or(-1));
+        ffi::nio_log("Task queued".as_bytes(), id, i32::try_from(index).unwrap_or(-1));
         Ok(control)
     }
 
@@ -660,7 +660,7 @@ impl Runtime {
             || depth < 2 || depth > 32768 {
             return Err(Error::InvalidInput);
         }
-        ffi::nio_log("启动运行时，工作线程数与环深度".as_bytes(), workers as u64, depth as i32);
+        ffi::nio_log("Starting runtime with worker count and ring depth".as_bytes(), workers as u64, depth as i32);
         let driver = Arc::new(Driver::new(depth, true)?);
         let lanes = Self::lanes(workers);
         let core = Arc::new(Core {

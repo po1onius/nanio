@@ -40,7 +40,7 @@ def affinity(directory, meta, case):
                                  user_s=usage["user_s"], system_s=usage["system_s"],
                                  voluntary=usage["voluntary"], involuntary=usage["involuntary"]))
             if engine == "nanio":
-                print(f"顺序读亲和性第 {trial} 轮，工作线程 4，可用 CPU {cpus}", flush=True)
+                print(f"Read affinity round {trial}, workers=4, CPUs={cpus}", flush=True)
 
 
 def main():
@@ -49,17 +49,15 @@ def main():
     parser.add_argument("--rounds", type=int, default=6)
     args = parser.parse_args()
     if args.rounds < 1:
-        parser.error("轮数必须为正")
+        parser.error("Round count must be positive")
     record = args.directory / "environment.json"
     meta = json.loads(record.read_text())
     if "finished" not in meta:
-        raise ValueError("先完成主测试，再单独测 CPU 开销")
-    if meta.get("before_revision"):
-        BINS["before"] = OUT / "previous/nanio"
+        raise ValueError("Finish the main run before measuring CPU costs")
     for engine in BINS:
         digest = hashlib.sha256(BINS[engine].read_bytes()).hexdigest()
         if digest != meta["binaries"][engine]["sha256"]:
-            raise ValueError(f"{engine} 二进制与主测试不一致")
+            raise ValueError(f"{engine} binary differs from the main run")
     cases = [Case(**c) for c in meta["cases"] if c["name"] in meta["cpu_cases"]]
     read = next((Case(**c) for c in meta["cases"] if c["name"] == "read64k"), None)
     affinity_enabled = read is not None and 4 in meta["workers"] and len(meta["server_cpus"]) > 1
@@ -83,7 +81,7 @@ def cpu_costs(directory, meta, cases, rounds):
             for engine in engines:
                 _, usage = timed_process(engine, case, n, Path(tmp), meta["server_cpus"], meta["client_cpus"])
                 writer.writerow(dict(round=trial, name=case.name, workers=n, engine=engine, **usage))
-            print(f"CPU 开销第 {trial} 轮，工作线程 {n}，负载 {case.name}", flush=True)
+            print(f"CPU round {trial}, workers={n}, workload={case.name}", flush=True)
 
 
 if __name__ == "__main__":

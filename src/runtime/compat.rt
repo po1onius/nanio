@@ -143,7 +143,7 @@ impl Pool {
                 }
                 Err(error) => {
                     let code = error.raw_os_error().unwrap_or(11);
-                    ffi::nio_log("标准唤醒线程创建失败".as_bytes(), index as u64, code);
+                    ffi::nio_log("Failed to start standard waker thread".as_bytes(), index as u64, code);
                     if state.threads.is_empty() { return Err(Error::Os(code)); }
                 }
             }
@@ -154,7 +154,7 @@ impl Pool {
         state.ready.push_back(id);
         drop(state);
         pool.changed.notify_one();
-        ffi::nio_log("标准任务入队".as_bytes(), id, 0);
+        ffi::nio_log("Queued standard waker task".as_bytes(), id, 0);
         Ok(())
     }
 
@@ -198,7 +198,7 @@ impl Pool {
 fn worker(core: Arc<Core>, jobs: Arc<Jobs>, index: usize)
     panics_only_if { ⊤ }
 {
-    ffi::nio_log("标准唤醒线程启动".as_bytes(), index as u64, 0);
+    ffi::nio_log("Standard waker thread started".as_bytes(), index as u64, 0);
     let pool = &core.standard;
     while let Some(id) = pool.next() {
         let task = jobs.lock().remove(&id);
@@ -221,7 +221,7 @@ fn worker(core: Arc<Core>, jobs: Arc<Jobs>, index: usize)
         enter(None, EXTERNAL);
     }
     set_driver(Weak::new());
-    ffi::nio_log("标准唤醒线程退出".as_bytes(), index as u64, 0);
+    ffi::nio_log("Standard waker thread stopped".as_bytes(), index as u64, 0);
 }
 
 #[partial]

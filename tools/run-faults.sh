@@ -12,7 +12,7 @@ timeout 10 "$out/faults"
 NANIO_TEST_LEGACY=1 timeout 10 "$out/faults"
 NANIO_TEST_CANCEL_BUSY=1 timeout 10 "$out/faults"
 NANIO_TEST_CANCEL_CQE=1 timeout 10 "$out/faults"
-printf '正在验证无扩展等待参数时的完整原生测试\n'
+printf 'Running the full native suite without extended wait arguments\n'
 bash tools/build.sh dev tests/main.rt legacy
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

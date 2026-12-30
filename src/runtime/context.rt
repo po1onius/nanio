@@ -289,11 +289,11 @@ pub(super) fn leave(id: u64) -> Option<(Arc<Control>, bool)>
         local.budget.set(0);
         (local.signal.take(), local.yielded.get())
     }) else {
-        ffi::nio_log("工作线程丢失任务上下文".as_bytes(), id, 0);
+        ffi::nio_log("Worker lost its task context".as_bytes(), id, 0);
         return None;
     };
     if control.id != id {
-        ffi::nio_log("工作线程取回了其他任务的控制块".as_bytes(), id, 0);
+        ffi::nio_log("Worker retrieved the wrong task control block".as_bytes(), id, 0);
         return None;
     }
     Some((control, yielded))

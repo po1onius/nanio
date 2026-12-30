@@ -3,7 +3,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, RwLock, Semaphore, mpsc, oneshot};
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
@@ -41,7 +41,7 @@ pub(super) async fn channel(size: Size, rounds: usize) -> io::Result<u64> {
             tokio::select! {
                 biased;
                 done = calculate(sender, base, size.iters, rounds) => done,
-                _ = idle.accept() => Err(io::Error::other("收到意外连接")),
+                _ = idle.accept() => Err(io::Error::other("Unexpected connection")),
             }
         }));
     }
@@ -66,7 +66,7 @@ pub(super) async fn rwlock(size: Size) -> io::Result<u64> {
                 } else {
                     let value = *shared.read().await;
                     if value < seen {
-                        return Err(io::Error::other("读到过期计数"));
+                        return Err(io::Error::other("Counter moved backwards"));
                     }
                     seen = value;
                 }
@@ -78,7 +78,7 @@ pub(super) async fn rwlock(size: Size) -> io::Result<u64> {
         job.await??;
     }
     if *lock.read().await != (size.iters.div_ceil(8) * size.lanes) as u64 {
-        return Err(io::Error::other("写入次数不符"));
+        return Err(io::Error::other("Write count mismatch"));
     }
     Ok((size.lanes * size.iters) as u64)
 }
@@ -105,7 +105,7 @@ pub(super) async fn semaphore(size: Size) -> io::Result<u64> {
         job.await??;
     }
     if gate.available_permits() != 4 {
-        return Err(io::Error::other("许可未归还"));
+        return Err(io::Error::other("Permits were not returned"));
     }
     Ok((size.lanes * size.iters) as u64)
 }
@@ -116,28 +116,29 @@ async fn combine(case: &'static str, iters: usize) -> io::Result<u64> {
         match case {
             "oneshot" => {
                 let (tx, rx) = oneshot::channel();
-                tx.send(i).map_err(|_| io::Error::other("接收端关闭"))?;
+                tx.send(i)
+                    .map_err(|_| io::Error::other("Receiver closed"))?;
                 if rx.await.map_err(io::Error::other)? != i {
-                    return Err(io::Error::other("单次通道结果错误"));
+                    return Err(io::Error::other("Incorrect oneshot result"));
                 }
             }
             "select" => {
                 tokio::select! {
                     biased;
-                    _ = sleep(Duration::from_secs(60)) => return Err(io::Error::other("意外超时")),
-                    n = async move { i } => if n != i { return Err(io::Error::other("选择结果错误")); },
+                    _ = sleep(Duration::from_secs(60)) => return Err(io::Error::other("Unexpected timeout")),
+                    n = async move { i } => if n != i { return Err(io::Error::other("Incorrect select result")); },
                 }
             }
             "join" => {
                 let ((), number) = tokio::join!(biased; yield_now(), async move { i });
                 if number != i {
-                    return Err(io::Error::other("组合结果错误"));
+                    return Err(io::Error::other("Incorrect join result"));
                 }
             }
             "timeout" => timeout(Duration::from_secs(60), yield_now())
                 .await
                 .map_err(io::Error::other)?,
-            _ => return Err(io::Error::other("未知组合子")),
+            _ => return Err(io::Error::other("Unknown combinator")),
         }
         count += 1;
     }
@@ -154,4 +155,29 @@ pub(super) async fn combinations(case: &'static str, size: Size) -> io::Result<u
         total += job.await??;
     }
     Ok(total)
+}
+
+pub(super) async fn notify(iters: usize) -> io::Result<u64> {
+    let request = Arc::new(Notify::new());
+    let reply = Arc::new(Notify::new());
+    let incoming = request.clone();
+    let outgoing = reply.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..iters {
+            incoming.notified().await;
+            outgoing.notify_one();
+        }
+    });
+    let client = tokio::spawn(async move {
+        let mut count = 0u64;
+        for _ in 0..iters {
+            request.notify_one();
+            reply.notified().await;
+            count = count.wrapping_add(1);
+        }
+        count
+    });
+    let count = client.await?;
+    server.await?;
+    Ok(count)
 }

@@ -195,11 +195,11 @@ fn run() -> Result<()> {
 fn main() -> u8 {
     match run() {
         Ok(()) => {
-            let _ = writeln!(std::io::stderr(), "标准唤醒、跨线程恢复、嵌套任务与取消检查通过");
+            let _ = writeln!(std::io::stderr(), "Standard waker, cross-thread resumption, nested task and cancellation checks passed");
             0
         }
         Err(error) => {
-            let _ = writeln!(std::io::stderr(), "标准唤醒检查失败，{error}");
+            let _ = writeln!(std::io::stderr(), "Standard waker check failed with {error}");
             1
         }
     }

@@ -1,10 +1,10 @@
-# nanio 的 Rattle 证明架构
+# Rattle proof architecture
 
-这份文档从调用者能使用的结论出发，说明各层怎样保留证明所需的信息。调度策略和系统调用的行为见[运行时设计](runtime.md)，构建入口见[项目说明](../README.md)。
+This guide starts with what a caller can prove and follows the evidence through the runtime. See [runtime design](runtime.md) for scheduling and system calls, and the [project overview](../README.md) for the build.
 
-## 先看调用者能证明什么
+## Caller guarantees
 
-[契约测试](../tests/contracts.rt)和应用一样导入编译后的 nanio 接口。测试没有专用的证明引理，只把 [`ready` 规则集](../specs/Lib.antt)加入[默认策略](../tests/proofs/Lib.antt)。下面两段是其中的提交用例。
+The [contract tests](../tests/contracts.rt) import the compiled nanio interface just like an application. They add the [`ready` rules](../specs/Lib.antt) to the [default tactic](../tests/proofs/Lib.antt) and use no test-specific proof lemmas.
 
 ```rattle
 #[partial]
@@ -23,103 +23,109 @@ fn submitted(rt: &Runtime, value: u8) -> Result<u8>
 }
 ```
 
-`value` 是任意输入。对每个成功返回的 `v`，证明给出 `v ≡ value`。它没有断言提交一定成功，或任务一定在某个时间内完成。相同的契约可穿过异步等待，见 `children` 中分别由 `Handle` 和当前任务提交的两个子任务。
+For any input `value`, every successfully returned `v` satisfies `v ≡ value`. Submission may fail and completion has no time bound. The same relation survives asynchronous waiting. The `children` test submits one child through a `Handle` and another from the current task.
 
-| 入口 | 可用的结论 | 负责传递的模块 |
+| Entry point | What the caller can use | Where to look |
 | --- | --- | --- |
-| `Runtime::builder(n).ring_depth(d).build()` | 构造成功后有 n 个工作队列和 n 个线程句柄，`metrics().workers` 返回 n。工作线程数为 1 至 256，环深度为 2 至 32768 | [构造与指标](../src/runtime.rt) |
-| `compat::block_on(&rt, f)` | 初态可轮询且正常返回成功时，可使用传入 Future 的完成契约。允许 panic 的条件保持不变 | [标准唤醒入口](../src/runtime/compat.rt)、[调用者](../tests/standard.rt) |
-| `run(f)` | 合并同类错误后成功值仍来自原 Future。错误来自进入运行时前的失败或 Future 自己返回的错误 | [根任务](../src/runtime.rt)、[示例](../tests/contracts.rt) |
-| `block_on(f)` | 成功值来自传入的 Future，失败时该 Future 已析构 | [根任务](../src/runtime.rt)、[循环不变量](../proofs/Invariants.antt) |
-| `join(a, b)` | 输出按输入顺序对应两个分支，即使其中一方提前很多轮完成 | [原位分支](../src/task.rt)、[组合子证明](../proofs/Combinators.antt) |
-| `select`、`select_biased`、`timeout`、`timeout_at` | 可使用完成分支的返回契约和被丢弃分支的取消契约 | [进度关系](../specs/Progress.antt)、[超时](../src/time.rt) |
-| `task::spawn(f)`、`compat::spawn(f)` | 同一个句柄不能成功领取两次，签名保留普通 `JoinHandle<T>` | [完成槽](../src/runtime/completion.rt) |
-| `spawn_tracked(f)` | 在普通句柄的约束上，成功值还满足这次提交的 Future 的完成关系 | [提交](../src/runtime.rt)、[交付](../src/runtime/completion.rt) |
-| `MutexGuard`、读写锁守卫 | 解引用读到守卫持有的值，可写借用结束时把新值写回守卫 | [互斥锁](../src/sync/mutex.rt)、[读写锁](../src/sync/rwlock.rt) |
-| `mpsc::Sender` | 发送失败交还传入的值，异步预留成功时许可来自传入的发送端 | [有界通道](../src/sync/mpsc.rt)、[调用者](../tests/contracts.rt) |
-| `Instant` | 可表示范围内的加减得到精确时刻。加上时长后与起点相减得到原时长 | [时间接口](../src/time.rt)、[调用者](../tests/contracts.rt) |
-| `oneshot::Receiver` | `try_recv` 和轮询只允许一次成功领取 | [单次通道](../src/sync/oneshot.rt) |
-| `File::read_at` | 成功字节数不超过缓冲区长度，取消时缓冲区保持原值 | [分段读取](../src/io.rt)、[文件接口](../src/fs.rt) |
-| `Interval::tick` | 成功返回原截止时间并前进一个周期，失败和取消都保留原进度 | [周期定时器](../src/time.rt) |
+| `Runtime::builder(n).ring_depth(d).build()` | Success gives n queues and thread handles, and `metrics().workers` equals n. Worker counts are 1–256 and depth is 2–32,768. | [Construction and metrics](../src/runtime.rt) |
+| `compat::block_on(&rt, f)` | An initially pollable future that returns successfully satisfies its completion contract. Its panic conditions remain in force. | [Entry point](../src/runtime/compat.rt), [caller](../tests/standard.rt) |
+| `run(f)` | Flattening preserves the successful value. Errors come from failure to enter the runtime or from the future. | [Root](../src/runtime.rt), [caller](../tests/contracts.rt) |
+| `block_on(f)` | The success value comes from the supplied future. On failure the future has been dropped. | [Root](../src/runtime.rt), [loop invariants](../proofs/Invariants.antt) |
+| `join(a, b)` | Each output corresponds to its input position, even when one side finishes many polls earlier. | [Branches](../src/task.rt), [proofs](../proofs/Combinators.antt) |
+| `select`, `select_biased`, `timeout`, `timeout_at` | The completed branch's return contract and the dropped branch's cancellation contract apply. | [Progress](../specs/Progress.antt), [timeouts](../src/time.rt) |
+| `task::spawn(f)`, `compat::spawn(f)` | The same `JoinHandle<T>` cannot deliver twice. | [Completion slot](../src/runtime/completion.rt) |
+| `spawn_tracked(f)` | Each successful result also satisfies the submitted future's completion relation. | [Submission](../src/runtime.rt), [delivery](../src/runtime/completion.rt) |
+| Mutex and RwLock guards | Dereferencing reads the held value. A mutable borrow writes its updated value back to the guard when it ends. | [Mutex](../src/sync/mutex.rt), [RwLock](../src/sync/rwlock.rt) |
+| `mpsc::Sender` | Failed sends return the input value. Async reservations issue a permit from that sender. | [Channel](../src/sync/mpsc.rt), [caller](../tests/contracts.rt) |
+| `Instant` | Representable arithmetic is exact. Adding a duration then subtracting the start recovers that duration. | [Time](../src/time.rt), [caller](../tests/contracts.rt) |
+| `oneshot::Receiver` | `try_recv` and polling together permit at most one successful receive. | [Oneshot](../src/sync/oneshot.rt) |
+| `File::read_at` | Success cannot exceed buffer length. Cancellation leaves the buffer unchanged. | [Read operations](../src/io.rt), [file API](../src/fs.rt) |
+| `Interval::tick` | Success returns the scheduled deadline and advances one period. Failure and cancellation preserve progress. | [Interval](../src/time.rt) |
 
-## 用同一个起点描述轮询和析构
+## Polling and drop from a common starting point
 
-`Future.reaches` 的起点在一次组合操作期间固定。若每轮只说明当前 Future 可以继续被轮询，就无法向外层证明最后交付的值与最初传入的对象有什么关系。[Progress.antt](../specs/Progress.antt)把这个关系分成三个常用结论。
+`Future.reaches` keeps the starting future fixed throughout a composite operation. This lets callers trace the delivered result back to the original input across multiple polls. [Progress.antt](../specs/Progress.antt) defines three relations.
 
-- `Polling` 表示当前槽里有一个从初始 Future 到达的 Pending 状态。
-- `Completed` 给出一个可达的 Ready 末态、该末态的输出和对应的 `Drop.dropped`。析构证据让调用者可以结束内部借用。
-- `Canceled` 给出一个可达的 Pending 末态和它的析构证据。外层可以用分支声明的 `canceled` 推出具体的副作用约束。
+- `Polling` witnesses a reachable Pending state in the current slot.
+- `Completed` supplies a reachable Ready state, its output and corresponding `Drop.dropped` evidence. This evidence lets the caller end internal borrows.
+- `Canceled` supplies a reachable Pending state and evidence of its destruction. The branch's `canceled` contract then constrains side effects.
 
-`Active<F>` 在原位置完成轮询或取消。外层 `Join` 还要维持两组分支关系。一次轮询返回 Pending 时，每侧要么有仍在运行的 Future，要么有能追溯到该侧的缓存结果。已缓存的值不能在后续 Pending 中消失。返回 Ready 时，两个结果各自携带来源。
+`Active<F>` polls and cancels in place. An outer `Join` maintains two independent branch relations. On Pending, each side holds either its live future or a cached result traceable to that side. Cached results survive later Pending polls. On Ready, each output carries its own origin.
 
-`interrupted` 进一步把两个可写借用放入 `join`，再与第三个 Future 竞争。即使整组落选，其中一侧也可能已经写入。这个例子证明至少有一侧保留原值，并检查左右两侧轮流先完成的情形。取消不会回滚先前完成的副作用。
+The `interrupted` test puts two mutable borrows into a join and races it against a third future. A completed branch may already have written even if the join loses. The test proves that at least one side retains its original value and exercises both completion orders. Cancellation cannot roll back completed side effects.
 
-这个设计来自对 `efbf1e2` 的一次隔离实验。在一侧先完成、另一侧让出一次的场景里，故意清空缓存曾能通过当时的验证，却改变了 `select(join(...), yield_now())` 的获胜一方。只约束缓存写入仍挡不住父级提前取走结果。现在写入、跨轮保留和最终交付分别有契约，调用方还会检查任意输入的输出顺序。
+An isolated experiment at `efbf1e2` exposed a gap. Clearing a cached result after one side finished and the other yielded could pass verification while changing the winner of `select(join(...), yield_now())`. Constraining the initial write alone still allowed premature removal. Separate contracts now cover insertion, retention across polls and delivery. Callers also check the output order for arbitrary inputs.
 
-## 把固定地址、任务状态和交付分开
+## Pinning, dispatch and delivery
 
-[分派接口](../dispatch/src/lib.rt)的 `Step.valid` 同时描述对象和是否已结束。原生任务进入 `advance` 时必须处于未完成态，离开时由返回值决定新状态。[Job](../src/job.rt)在擦除具体类型后保留这一位逻辑状态。[手写证明](../proofs/Job.antt)负责固定地址借用、vtable 调用、结束借用和析构。就绪队列只接收持有未完成 Job 的任务。轮询结束后，`AfterPoll` 区分没有待调度任务、主动让出和等待事件。它没有实现 `Drop`，工作线程必须把它交给队列或走关闭取消路径。
+The [dispatch interface](../dispatch/src/lib.rt) models the object and its completion status with `Step.valid`. Native `advance` requires an unfinished state on entry. Its return value determines the new state. [Job](../src/job.rt) preserves this logical bit after type erasure. [Handwritten proofs](../proofs/Job.antt) cover pinned borrowing, vtable calls, ending borrows and destruction. Ready queues accept only unfinished jobs. `AfterPoll` distinguishes no remaining task, voluntary yield and waiting for an event. It lacks a `Drop` implementation, so the worker must pass it to a queue or the shutdown cancellation path.
 
-[结果槽](../src/output.rt)的逻辑值是等待者或可选的已发布结果。等待时只能登记或发布，领取时必须已结束。发布会取出当前等待者。任务完成和单次通道复用这组转换，信号和用户值的销毁时机由各自的外层管理。
+The [output slot](../src/output.rt) models a waiter or an optional published result. A waiting slot allows registration or publication. Publication takes the current waiter. Taking a value requires a finished slot. Task completion and oneshot share these transitions, with each outer layer controlling destruction of signals and user values.
 
-任务完成槽用 `KeyedMutex` 固定来源、写端名和读端名。每个端点各有一对 `Half`，一半在锁内，另一半由发布端或领取端独占。锁内计数与结果槽的阶段相符。两半共同更新时需要名称相同且计数一致，因此不能重复发布或成功领取两次。原生任务先析构已完成的 Future，再发布结果。仍持有发布端的任务被丢弃时会发布取消。
+A completion slot uses `KeyedMutex` to bind its source and the identities of its two endpoints. Each endpoint has a pair of `Half` values. The lock holds one half and the publisher or receiver owns the other. Counts inside the lock follow the slot phase. Joint updates require matching identities and counts, preventing duplicate publication or receipt. Native jobs drop the completed future before publishing. Dropping a task with a live publisher publishes cancellation.
 
-调用者用 `try_then_block` 证明非阻塞领取与阻塞领取不能同时成功，`read_twice` 验证重复轮询的同一性质。`JoinHandle` 持有控制块和可选的完成槽引用。构造时绑定完成槽，领取或分离时取走该引用，析构时仅对仍持有完成槽的句柄请求取消。`submitted` 通过 `Seen` 在逻辑中记录初始完成槽。槽位仍存在时必须与记录相符，领取后仍可用这份记录说明结果来源。该记录和领取端的 `Half` 在运行时都不占存储，当前目标平台的句柄共两个指针宽。取消请求能否在下一轮恢复任务、用户 Future 是否会及时让出等活性问题由[运行测试](../tests/ownership.rt)覆盖具体情形。
+`try_then_block` checks that nonblocking and blocking takes cannot both succeed. `read_twice` checks the same property across polls. A `JoinHandle` holds a control block and an optional completion reference. Construction binds the slot. Taking or detaching removes that reference, so drop requests cancellation only while it remains present.
 
-普通 `spawn` 隐去具体 Future 类型。跟踪版通过 `Seen<F>` 保存初始模型，并要求每个成功值满足 `Completed`。这两条路径复用运行时代码。跟踪版句柄的类型包含 `F`，适合需要交付证明的调用者。标准 Waker 入口保留其允许 panic 的契约。
+The initial slot recorded by `Seen` must agree with any live slot. After receipt, that record still establishes result provenance. Both it and the receiving `Half` take no runtime storage. A handle occupies two pointers on this target. [Ownership tests](../tests/ownership.rt) exercise progress cases such as cancellation and yielding.
 
-## 把共享状态拆成可验证的转换
+Ordinary `spawn` erases the concrete future type. Tracked submission uses `Seen<F>` to preserve its initial model and requires `Completed` for each successful result. Both use the same runtime machinery. The standard-waker path retains its permission to panic.
 
-[等待队列](../src/sync/waiters.rt)把节点分成空闲、等待、已分配三种。逻辑视图分别记录有序链、空闲链、请求量和分配结果。普通排队和直接预留共用槽位插入操作。它只会复用空闲链首或在表尾追加，并按新节点的等待、持有和许可数量更新计数。双向链的顺序由带界的秩和首尾哨兵约束。移除中间节点时只允许变化相邻链接，其他槽的请求和分配不变。空闲链的 [Stack](../specs/Free.antt) 也用于任务等待表和请求登记表。
+## Shared state
 
-| 对象 | 锁内不变量或单步契约 | 取消或归还 |
+[Wait queues](../src/sync/waiters.rt) model free, waiting and assigned nodes. The logical view tracks the ordered chain, free list, requests and grants. Enqueue and direct reservation share insertion. It can reuse only the free-list head or append at the end. Counters reflect waiting, ownership and permit quantities. Bounded ranks and sentinels constrain the doubly linked order. Removal of an interior node changes only adjacent links and preserves other requests and allocations. Parking and request tables reuse the free-list [Stack](../specs/Free.antt).
+
+| Object | Invariant or transition under lock | Cancellation or return |
 | --- | --- | --- |
-| [信号量](../src/sync/semaphore.rt) | 可用量 + 预留量 + 已签发量 = 总容量，预留量等于已分配槽的许可之和 | 撤销排队申请时退回预留并重新分配，遗忘的守卫仍计入已签发量 |
-| [互斥锁](../src/sync/mutex.rt)、[读写锁](../src/sync/rwlock.rt) | 有值时独占槽签发量为零，无值时恰为一 | 守卫只能向原来的空槽归还值。互斥锁只给队首预留，获选者取消后转交下一位 |
-| [有界通道](../src/sync/mpsc.rt) | 消息数 + 预留名额 ≤ 容量，预留名额等于已分配槽数。有等待者时没有可抢占的空位。立即预留直接分配已持有的票且保留等待次序。消息从队尾加入，按队首取出 | 取消等待或丢弃许可退还名额。所有发送端共享一个所有者，最后一个发送端释放时关闭写入 |
-| [通知](../src/sync/notify.rt) | 存有单次通知时无排队请求。广播返回的信号数等于原排队数。首次轮询前的广播代切换由运行测试检查 | 单次通知转交或存回，广播取消不补发 |
+| [Semaphore](../src/sync/semaphore.rt) | Available + reserved + issued = capacity. Reserved equals the sum of assigned permits. | Cancellation refunds and redistributes reservations. Forgotten guards remain issued. |
+| [Mutex](../src/sync/mutex.rt), [RwLock](../src/sync/rwlock.rt) | The exclusive slot has zero outstanding claims when full and one when empty. | Guards return only to the original empty slot. A mutex reservation passes from a cancelled head to the next waiter. |
+| [MPSC](../src/sync/mpsc.rt) | Messages + reservations ≤ capacity. Assigned slots account for every reservation. Queued senders leave no free slot to steal. Direct reservation preserves order. Enqueue at tail, receive at head. | Dropping a waiter or permit refunds capacity. Senders share one owner. Its final drop closes writes. |
+| [Notify](../src/sync/notify.rt) | A stored permit excludes queued waiters. Broadcast produces as many signals as there were queued requests. Runtime tests check generation changes before the first poll. | A single notification transfers or returns to storage. Broadcasts are never reissued on cancellation. |
 
-[签发与归还](../src/sync/ledger.rt)建立在 Rattle 的 `Element` 上。[组合律证明](../proofs/Permits.antt)检查额度合并与拆分的代数要求。把凭据名和锁的键绑定，可以在放开锁、等待或转移守卫后重新证明返还量没有超过未结清的额度。分配循环以等待者数为递减量，退出时没有仍可满足的正数队首请求。
+[Issuance and return](../src/sync/ledger.rt) use Rattle's `Element`. [Permit proofs](../proofs/Permits.antt) check the algebra of splitting and combining amounts. Binding token identity to the lock key keeps returns within outstanding amounts across unlocks, waits and guard transfers. Allocation loops decrease the waiter count and leave no satisfiable positive request at the head on exit.
 
-广播和信号量分配都用 `Batch` 记录队列起点、终点和逐项发出的信号。每一项都必须取自当时的队首，在原槽写入正确的分配标记，并保留其他槽的请求及分配结果。[批量分配证明](../proofs/Grants.antt)把新信号追加到已证明的序列中。这项顺序约束针对锁内生成的列表。多个被唤醒线程的实际运行顺序由调度决定。
+Broadcasts and semaphore grants use `Batch` to record starting and ending queues and the signal sequence. Each step takes the current head, writes the proper assignment to its slot and preserves all other requests and grants. [Batch proofs](../proofs/Grants.antt) append each new signal to the proven sequence. This order describes the list created under the lock. Scheduling determines the execution order of awakened threads.
 
-信号量的 `Acquire` 保留申请对象和申请数量。成功时读写锁的读者必须取得本锁的一份许可，写者必须取得本锁的全部许可。共享值无法转成独占值时，原值仍在锁中。交接、退款和通知分成两步。锁内更新状态并生成没有实现 `Drop` 的通知动作，解锁后消费它。这样遗漏通知会在类型检查时暴露。
+`Acquire` remembers the requested semaphore and amount. An RwLock reader must acquire one permit from its lock, a writer all of them. A failed attempt to recover exclusivity leaves the shared value in place. Handoffs, refunds and notifications update state under lock and issue an action without `Drop`. The caller consumes it after unlocking. Missing a notification becomes a type error.
 
-## 原子操作、队列和调度边界
+## Atomics and queues
 
-调度核心以驱动、标准线程池和工作线程为类型参数。逻辑模型只暴露运行时配置，避免递归展开线程、驱动和任务之间的引用。构造工作队列的循环用剩余数量作度量。选择任务目的地时索引必须在范围内，窃取和主动分发使用的 `peer` 还要证明结果与原索引不同。
+The scheduling core is parameterized over driver, compatibility pool and worker types. Its model exposes runtime configuration without recursively expanding references among tasks, drivers and threads. The worker construction loop decreases the remaining count. Destination selection checks bounds. The `peer` used by stealing and distribution must differ from the source.
 
-[控制字](../src/runtime/control.rt)把唤醒、取消、完成和挂起位置编码在一个机器字中。解释编码的[逻辑模型](../specs/Control.antt)与[原子存储的所有权](../specs/Word.antt)分开。
+The [control word](../src/runtime/control.rt) encodes wake, cancellation, completion and parking in one machine word. The [encoding model](../specs/Control.antt) is separate from [atomic ownership](../specs/Word.antt).
 
-1. [Word 的手写证明](../proofs/Word.antt)检查创建、共享、读取、交换、结束写入和比较交换的实现。每个可读值都要满足 `Legal`。比较交换失败时返回的实际观察值也必须满足这个条件。
-2. 发布等待位置时只允许从零比较交换到合法位置。原生位置可还原原工作线程和槽号。请求更新通过[位运算证明](../proofs/Control.antt)保留位置和原有取消位。
-3. `Further` 表示连续若干次请求更新，中间没有重置或结束写入。`Preserved` 对次数做归纳。第一次请求后，字不再为零，后续请求不会再次取得恢复责任。若原来已结束，后续路由仍表示已结束。该性质是请求型比较交换的前置条件之一。
-4. [等待表](../src/runtime/parking.rt)只有在槽号和任务编号都匹配时才能取走任务。其他槽保持原样。[就绪队列](../src/runtime/queue.rt)先处理本地待恢复项，再处理上一次轮询留下的任务。已有就绪任务优先。取下一项前后的任务总数包括等待表、传入的未完成任务和返回值。
-5. 窃取时按原顺序把源队列的后缀放在目标队列前端。[队列证明](../proofs/Lane.antt)检查移动数量，以及操作前后“源队列 ++ 目标队列”完全相等。它没有规定不同工作线程之间的全局执行顺序。
+1. [Word proofs](../proofs/Word.antt) check creation, sharing, reads, exchange, completion writes and compare-and-exchange. Every readable word satisfies `Legal`, including the observed value on a failed compare-and-exchange.
+2. Publishing a parking location requires a compare-and-exchange from zero to a legal location. Native locations recover the original worker and slot. [Bit proofs](../proofs/Control.antt) preserve the location and cancellation bit across requests.
+3. `Further` describes successive requests without reset or completion writes. `Preserved` uses induction over their count. After the first request the word stays nonzero, so later requests cannot acquire resumption responsibility again. A finished task stays routed as finished. Request compare-and-exchange requires this property.
+4. The [parking table](../src/runtime/parking.rt) requires matching slot and task IDs and preserves other slots. The [ready queue](../src/runtime/queue.rt) gives existing ready work priority and processes deferred local resumption before the previous poll's task. Task accounting includes parked tasks, incoming unfinished work and the return value.
+5. Stealing prepends a source suffix to the destination in order. [Queue proofs](../proofs/Lane.antt) check the moved count and preserve the concatenation of source and destination across the operation. Global execution order remains unspecified.
 
-这些结论约束控制字、等待表和队列各自的状态转换。信号的模型包含根任务标记和运行时内的任务编号。跨运行时仍由实现核对弱引用指向的核心。它们尚未把 TLS、弱引用、内核通知和所有线程的执行历史统一到一个全局证明里。任意并发交错下都不会丢唤醒、任务最终会运行等性质仍需单独研究。对原子示例的改编见[来源说明](licenses/Rattle.md)。
+Signals model a root marker and runtime-local task ID. The implementation checks weak references to distinguish runtimes. These local proofs leave the joint history of thread-local state, weak references, kernel notifications and concurrent threads open. See the [Rattle attribution](licenses/Rattle.md) for the atomic example.
 
-## 请求和定时器
+## Requests and timers
 
-[请求槽](../src/driver/registry/requests.rt)的阶段决定可执行的下一步。请求编号包含槽号和代数，释放时精确前进一代，代数用尽就永久停用。释放操作还要求阶段与释放原因匹配。
+Each [request slot](../src/driver/registry/requests.rt) has a phase determining legal next steps. Its ID contains a slot and generation. Release checks the reason against the phase and advances exactly one generation, permanently retiring exhausted slots.
 
-| 路径 | 状态和资源约束 |
+| Path | Constraints |
 | --- | --- |
-| 提交 | 取得 `Prepared` 槽。提交被拒绝、立即完成、进入等待三种结果分别处理 |
-| 等待与放弃 | `Waiting` 转成 `Abandoned` 后保留描述符引用和缓冲包，待处理数不变。原操作完成后才允许丢弃 |
-| 迟到事件 | 过期编号无法取回新一代请求。带最高位取消标签的回执不能当作目标请求的完成来处理 |
-| 计数 | 待处理数等于等待中的操作、已放弃未回收的操作和活动堆定时器之和。槽位缓存计费总和不超过 512 KiB |
-| 取消 | [登记表](../src/driver/registry.rt)区分提交内核取消、移除定时器和无需进一步处理。只有移除活动定时器才直接减少待处理数 |
+| Submission | Start with a `Prepared` slot. Handle rejection, immediate completion and pending submission separately. |
+| Waiting and abandonment | Moving from `Waiting` to `Abandoned` retains descriptor and buffer references and the pending count until original completion. |
+| Late events | Stale IDs cannot retrieve new generations. The high-bit cancellation tag distinguishes acknowledgements from original completions. |
+| Accounting | Pending count equals waiting operations plus unreclaimed abandoned operations plus active heap timers. Total slot cache charges stay within 512 KiB. |
+| Cancellation | The [registry](../src/driver/registry.rt) distinguishes kernel cancellation, timer removal and no further action. Only removing an active timer directly decrements pending count. |
 
-[最小堆](../src/driver/registry/timers.rt)同时维护堆序和请求槽的反向索引。移动途中允许一个待填位置。[顺序证明](../proofs/HeapOrder.antt)处理父子关系，[索引证明](../proofs/HeapIndex.antt)处理槽和堆的双向对应，[循环证明](../proofs/Timers.antt)将它们接回真实读写。插入后已经有序的路径可以省去上浮和重复写入。正常弹出的截止时间不晚于当次传入的 `now`，关闭和时钟错误可以提前结束等待。
+The [timer heap](../src/driver/registry/timers.rt) maintains both heap order and reverse indices. Movement permits one temporary hole. [Order](../proofs/HeapOrder.antt) covers parent-child relationships, [indexing](../proofs/HeapIndex.antt) covers the slot-to-heap correspondence and [loop proofs](../proofs/Timers.antt) connect them to actual reads and writes. An already ordered insertion avoids sifting and repeated writes. Normal expiry removes only deadlines at or before the supplied `now`. Shutdown and clock errors can end waits earlier.
 
-[`Io`](../src/driver/operation.rt) 把传输参数与登记状态分开。只有新操作可以绑定文件和输出缓冲区。返回 Pending 时整组传输参数不变，已有登记保持原凭据，取消析构不会写入调用者的切片。单次文件读取把这个条件传递到 `File::read_at`。`file_race` 从调用者一侧证明它在 `select` 落选时整个切片不变。分段读满可能已经写入前缀。TCP 的 `nio_try_recv` 直接接触用户缓冲区，当前外部声明没有承诺 EAGAIN 时切片不变，这一行为由 C 实现和运行测试检查。
+[`Io`](../src/driver/operation.rt) separates transfer parameters from registration state. Only a new operation can bind a file and output buffer. Pending preserves transfer arguments and any existing registration token. Cancellation drop leaves caller slices untouched. `File::read_at` carries this guarantee for one read. The `file_race` caller proves the entire slice unchanged if that branch loses a select. An exact read can already have written a prefix. TCP's `nio_try_recv` directly touches the user buffer. Its external declaration leaves the buffer on EAGAIN unspecified, so the implementation and runtime tests cover that behavior.
 
-## 维护和复核
+## Maintaining the proofs
 
-- 新增操作时先给出成功、失败、Pending 和取消各自适用的结论。纯转换尽量保留默认的终止性和无 panic 检查。需要等待、调度或调用外部服务的部分另设边界。
-- `specs/` 存放逻辑关系，`src/` 中的契约把它们绑定到实际路径，`proofs/` 处理跨步骤推理、循环度量、类型擦除和原子所有权。更改分支或调用顺序后，要复核手写证明引用的生成字段。
-- [反例检查](../tests/proof_check.py)由 `make proof-check` 启动。先用未修改源码正式验证库及两种唤醒方式的调用程序，再在临时副本上分组注入错误。每个替换必须唯一命中。调用反例核对类型或移动错误与具体行号，逻辑反例检查预期函数和证明目标，遗失线性资源的反例检查诊断种类和资源来源行。误把标准唤醒测试中的 `Twice` 交给原生入口时，`SafeAt` 要求的无 panic 前提无法成立。这个反例只检查具体契约，并不能判定所有 Future 是否使用标准 Waker。语法错误、失效的替换和编译器异常都会让检查失败。
-- `make check` 运行原生与标准入口、示例、互操作和故障注入。`make stress` 验证优化构建并做重复运行。`make sanitize` 针对 C 层。正式链接同时核对[外部假设](../ffi/assumptions.txt)的完整文本，更改外部声明时需审查差异。
+- State the applicable guarantees on success, error, Pending and cancellation. Keep default termination and no-panic checks for pure transitions. Isolate waiting, scheduling and external calls.
+- `specs/` defines logical relations, `src/` binds contracts to implementation paths and `proofs/` handles multistep reasoning, loop metrics, erasure and atomic ownership. Review generated fields referenced by handwritten proofs after changing branch or call order.
+- `make proof-check` first verifies the unmodified library and callers for both wake paths. The [counterexample runner](../tests/proof_check.py) injects grouped changes in temporary copies. Each replacement must match exactly once. Invalid calls require the expected type or move error at the target line. Logical probes match the expected function and goal. Linear-resource probes check the diagnostic kind and resource origin. Sending the standard-waker example `Twice` through native dispatch fails the no-panic requirement of `SafeAt`. This checks a specific contract and cannot classify arbitrary waker usage. Syntax errors, stale replacements and compiler failures fail the check.
+- `make check` runs native and standard entry points, examples, interoperability and fault injection. `make stress` runs an optimized verified build repeatedly. `make sanitize` targets C. Final linking compares the full [external declarations](../ffi/assumptions.txt). Review any changes to those assumptions.
 
-`#![total]` 是默认终止契约，异步函数对应每次轮询。`#[partial]` 的路径须单独看其条件。证明依赖 Rattle 的 MIR 模型、验证过的标准库及外部假设。C、内核、链接器、机器码，以及内存耗尽、线程公平性和全局死锁均有独立的信任或测试边界。
+## Verification boundary
+
+`#![total]` sets the default termination requirement. For async functions it applies per poll. Inspect `#[partial]` paths separately. Native builds also default to `#![never_panics]`. The build checks contracts, theorems, typing and a final verdict, retaining `*.verdict` and comparing `*.axioms` against the 17 reviewed C declarations. Fault injection uses a separate unproved program and linker wrappers.
+
+Proofs rely on Rattle's MIR model, the verified standard library and external assumptions. C, liburing, the kernel, linker and machine code have separate trust or test boundaries. The proofs do not guarantee memory or stack availability, scheduler fairness, event delivery, absence of lost wakes across every interleaving, global progress or freedom from deadlock.

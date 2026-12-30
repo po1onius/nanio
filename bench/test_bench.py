@@ -5,6 +5,7 @@ import json
 import shutil
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 from unittest.mock import patch
@@ -14,24 +15,10 @@ import run
 
 
 SNAPSHOT = Path(__file__).resolve().parent / "results"
-OPTIMIZED = SNAPSHOT.with_name("optimized")
-EXTENDED = SNAPSHOT.with_name("extended")
-REFACTORED = SNAPSHOT.with_name("refactored")
+ARTIFACTS = ("report.md", "summary.csv", "throughput.svg", "latency.svg", "memory.svg", "cpu.svg")
 
 
 class Measurements(unittest.TestCase):
-    def test_comparison_entry(self):
-        meta = dict(before_revision="892704c", before_entry="legacy.rt")
-        note = report.comparison_note(meta, False)
-        self.assertIn("legacy.rt", note)
-        self.assertIn("workload.rt", note)
-        self.assertNotIn("读取测试", note)
-        meta["before_entry"] = "main.rt"
-        self.assertIn("相同的 Rattle 测试入口", report.comparison_note(meta, True))
-        meta["before_entry"] = "unknown"
-        with self.assertRaisesRegex(ValueError, "未知的对照版本入口"):
-            report.comparison_note(meta, True)
-
     def test_workload_digest_includes_all_modules(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
@@ -53,7 +40,7 @@ class Measurements(unittest.TestCase):
                 path.write_text(name)
             with patch.object(run, "ROOT", root):
                 original = run.source_digest()
-                (root / "ffi" / "assumptions.txt").write_text("声明已更改")
+                (root / "ffi" / "assumptions.txt").write_text("declaration changed")
                 self.assertNotEqual(run.source_digest(), original)
 
     def test_extended_cases(self):
@@ -68,7 +55,7 @@ class Measurements(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             artifacts = ("program", "verdict")
-            with self.assertRaisesRegex(RuntimeError, "缺少构建记录"):
+            with self.assertRaisesRegex(RuntimeError, "Missing build record"):
                 run.check_build(path, artifacts)
             entries = []
             for name in artifacts:
@@ -78,18 +65,13 @@ class Measurements(unittest.TestCase):
             (path / "binaries.sha256").write_text("".join(entries))
             run.check_build(path, artifacts)
             (path / "verdict").write_bytes(b"")
-            with self.assertRaisesRegex(RuntimeError, "构建产物"):
+            with self.assertRaisesRegex(RuntimeError, "Build artifacts"):
                 run.check_build(path, artifacts)
 
     def test_parked_output_sizes(self):
         parked = [c for c in run.CASES if c.kind == "parked"]
         self.assertEqual([run.arguments(c, 1)["BYTES"] for c in parked], ["1", "4096"])
         self.assertTrue(all(c.unit == "B/task" for c in parked))
-
-    def test_four_way_interleaving(self):
-        case = run.Case("comparison", "read", 1, 4, 2, 4096, before=True)
-        trials = [engines for _, _, _, engines in run.schedule([case], [4], 24, 5)]
-        self.assertEqual(Counter(trials), Counter(itertools.permutations(("before", "nanio", "tokio", "tokio-ring"))))
 
     def test_order_balances_each_worker_count_and_case(self):
         cases = [run.CASES[0], next(c for c in run.CASES if c.kind == "read")]
@@ -172,15 +154,29 @@ class Measurements(unittest.TestCase):
         stats = report.summary({"workers": [1]}, [case], data)
         self.assertEqual(stats[case.name, 1, "nanio"]["ratio_median"], 5)
 
-    def test_independent_paired_baselines(self):
-        case = run.Case("comparison", "spawn", 1, 2, 1, before=True)
-        data = defaultdict(list)
-        for engine, values in [("nanio", [8, 12, 30]), ("tokio", [2, 12, 10]), ("before", [1, 2, 10])]:
-            for value in values:
-                data[case.name, 4, engine].append({**dict.fromkeys(run.FIELDS, ""), "value": str(value)})
-        stats = report.summary({"workers": [4]}, [case], data)
-        self.assertEqual(stats[case.name, 4, "nanio"]["ratio_median"], 3)
-        self.assertEqual(stats[case.name, 4, "nanio"]["change_median"], 6)
+    def test_reservations_and_notifications(self):
+        for name in ("reserve", "notify"):
+            case = next(c for c in run.CASES if c.kind == name)
+            self.assertIn(name, run.CPU_KINDS)
+            count = case.lanes * case.iters
+            expected = count if name == "notify" else count * (count + 1) // 2
+            self.assertEqual(run.checksum(case, case.iters, b""), expected)
+
+    def test_single_workload_report(self):
+        case = next(c for c in run.CASES if c.name == "sleep1")
+        meta = json.loads((SNAPSHOT / "environment.json").read_text())
+        meta.update(workers=[1], cpu_rounds=0, affinity_enabled=False, rounds=1)
+        rows = {(case.name, 1, e): dict(median=1100, rounds=1, early_total=0,
+                                        p50_ns=1100000, p95_ns=1200000, p99_ns=1300000)
+                for e in case.engines}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            report.report(path, meta, [case], rows)
+            markdown = (path / "report.md").read_text()
+            self.assertIn("latency.svg", markdown)
+            self.assertNotIn("throughput.svg", markdown)
+            self.assertNotIn("cpu.csv", markdown)
+            self.assertNotIn("affinity.csv", markdown)
 
 
 class RecordedResults(unittest.TestCase):
@@ -195,13 +191,13 @@ class RecordedResults(unittest.TestCase):
         meta, cases, data = report.load(self.path)
         stats = report.summary(meta, cases, data)
         report.report(self.path, meta, cases, stats)
-        for filename in ("report.md", "summary.csv", "throughput.svg"):
+        for filename in ARTIFACTS:
             self.assertEqual((self.path / filename).read_bytes(), (SNAPSHOT / filename).read_bytes(), filename)
 
     def test_truncated_trials(self):
         path = self.path / "rounds.csv"
         path.write_text("\n".join(path.read_text().splitlines()[:-1]) + "\n")
-        with self.assertRaisesRegex(ValueError, "不完整"):
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
             report.load(self.path)
 
     def test_altered_trial(self):
@@ -229,9 +225,9 @@ class RecordedResults(unittest.TestCase):
         meta, cases, _ = report.load(self.path)
         with path.open(newline="") as stream:
             rows = list(csv.DictReader(stream))
-        for field, value, error in (("wall_s", "0", "核心使用量"), ("wall_s", "inf", "核心使用量"),
-                                    ("cpu_cores", "100", "核心使用量"), ("cpu_cores", "nan", "核心使用量"),
-                                    ("system_s", "-1", "工作量或时间"), ("involuntary", "-1", "上下文切换")):
+        for field, value, error in (("wall_s", "0", "core usage"), ("wall_s", "inf", "core usage"),
+                                    ("cpu_cores", "100", "core usage"), ("cpu_cores", "nan", "core usage"),
+                                    ("system_s", "-1", "workload or timing"), ("involuntary", "-1", "context switch")):
             with self.subTest(field=field, value=value):
                 with path.open("w", newline="") as out:
                     writer = csv.DictWriter(out, list(rows[0]))
@@ -251,11 +247,11 @@ class RecordedResults(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.cost_table(self.path, meta, cases)
         path.unlink()
-        with self.assertRaisesRegex(ValueError, "缺少 CPU"):
+        with self.assertRaisesRegex(ValueError, "Missing CPU"):
             report.cost_table(self.path, meta, cases)
         meta["extras_finished"] = None
         (self.path / "environment.json").write_text(json.dumps(meta))
-        with self.assertRaisesRegex(ValueError, "尚未结束"):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
             report.load(self.path)
 
     def test_changed_cpu_mask(self):
@@ -266,64 +262,49 @@ class RecordedResults(unittest.TestCase):
         lines[1] = ",".join(row)
         path.write_text("\n".join(lines) + "\n")
         meta, cases, _ = report.load(self.path)
-        with self.assertRaisesRegex(ValueError, "亲和性"):
+        with self.assertRaisesRegex(ValueError, "affinity"):
             report.affinity_table(self.path, meta, cases)
 
+    def test_missing_affinity(self):
+        meta, cases, _ = report.load(self.path)
+        (self.path / "affinity.csv").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing CPU affinity"):
+            report.affinity_table(self.path, meta, cases)
 
-class OptimizedResults(unittest.TestCase):
-    def test_full_comparison(self):
-        self.check_comparison(OPTIMIZED)
-
-    def test_extended_comparison(self):
-        meta, cases = self.check_comparison(EXTENDED)
-        self.assertTrue(meta["report_core_usage"])
-        self.assertTrue(meta["before_revision"].startswith("b2dfb7a"))
-        selected = set(meta["server_cpus"] + meta["client_cpus"])
-        self.assertTrue(meta["cpu_siblings"])
-        self.assertEqual(sum(len(selected.intersection(group)) for group in meta["cpu_siblings"]), len(selected))
-        self.assertTrue(all(len(selected.intersection(group)) <= 1 for group in meta["cpu_siblings"]))
-        expected = {"chain_long", "mpsc_work", "mpsc_heavy", "rwlock", "semaphore", "oneshot", "join", "select", "timeout"}
-        self.assertTrue(expected <= set(meta["cpu_cases"]))
-        self.assertTrue((expected | {"read128k_x16", "tcp4k_x32"}) <= {c.name for c in cases})
-        self.assertIn("平均 CPU 核心使用量", (EXTENDED / "report.md").read_text())
-
-    def test_proof_refactor_comparison(self):
-        meta, cases = self.check_comparison(REFACTORED)
-        self.assertEqual(len(cases), 28)
-        self.assertFalse(meta["runtime_modified"])
-        self.assertTrue(meta["revision"].startswith("7f56e32"))
-        self.assertTrue(meta["before_revision"].startswith("efbf1e2"))
-        previous = json.loads((EXTENDED / "environment.json").read_text())
-        self.assertEqual(meta["workload_sha256"], previous["workload_sha256"])
-        markdown = (REFACTORED / "report.md").read_text()
-        for name in ("revision", "before_revision"):
-            self.assertIn(meta[name][:12], markdown)
-
-    def check_comparison(self, directory):
-        meta, cases, data = report.load(directory)
+    def test_measured_matrix(self):
+        meta, cases, data = report.load(self.path)
+        self.assertEqual(cases, run.CASES)
         self.assertEqual(meta["workers"], [1, 4])
-        self.assertEqual(meta["rounds"], 24)
-        self.assertTrue(meta["before_revision"])
         self.assertTrue(meta["extras_finished"])
-        self.assertTrue(all(c.before for c in cases))
-        self.assertTrue({"chain", "pingpong", "parked4k"} <= {c.name for c in cases})
+        self.assertGreater(meta["cpu_rounds"], 0)
+        self.assertEqual(meta["cpu_cases"], [c.name for c in cases if c.kind in run.CPU_KINDS])
         for case in cases:
             for n in meta["workers"]:
                 orders = Counter(tuple(sorted(case.engines, key=lambda e: int(data[case.name, n, e][i]["position"])))
                                  for i in range(meta["rounds"]))
                 expected = list(itertools.permutations(case.engines))
                 self.assertEqual(orders, Counter(expected * (meta["rounds"] // len(expected))))
-        with tempfile.TemporaryDirectory() as temp:
-            folder = Path(temp)
-            for filename in ("cpu.csv", "affinity.csv"):
-                shutil.copy(directory / filename, folder)
-            report.report(folder, meta, cases, report.summary(meta, cases, data))
-            for filename in ("report.md", "summary.csv", "throughput.svg"):
-                self.assertEqual((folder / filename).read_bytes(), (directory / filename).read_bytes(), filename)
-            (folder / "affinity.csv").unlink()
-            with self.assertRaisesRegex(ValueError, "缺少 CPU 亲和性"):
-                report.affinity_table(folder, meta, cases)
-        return meta, cases
+        selected = set(meta["server_cpus"] + meta["client_cpus"])
+        self.assertTrue(all(len(selected.intersection(group)) <= 1 for group in meta["cpu_siblings"]))
+        for engine, probe in meta["probe"].items():
+            self.assertEqual(probe["io_uring_enter"] > 0, engine != "tokio")
+            self.assertEqual(probe["input_reads"] > 0, engine == "tokio")
+
+    def test_chart_coverage(self):
+        meta, cases, _ = report.load(self.path)
+        expected = {
+            "throughput": [c for c in cases if c.kind not in ("parked", "timer")],
+            "latency": [c for c in cases if c.kind in ("tcp", "timer")],
+            "memory": [c for c in cases if c.kind == "parked"],
+            "cpu": [c for c in cases if c.name in meta["cpu_cases"]],
+        }
+        for chart, workloads in expected.items():
+            root = ET.parse(SNAPSHOT / f"{chart}.svg").getroot()
+            self.assertIsNotNone(root.find("{*}title"))
+            self.assertIsNotNone(root.find("{*}desc"))
+            labels = Counter(text.text for text in root.findall(".//{*}text"))
+            for c in workloads:
+                self.assertEqual(labels[report.NAMES[c.name]], 1 if chart == "throughput" else len(meta["workers"]))
 
 
 if __name__ == "__main__":

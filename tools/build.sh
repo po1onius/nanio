@@ -8,7 +8,7 @@ threads=${RATTLE_THREADS:-8}
 mkdir -p "$out"
 case $mode in
     verify|release|std|dev) ;;
-    *) echo "构建模式无效 $mode" >&2; exit 2 ;;
+    *) echo "Invalid build mode $mode" >&2; exit 2 ;;
 esac
 if ! command -v rattle >/dev/null; then
     prefix=$(guix build rattle@0.0-0.3237c14)
@@ -48,12 +48,12 @@ add_interface() {
 
 check_defaults() {
     local file=$1 key=$2 profile=$3
-    grep -Fxq '#![total]' "$file" || { echo "$file 缺少全局 total" >&2; exit 1; }
+    grep -Fxq '#![total]' "$file" || { echo "$file is missing crate-wide total" >&2; exit 1; }
     if [[ $key == app && $profile == std ]]; then
-        echo "标准唤醒入口保留调用方声明的 panic 契约"
+        echo "Standard waker entry point preserves the caller's panic contract"
         return
     fi
-    grep -Fxq '#![never_panics]' "$file" || { echo "$file 缺少全局 never_panics" >&2; exit 1; }
+    grep -Fxq '#![never_panics]' "$file" || { echo "$file is missing crate-wide never_panics" >&2; exit 1; }
 }
 
 compile_crate() {
@@ -61,7 +61,7 @@ compile_crate() {
     local flags=(--crate-name "$key" "${args[@]}")
     local sources=("${flags[@]}" "${interfaces[@]}")
     local specs=() proofs=()
-    printf '正在编译 %s\n' "$file"
+    printf 'Compiling %s\n' "$file"
     check_defaults "$file" "$key" "${4:-native}"
     if [[ $key != app ]]; then
         rattle interface "${sources[@]}" --output "$base.rti" --codegen-output "$base.rtc" "$file"
@@ -77,7 +77,7 @@ compile_crate() {
         if [[ $key == app && ${#proofs[@]} == 0 ]]; then
             proofs+=(--antt "Lib.antt=$project/examples/proofs/Lib.antt")
         fi
-        printf '正在检查 %s 的契约、证明和类型\n' "$key"
+        printf 'Checking contracts, proofs and types for %s\n' "$key"
         rattle contracts "${sources[@]}" "${common[@]}" "${contracts[@]}" "${specs[@]}" --output "$base.contracts" "$file"
         rattle theorem "${sources[@]}" "${common[@]}" "${contracts[@]}" --contracts "$base.contracts" "${proofs[@]}" --output "$base.theorem" "$file"
         rattle typing "${flags[@]}" "${common[@]}" "${contracts[@]}" --output "$base.typing" "$base.theorem"
@@ -115,16 +115,16 @@ link_app() (
     fi
     awk -v RS='' '/^axiom / {
         if ($2 !~ /^nanio::ffi::nio_[a-z_0-9]+,$/ || !index($0, "\n    #[never_panics]\n")) {
-            print "意外的外部假设", $2 > "/dev/stderr"
+            print "Unexpected external assumption", $2 > "/dev/stderr"
             exit 1
         }
         n++
-    } END { if (!n) exit 1; printf "已核对 %d 条外部无 panic 假设\n", n }' "$target.axioms"
+    } END { if (!n) exit 1; printf "Checked %d external no-panic assumptions\n", n }' "$target.axioms"
     if ! diff -u "$project/ffi/assumptions.txt" "$target.axioms"; then
-        echo "外部假设与已审查的完整声明不一致，请核对符号、类型、布局和契约" >&2
+        echo "External assumptions differ from reviewed declarations. Check symbols, types, layouts and contracts." >&2
         exit 1
     fi
-    printf '已生成 %s\n' "$target"
+    printf 'Built %s\n' "$target"
 )
 
 opcodes() {
@@ -132,7 +132,7 @@ opcodes() {
 }
 
 if ! cmp <(opcodes "$project/src/ffi.rt") <(opcodes "$project/ffi/uring.c"); then
-    echo "Rattle 和 C 的 I/O 操作编号不一致" >&2
+    echo "Rattle and C I/O operation codes differ" >&2
     exit 1
 fi
 
@@ -145,7 +145,7 @@ compile_crate nanio "$project" "$project/src/lib.rt"
 case ${2:-} in
     '') ;;
     proof-check)
-        [[ $mode == verify ]] || { echo "反例检查需要完整的库和入口证明" >&2; exit 2; }
+        [[ $mode == verify ]] || { echo "Counterexamples require full library and entry point proofs" >&2; exit 2; }
         link_app tests/main.rt proof-test
         link_app tests/standard.rt proof-standard std
         "${PYTHON:-python3}" -B "$project/tests/proof_check.py" "$project" "$out" "${trial[@]}"

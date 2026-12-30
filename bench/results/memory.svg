@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1038 303" width="1038" height="303" role="img" aria-labelledby="title desc">
+<title id="title">Incremental resident memory</title>
+<desc id="desc">Bytes per parked task   /   Lower is better. Bars share a scale within each row only.</desc>
+<rect width="100%" height="100%" rx="16" fill="white"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#172642">
+<text x="26" y="39" font-size="25" fill="#172642" text-anchor="start" font-weight="700">Incremental resident memory</text>
+<text x="26" y="67" font-size="14" fill="#495d78" text-anchor="start" font-weight="400">Bytes per parked task   /   Lower is better. Bars share a scale within each row only.</text>
+<text x="26" y="109" font-size="15" fill="#172642" text-anchor="start" font-weight="700">Workload</text>
+<text x="302" y="109" font-size="15" fill="#172642" text-anchor="middle" font-weight="700">Workers</text>
+<text x="864" y="109" font-size="15" fill="#007769" text-anchor="end" font-weight="700">nanio</text>
+<text x="1008" y="109" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">Tokio</text>
+<rect x="16" y="123" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="148" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Parked, empty output</text>
+<text x="302" y="148" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="132" width="292.623" height="9" rx="3" fill="#007769"/>
+<text x="864" y="148" font-size="15" fill="#007769" text-anchor="end" font-weight="700">334.40</text>
+<rect x="380" y="145" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="148" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">397.68</text>
+<text x="26" y="188" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Parked, empty output</text>
+<text x="302" y="188" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="172" width="315.81" height="9" rx="3" fill="#007769"/>
+<text x="864" y="188" font-size="15" fill="#007769" text-anchor="end" font-weight="700">361.27</text>
+<rect x="380" y="185" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="188" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">398.09</text>
+<rect x="16" y="203" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="228" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Parked, 4 KiB output</text>
+<text x="302" y="228" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="212" width="29.7392" height="9" rx="3" fill="#007769"/>
+<text x="864" y="228" font-size="15" fill="#007769" text-anchor="end" font-weight="700">375.50</text>
+<rect x="380" y="225" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="228" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">4,394.00</text>
+<text x="26" y="268" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Parked, 4 KiB output</text>
+<text x="302" y="268" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="252" width="32.5365" height="9" rx="3" fill="#007769"/>
+<text x="864" y="268" font-size="15" fill="#007769" text-anchor="end" font-weight="700">410.75</text>
+<rect x="380" y="265" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="268" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">4,393.25</text>
+</g>
+</svg>

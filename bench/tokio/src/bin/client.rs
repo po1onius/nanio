@@ -10,7 +10,7 @@ fn number(key: &str) -> io::Result<usize> {
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
-        .ok_or_else(|| io::Error::other(format!("客户端参数无效，{key}")))
+        .ok_or_else(|| io::Error::other(format!("Invalid client parameter {key}")))
 }
 
 fn cpu_ns() -> io::Result<u64> {
@@ -18,7 +18,7 @@ fn cpu_ns() -> io::Result<u64> {
         .split_whitespace()
         .next()
         .and_then(|n| n.parse().ok())
-        .ok_or_else(|| io::Error::other("无法读取客户端 CPU 时间"))
+        .ok_or_else(|| io::Error::other("Failed to read client CPU time"))
 }
 
 fn main() -> io::Result<()> {
@@ -31,7 +31,7 @@ fn main() -> io::Result<()> {
         number("ITERS")?,
     );
     if bytes < 8 {
-        return Err(io::Error::other("载荷必须能容纳序号"));
+        return Err(io::Error::other("Payload too small for sequence number"));
     }
     let gate = Arc::new(Barrier::new(lanes));
     let mut workers = Vec::with_capacity(lanes);
@@ -53,7 +53,7 @@ fn main() -> io::Result<()> {
                 socket.read_exact(&mut reply)?;
                 let elapsed = start.elapsed().as_nanos() as u64;
                 if msg != reply {
-                    return Err(io::Error::other("回显内容不一致"));
+                    return Err(io::Error::other("Echo payload mismatch"));
                 }
                 Ok(elapsed)
             };
@@ -77,7 +77,7 @@ fn main() -> io::Result<()> {
     for worker in workers {
         let (start, end, samples, ns) = worker
             .join()
-            .map_err(|_| io::Error::other("客户端线程中止"))??;
+            .map_err(|_| io::Error::other("Client thread panicked"))??;
         cpu += ns;
         first = Some(first.map_or(start, |t| t.min(start)));
         last = Some(last.map_or(end, |t| t.max(end)));
@@ -85,7 +85,7 @@ fn main() -> io::Result<()> {
     }
     let wall = last
         .zip(first)
-        .ok_or_else(|| io::Error::other("没有客户端样本"))?;
+        .ok_or_else(|| io::Error::other("No client samples"))?;
     println!(
         "{} {} {} {cpu}",
         wall.0.duration_since(wall.1).as_nanos(),

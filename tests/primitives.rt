@@ -16,7 +16,7 @@ fn send_failure() -> Result<()> {
     drop(receiver);
     let Err(failed) = sender.try_send(Message(42)) else { return Err(Error::InvalidData); };
     require(std::error::Error::source(&failed).is_some())?;
-    require(format!("{failed}") == "资源已关闭")?;
+    require(format!("{failed}") == "resource closed")?;
     require(format!("{failed:?}") == "SendError { error: Closed, .. }")?;
     require(failed.value.0 == 42)
 }

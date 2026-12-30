@@ -1,7 +1,10 @@
 {
-  "revision": "14df003b7157a983aebfb18a269ae7220f2a3ca6",
-  "source_sha256": "2bb19cea1ff09593374f6f144385b0abddae9e23eb2a9ccafe6619c471a1258d",
-  "started": "2026-12-23T16:05:16+00:00",
+  "revision": "22980fafd82ebe6810cb65c98cd624fc991124cb",
+  "runtime_modified": true,
+  "source_sha256": "9ac432293bf5b9dcd95cd8520c000f83a531a670f105b70440d3b675f15fcef3",
+  "runner_sha256": "213b8a2dd70a6ece8d17e70c5203a2b5d9dac782960e996ffe04fb04d427cf72",
+  "workload_sha256": "b5a08f393f28bac04cf3c590aaec5a38b1014a8ae7a47edcaf39d45ccb734eac",
+  "started": "2026-12-30T17:00:29+00:00",
   "kernel": "7.3.9",
   "cpu": "Intel(R) Core(TM) Ultra 7 265",
   "governor": "powersave",
@@ -27,32 +30,94 @@
     18,
     19
   ],
+  "cpu_siblings": [
+    [
+      0
+    ],
+    [
+      1
+    ],
+    [
+      2
+    ],
+    [
+      3
+    ],
+    [
+      4
+    ],
+    [
+      5
+    ],
+    [
+      6
+    ],
+    [
+      7
+    ],
+    [
+      8
+    ],
+    [
+      9
+    ],
+    [
+      10
+    ],
+    [
+      11
+    ],
+    [
+      12
+    ],
+    [
+      13
+    ],
+    [
+      14
+    ],
+    [
+      15
+    ],
+    [
+      16
+    ],
+    [
+      17
+    ],
+    [
+      18
+    ],
+    [
+      19
+    ]
+  ],
   "workers": [
     1,
     4
   ],
   "rounds": 18,
-  "seed": 20261224,
+  "seed": 20261231,
   "fs": "btrfs",
-  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (built from a source tarball)",
-  "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05) (built from a source tarball)",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
   "tokio": "1.55.0",
   "binaries": {
     "nanio": {
-      "bytes": 617328,
-      "sha256": "68b8779cb31d6027f9a7ad70b0ce5efcd9aca510b219a23b42873d17a44deaa7"
+      "bytes": 756352,
+      "sha256": "e6203a6b403f649eaf89b191d95036c16c2c24480745613a43c9fe5feef67d7a"
     },
     "tokio": {
-      "bytes": 717736,
-      "sha256": "e48358f6675fe547317c5eb7c3e935d440d6f08793fc049b474f473b2421996d"
+      "bytes": 922640,
+      "sha256": "4a75652481131a6266214f987e345de48445f68e7fb644c82140cef629da64af"
     },
     "tokio-ring": {
-      "bytes": 828328,
-      "sha256": "7d7a8eaadc5707846ea29e06bac4968408118a2acf94d409f99f84aaa3d6e7f9"
+      "bytes": 1033232,
+      "sha256": "f0f8a35393809ddfed10ebf0d51e06001fbc80d3a63c5c771501a25132453800"
     },
     "client": {
-      "bytes": 369480,
-      "sha256": "d951e6ea33f4b0a72d0c09a6fefe8bbc6a6f57b424762ee52d481aa67861b4f9"
+      "bytes": 353200,
+      "sha256": "d9ac016949915f6c27de58583e26f0e724b599fcb50baf46e378c060f55b92ac"
     }
   },
   "cases": [
@@ -62,6 +127,22 @@
       "lanes": 4096,
       "iters": 64,
       "warmup": 8,
+      "size": 1
+    },
+    {
+      "name": "chain",
+      "kind": "chain",
+      "lanes": 1,
+      "iters": 32768,
+      "warmup": 4096,
+      "size": 1
+    },
+    {
+      "name": "chain_long",
+      "kind": "chain",
+      "lanes": 1,
+      "iters": 524288,
+      "warmup": 32768,
       "size": 1
     },
     {
@@ -89,6 +170,94 @@
       "size": 8
     },
     {
+      "name": "reserve",
+      "kind": "reserve",
+      "lanes": 4,
+      "iters": 65536,
+      "warmup": 8192,
+      "size": 8
+    },
+    {
+      "name": "mpsc_work",
+      "kind": "mpsc_work",
+      "lanes": 4,
+      "iters": 16384,
+      "warmup": 2048,
+      "size": 8
+    },
+    {
+      "name": "mpsc_heavy",
+      "kind": "mpsc_heavy",
+      "lanes": 4,
+      "iters": 2048,
+      "warmup": 256,
+      "size": 8
+    },
+    {
+      "name": "rwlock",
+      "kind": "rwlock",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1
+    },
+    {
+      "name": "semaphore",
+      "kind": "semaphore",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1
+    },
+    {
+      "name": "oneshot",
+      "kind": "oneshot",
+      "lanes": 8,
+      "iters": 16384,
+      "warmup": 2048,
+      "size": 1
+    },
+    {
+      "name": "select",
+      "kind": "select",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1
+    },
+    {
+      "name": "join",
+      "kind": "join",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1
+    },
+    {
+      "name": "timeout",
+      "kind": "timeout",
+      "lanes": 8,
+      "iters": 8192,
+      "warmup": 1024,
+      "size": 1
+    },
+    {
+      "name": "pingpong",
+      "kind": "pingpong",
+      "lanes": 1,
+      "iters": 32768,
+      "warmup": 4096,
+      "size": 8
+    },
+    {
+      "name": "notify",
+      "kind": "notify",
+      "lanes": 1,
+      "iters": 32768,
+      "warmup": 4096,
+      "size": 1
+    },
+    {
       "name": "read4k",
       "kind": "read",
       "lanes": 1,
@@ -111,6 +280,14 @@
       "iters": 2048,
       "warmup": 256,
       "size": 65536
+    },
+    {
+      "name": "read128k_x16",
+      "kind": "read",
+      "lanes": 16,
+      "iters": 256,
+      "warmup": 64,
+      "size": 131072
     },
     {
       "name": "write64k",
@@ -153,6 +330,14 @@
       "size": 64
     },
     {
+      "name": "tcp4k_x32",
+      "kind": "tcp",
+      "lanes": 32,
+      "iters": 1024,
+      "warmup": 128,
+      "size": 4096
+    },
+    {
       "name": "tcp64k_x8",
       "kind": "tcp",
       "lanes": 8,
@@ -167,12 +352,41 @@
       "iters": 1,
       "warmup": 1,
       "size": 1
+    },
+    {
+      "name": "parked4k",
+      "kind": "parked",
+      "lanes": 8192,
+      "iters": 1,
+      "warmup": 1,
+      "size": 4096
     }
   ],
+  "cpu_cases": [
+    "spawn",
+    "chain",
+    "chain_long",
+    "yield",
+    "mutex",
+    "mpsc",
+    "reserve",
+    "mpsc_work",
+    "mpsc_heavy",
+    "rwlock",
+    "semaphore",
+    "oneshot",
+    "select",
+    "join",
+    "timeout",
+    "pingpong",
+    "notify",
+    "sleep1",
+    "sleep64"
+  ],
   "load_start": [
-    1.13916015625,
-    1.79931640625,
-    2.23486328125
+    2.49169921875,
+    1.27392578125,
+    0.67431640625
   ],
   "toolchain": [
     "/gnu/store/h8q0v3aw64c3wxbff309n0lhq9jpi7wi-rattle-0.0-0.3237c14/bin/rattle",
@@ -193,10 +407,13 @@
       "io_uring_enter": 38
     }
   },
-  "finished": "2026-12-23T16:08:17+00:00",
+  "finished": "2026-12-30T17:03:15+00:00",
   "load_end": [
-    3.0546875,
-    2.36279296875,
-    2.376953125
-  ]
+    2.283203125,
+    1.67626953125,
+    0.93017578125
+  ],
+  "cpu_rounds": 6,
+  "affinity_enabled": true,
+  "extras_finished": "2026-12-30T17:04:01+00:00"
 }

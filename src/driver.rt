@@ -122,7 +122,7 @@ impl Reactor {
         for attempt in 1..=3u64 {
             let code = ring.interrupt();
             if code >= 0 { return true; }
-            ffi::nio_log("唤醒环失败，尝试次数".as_bytes(), attempt, code);
+            ffi::nio_log("Ring wake failed on attempt".as_bytes(), attempt, code);
         }
         false
     }
@@ -130,10 +130,10 @@ impl Reactor {
     #[partial]
     fn submit_cancel(&mut self, ring: &ffi::Ring, id: u64) {
         let code = ring.cancel_async(id, cancel_tag(id));
-        ffi::nio_log("提交异步取消".as_bytes(), id, code);
+        ffi::nio_log("Submitting async cancellation".as_bytes(), id, code);
         if code < 0 {
             self.cancellations.push_back(Cancellation::Fallback(id));
-            ffi::nio_log("异步取消提交失败，准备限时取消".as_bytes(), id, code);
+            ffi::nio_log("Async cancel submission failed, scheduling bounded cancellation".as_bytes(), id, code);
         }
     }
 
@@ -171,7 +171,7 @@ impl Reactor {
             if result < 0 && result != ffi::ENOENT && result != ffi::EALREADY {
                 if self.registry.in_flight(target) {
                     self.cancellations.push_back(Cancellation::Fallback(target));
-                    ffi::nio_log("内核拒绝异步取消，准备限时取消".as_bytes(), target, result);
+                    ffi::nio_log("Kernel rejected async cancel, scheduling bounded cancellation".as_bytes(), target, result);
                 }
             }
             return None;
@@ -187,7 +187,7 @@ impl Reactor {
         for _ in 0..64 {
             let Some((id, signal)) = self.registry.expire(now, code) else { break; };
             wakes.push_back(signal);
-            ffi::nio_log("定时器结束".as_bytes(), id, code.unwrap_or(-1));
+            ffi::nio_log("Timer finished".as_bytes(), id, code.unwrap_or(-1));
             advanced = true;
         }
         advanced
@@ -278,7 +278,7 @@ impl Driver {
         let mut reactor = self.reactor.lock();
         if reactor.closed { return; }
         reactor.close();
-        ffi::nio_log("停止驱动，待回收操作与定时器".as_bytes(), reactor.pending() as u64,
+        ffi::nio_log("Stopping driver with pending requests and timers".as_bytes(), reactor.pending() as u64,
             i32::try_from(reactor.registry.timers()).unwrap_or(-1));
         reactor.interrupt(&self.ring);
         drop(reactor);
@@ -327,7 +327,7 @@ impl Driver {
             }
         }
         if code < 0 {
-            ffi::nio_log("等待完成事件失败".as_bytes(), 0, code);
+            ffi::nio_log("Failed to wait for completions".as_bytes(), 0, code);
             self.stop();
         }
     }
@@ -350,7 +350,7 @@ impl Driver {
             advanced = true;
             if id == 0 { continue; }
             let wake = reactor.complete(id, result);
-            ffi::nio_log("异步操作完成".as_bytes(), id, result);
+            ffi::nio_log("I/O completed".as_bytes(), id, result);
             if let Some(signal) = wake { wakes.push_back(signal); }
         }
         if reactor.pending() == 0 {
@@ -362,7 +362,7 @@ impl Driver {
             if !reactor.registry.in_flight(id) { return advanced; }
             drop(reactor);
             let code = self.ring.cancel_sync(id);
-            ffi::nio_log("锁外限时取消".as_bytes(), id, code);
+            ffi::nio_log("Running bounded cancellation outside the lock".as_bytes(), id, code);
             if code < 0 && code != ffi::ENOENT && code != ffi::EALREADY {
                 let mut state = self.reactor.lock();
                 if state.registry.in_flight(id) { state.cancellations.push_back(Cancellation::Submit(id)); }
@@ -373,7 +373,7 @@ impl Driver {
 
     #[partial]
     pub fn drive(&self) {
-        if self.dedicated { ffi::nio_log("根任务完成队列线程启动".as_bytes(), 0, 0); }
+        if self.dedicated { ffi::nio_log("Root completion thread started".as_bytes(), 0, 0); }
         let mut wakes = VecDeque::new();
         loop {
             let reactor = self.changed.wait_while(self.reactor.lock(), |s| !s.closed && s.pending() == 0);
@@ -382,6 +382,6 @@ impl Driver {
             if !self.collect(&mut wakes) && self.active() { self.wait(); }
             while let Some(signal) = wakes.pop_front() { signal.wake_home(); }
         }
-        if self.dedicated { ffi::nio_log("根任务完成队列线程退出".as_bytes(), 0, 0); }
+        if self.dedicated { ffi::nio_log("Root completion thread stopped".as_bytes(), 0, 0); }
     }
 }

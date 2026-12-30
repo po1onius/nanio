@@ -24,7 +24,7 @@ def roundtrip(endpoint, i):
                 break
             received.extend(block)
     if received != data:
-        raise RuntimeError(f"客户端 {i} 的回显内容不一致")
+        raise RuntimeError(f"Echo mismatch for client {i}")
     return len(received)
 
 
@@ -45,12 +45,12 @@ def backpressure(endpoint):
             offset = 0
             while chunk := conn.recv(65536):
                 if data[offset:offset + len(chunk)] != chunk:
-                    raise RuntimeError(f"慢速接收时回显内容错误，位置 {offset}")
+                    raise RuntimeError(f"Slow reader received incorrect data at offset {offset}")
                 offset += len(chunk)
             writer.result()
             if offset != size:
-                raise RuntimeError(f"慢速接收时回显长度错误，实际 {offset}，期望 {size}")
-    print(f"TCP 发送背压检查通过，往返 {size} 字节")
+                raise RuntimeError(f"Slow reader received {offset} bytes, expected {size}")
+    print(f"TCP send backpressure check passed for {size} bytes")
 
 
 def verify(executable):
@@ -60,19 +60,19 @@ def verify(executable):
         with selectors.DefaultSelector() as sel:
             sel.register(server.stdout, selectors.EVENT_READ)
             if not sel.select(10):
-                raise TimeoutError("等待回显端口超时")
+                raise TimeoutError("Timed out waiting for echo server port")
             line = server.stdout.readline().decode().strip()
         host, port = line.rsplit(":", 1)
         if host != "127.0.0.1":
-            raise RuntimeError(f"预期回环地址，得到 {host}")
+            raise RuntimeError(f"Expected a loopback address, got {host}")
         with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
             tasks = [pool.submit(roundtrip, (host, int(port)), i) for i in range(clients)]
             size = sum(task.result() for task in tasks)
         backpressure((host, int(port)))
         status = server.wait(timeout=10)
         if status != 0:
-            raise RuntimeError(f"回显服务异常退出，状态码 {status}")
-        print(f"独立 TCP 客户端验证通过，共 {clients} 个连接，往返 {size} 字节")
+            raise RuntimeError(f"Echo server exited with status {status}")
+        print(f"Independent TCP client check passed with {clients} connections and {size} total echoed bytes")
     finally:
         if server.poll() is None:
             server.kill()

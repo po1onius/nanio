@@ -24,7 +24,7 @@ fn number(key: &str) -> io::Result<usize> {
         .ok()
         .and_then(|x| x.parse().ok())
         .filter(|&x| x > 0)
-        .ok_or_else(|| io::Error::other(format!("参数无效，{key}")))
+        .ok_or_else(|| io::Error::other(format!("Invalid parameter {key}")))
 }
 
 async fn spawning(size: Size) -> io::Result<u64> {
@@ -95,11 +95,14 @@ async fn mutex(size: Size) -> io::Result<u64> {
     Ok(*lock.lock().await)
 }
 
-async fn produce(tx: mpsc::Sender<u64>, base: u64, iters: usize) -> io::Result<()> {
+async fn produce(tx: mpsc::Sender<u64>, base: u64, iters: usize, reserve: bool) -> io::Result<()> {
     for i in 0..iters {
-        tx.send(base.wrapping_add(i as u64))
-            .await
-            .map_err(io::Error::other)?;
+        let value = base.wrapping_add(i as u64);
+        if reserve {
+            tx.reserve().await.map_err(io::Error::other)?.send(value);
+        } else {
+            tx.send(value).await.map_err(io::Error::other)?;
+        }
     }
     Ok(())
 }
@@ -112,18 +115,18 @@ async fn consume(mut rx: mpsc::Receiver<u64>, expected: usize) -> io::Result<u64
         count = count.wrapping_add(1);
     }
     if count != expected {
-        return Err(io::Error::other("消息数不符"));
+        return Err(io::Error::other("Message count mismatch"));
     }
     Ok(sum)
 }
 
-async fn channel(size: Size) -> io::Result<u64> {
+async fn channel(size: Size, reserve: bool) -> io::Result<u64> {
     let (tx, rx) = mpsc::channel(64);
     let reader = tokio::spawn(consume(rx, size.lanes * size.iters));
     let mut writers = Vec::with_capacity(size.lanes);
     for id in 0..size.lanes {
         let base = (id as u64).wrapping_mul(size.iters as u64).wrapping_add(1);
-        writers.push(tokio::spawn(produce(tx.clone(), base, size.iters)));
+        writers.push(tokio::spawn(produce(tx.clone(), base, size.iters, reserve)));
     }
     drop(tx);
     for job in writers {
@@ -151,9 +154,9 @@ async fn requests(
         let reply = rx
             .recv()
             .await
-            .ok_or_else(|| io::Error::other("回应通道关闭"))?;
+            .ok_or_else(|| io::Error::other("Reply channel closed"))?;
         if reply != seq {
-            return Err(io::Error::other("消息顺序错误"));
+            return Err(io::Error::other("Out-of-order reply"));
         }
         sum = sum.wrapping_add(reply);
     }
@@ -260,7 +263,7 @@ fn checkpoint(name: &str) -> io::Result<()> {
     println!("{name}");
     io::stdout().flush()?;
     if io::stdin().read_line(&mut String::new())? == 0 {
-        return Err(io::Error::other("控制管道已关闭"));
+        return Err(io::Error::other("Control pipe closed"));
     }
     Ok(())
 }
@@ -276,7 +279,7 @@ async fn memory<const N: usize>(tasks: usize) -> io::Result<()> {
         jobs.push(tokio::spawn(async move {
             count.fetch_add(1, Ordering::Release);
             if gate.acquire().await.is_ok() {
-                return Err(io::Error::other("意外获得许可"));
+                return Err(io::Error::other("Unexpectedly acquired a permit"));
             }
             Ok::<_, io::Error>([7u8; N])
         }));
@@ -288,7 +291,7 @@ async fn memory<const N: usize>(tasks: usize) -> io::Result<()> {
     gate.close();
     for job in jobs {
         if job.await?? != [7u8; N] {
-            return Err(io::Error::other("挂起任务返回数据错误"));
+            return Err(io::Error::other("Incorrect parked task output"));
         }
     }
     Ok(())
@@ -308,7 +311,9 @@ fn measure(
         "pingpong" => rt.block_on(pingpong(size.iters))?,
         "yield" => rt.block_on(yields(size))?,
         "mutex" => rt.block_on(mutex(size))?,
-        "mpsc" => rt.block_on(channel(size))?,
+        "mpsc" => rt.block_on(channel(size, false))?,
+        "reserve" => rt.block_on(channel(size, true))?,
+        "notify" => rt.block_on(mixed::notify(size.iters))?,
         "mpsc_work" => rt.block_on(mixed::channel(size, 256))?,
         "mpsc_heavy" => rt.block_on(mixed::channel(size, 4096))?,
         "rwlock" => rt.block_on(mixed::rwlock(size))?,
@@ -323,7 +328,7 @@ fn measure(
             times = rt.block_on(timers(size))?;
             times.len() as u64
         }
-        _ => return Err(io::Error::other("未知测试项目")),
+        _ => return Err(io::Error::other("Unknown workload")),
     };
     Ok((start.elapsed().as_nanos(), check, times))
 }
@@ -345,7 +350,7 @@ fn main() -> io::Result<()> {
             return match size.bytes {
                 1 => rt.block_on(memory::<0>(size.lanes)),
                 4096 => rt.block_on(memory::<4096>(size.lanes)),
-                _ => Err(io::Error::other("挂起任务输出大小不支持")),
+                _ => Err(io::Error::other("Unsupported parked task output size")),
             };
         }
         "tcp" => {
@@ -357,7 +362,7 @@ fn main() -> io::Result<()> {
     let block = if case == "write" {
         let buf = rt.block_on(tokio::fs::read("seed.bin"))?;
         if buf.len() != size.bytes {
-            return Err(io::Error::other("数据块长度不符"));
+            return Err(io::Error::other("Block length mismatch"));
         }
         Arc::new(buf)
     } else {

@@ -1,7 +1,8 @@
-use super::workload::{Size, consume};
+use super::{Size, consume};
 use nanio::{Error, Result};
-use super::{Either, join, listen, select_biased, spawn, yield_now, yielded};
-use nanio::sync::{RwLock, Semaphore, mpsc, oneshot};
+use nanio::net::TcpListener;
+use nanio::task::{Either, join, select_biased, spawn, yield_now};
+use nanio::sync::{Notify, RwLock, Semaphore, mpsc, oneshot};
 use nanio::time::{Duration, sleep, timeout};
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ async fn calculate(tx: mpsc::Sender<u64>, base: u64, iters: usize, rounds: usize
 
 #[partial]
 pub(super) async fn channel(size: Size, rounds: usize) -> Result<u64> {
-    let listener = listen()?;
+    let listener = TcpListener::bind("127.0.0.1:0".parse()?)?;
     let (tx, rx) = mpsc::channel(64)?;
     let reader = spawn(consume(rx, size.lanes.wrapping_mul(size.iters)))?;
     let mut writers = Vec::with_capacity(size.lanes);
@@ -80,7 +81,7 @@ pub(super) async fn semaphore(size: Size) -> Result<u64> {
         jobs.push(spawn(async move {
             for i in 0..size.iters {
                 let _guard = shared.acquire_many((id & 3).saturating_add(1)).await?;
-                if i & 31 == 0 { yielded(yield_now().await)?; }
+                if i & 31 == 0 { yield_now().await; }
             }
             Ok::<(), Error>(())
         })?);
@@ -106,11 +107,10 @@ async fn combine(case: &'static str, iters: usize) -> Result<u64> {
                 }
             }
             "join" => {
-                let (step, number) = join(yield_now(), async move { i }).await;
-                yielded(step)?;
+                let ((), number) = join(yield_now(), async move { i }).await;
                 if number != i { return Err(Error::InvalidData); }
             }
-            "timeout" => yielded(timeout(Duration::from_secs(60), yield_now()).await?)?,
+            "timeout" => timeout(Duration::from_secs(60), yield_now()).await?,
             _ => return Err(Error::InvalidInput),
         }
         count = count.wrapping_add(1);
@@ -125,4 +125,31 @@ pub(super) async fn combinations(case: &'static str, size: Size) -> Result<u64> 
     let mut total = 0u64;
     for job in jobs { total = total.wrapping_add(job.await.flatten()?); }
     Ok(total)
+}
+
+#[partial]
+pub(super) async fn notify(iters: usize) -> Result<u64> {
+    let request = Arc::new(Notify::new());
+    let reply = Arc::new(Notify::new());
+    let incoming = request.clone();
+    let outgoing = reply.clone();
+    let server = spawn(async move {
+        for _ in 0..iters {
+            incoming.notified().await?;
+            outgoing.notify_one();
+        }
+        Ok::<(), Error>(())
+    })?;
+    let client = spawn(async move {
+        let mut count = 0u64;
+        for _ in 0..iters {
+            request.notify_one();
+            reply.notified().await?;
+            count = count.wrapping_add(1);
+        }
+        Ok::<u64, Error>(count)
+    })?;
+    let count = client.await.flatten()?;
+    server.await.flatten()?;
+    Ok(count)
 }

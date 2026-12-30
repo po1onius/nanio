@@ -123,7 +123,7 @@ impl Control {
         if let Some(mut spare) = spare() {
             if let Some(control) = Arc::get_mut(&mut spare) {
                 *control = Control { handle, id, state: Word::new() };
-                ffi::nio_log("复用任务控制块".as_bytes(), id, 0);
+                ffi::nio_log("Reusing task control block".as_bytes(), id, 0);
                 return spare;
             }
         }

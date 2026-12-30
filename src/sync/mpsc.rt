@@ -250,7 +250,7 @@ impl<T: Drop> Sender<T> {
         if !state.available() { return Err(Error::WouldBlock); }
         let ticket = state.hold()?;
         drop(state);
-        ffi::nio_log("通道已立即预留发送名额".as_bytes(), ticket.id(), 0);
+        ffi::nio_log("Reserved channel capacity immediately".as_bytes(), ticket.id(), 0);
         Ok(Permit { slot: Slot { sender: self, ticket } })
     }
 
@@ -280,7 +280,7 @@ impl<T: Drop> Drop for Slot<'_, T> {
             let id = self.ticket.id();
             let next = self.sender.producers.state.lock().cancel(&mut self.ticket);
             next.send();
-            ffi::nio_log("已撤回通道等待或预留名额".as_bytes(), id, 0);
+            ffi::nio_log("Withdrew channel waiter or reservation".as_bytes(), id, 0);
         }
     }
 }
@@ -366,7 +366,7 @@ impl<'a, T: Drop> Future for Reserve<'a, T> {
             std::mem::replace(&mut self.slot.ticket, Ticket::new())
         };
         drop(state);
-        ffi::nio_log("通道已预留发送名额".as_bytes(), ticket.id(), 0);
+        ffi::nio_log("Reserved channel capacity".as_bytes(), ticket.id(), 0);
         Poll::Ready(Ok(Permit { slot: Slot { sender, ticket } }))
     }
 
@@ -386,7 +386,7 @@ impl<T: Drop> Permit<'_, T> {
         let id = slot.ticket.id();
         let reader = state.push(&mut slot.ticket, value);
         drop(state);
-        ffi::nio_log("已使用预留名额发送消息".as_bytes(), id, 0);
+        ffi::nio_log("Sent message with reserved capacity".as_bytes(), id, 0);
         reader.send();
         Ok(())
     }

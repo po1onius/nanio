@@ -1,132 +1,69 @@
-# nanio 与 Tokio 的性能对比
+# Benchmarking nanio against Tokio
 
-当前套件覆盖 28 种负载。[Rattle](mixed.rt) 和 [Tokio](tokio/src/mixed.rs) 的混合负载让发送方在计算和发送消息期间同时等待 TCP 连接，考察有在途 I/O 时能否利用多个工作线程。报告同时列出独立测量的每次操作 CPU 时间、主动上下文切换和平均使用核数。复跑证明架构重构前的基线可用 `make bench-compare BENCH_REV=efbf1e2`。
+[Full report](results/report.md) · [Throughput](results/throughput.svg) · [P99 latency](results/latency.svg) · [CPU cost](results/cpu.svg) · [Memory](results/memory.svg)
 
-## 证明架构重构对照
+The suite runs the same workloads with native nanio and Tokio's multithreaded runtime. The main comparison uses standard Tokio 1.55.0. A third build enables Tokio's experimental io_uring backend for file reads. The [Rattle](main.rt) and [Rust](tokio/src/main.rs) programs share the same process protocol, input data and [TCP client](tokio/src/bin/client.rs).
 
-[本轮报告](refactored/report.md) · [逐轮数据](refactored/rounds.csv) · [统计汇总](refactored/summary.csv) · [环境与工作量](refactored/environment.json) · [CPU 测量](refactored/cpu.csv) · [亲和性对照](refactored/affinity.csv)
+## Reproduce the measurements
 
-被测提交为 `7f56e32`，基线为 `efbf1e2`。两版 nanio 使用同一套 Rattle 负载，最终裁决的外部假设均与当时的审查清单逐字相同。当前版本已改用二进制套接字地址，保留[独立清单](../ffi/assumptions.txt)。基准同时运行 Tokio 1.55.0，文件读取另测其实验性 io_uring 版本。
-
-下表列出重构版相对基线的吞吐倍数。每格给出 24 轮配对比值的中位数和四分位区间，超过 1 表示重构版吞吐更高。主测试共 4,224 个进程样本。各实现的绝对数值、延迟和内存见完整报告。
-
-| 负载 | 1 个工作线程 | 4 个工作线程 |
-|---|---:|---:|
-| `spawn` | 0.939 [0.905, 0.979] | 1.022 [1.013, 1.036] |
-| `chain_long` | 1.122 [1.096, 1.142] | 1.107 [1.089, 1.129] |
-| `yield` | 1.127 [1.015, 1.307] | 1.127 [0.975, 1.231] |
-| `mutex` | 0.995 [0.856, 1.014] | 0.959 [0.927, 0.998] |
-| `rwlock` | 1.057 [0.974, 1.211] | 0.961 [0.881, 1.109] |
-| `semaphore` | 0.971 [0.945, 1.087] | 0.934 [0.785, 1.176] |
-| `mpsc` | 0.954 [0.861, 1.024] | 0.994 [0.955, 1.070] |
-| `mpsc_heavy` | 0.996 [0.988, 1.003] | 0.940 [0.777, 1.060] |
-| `oneshot` | 1.291 [1.074, 1.462] | 1.270 [1.128, 1.517] |
-| `pingpong` | 0.982 [0.882, 1.113] | 0.940 [0.861, 1.117] |
-| `join` | 1.031 [0.858, 1.135] | 1.415 [1.241, 1.727] |
-| `select` | 0.929 [0.917, 0.978] | 0.995 [0.839, 1.157] |
-| `timeout` | 0.954 [0.858, 0.986] | 1.078 [0.936, 1.183] |
-| `read64k_x8` | 1.003 [0.990, 1.013] | 1.002 [0.989, 1.018] |
-| `tcp64_x16` | 0.998 [0.993, 0.999] | 0.997 [0.991, 1.005] |
-
-四线程下，`join` 和 `oneshot` 的配对吞吐中位数分别提高 41.5% 和 27.0%。单线程 `select`、批量 `spawn` 分别降低 7.1% 和 6.1%。四线程信号量降低 6.6%，其四分位区间跨过 1，波动较大。以上结果来自这一台机器，不能推及所有 CPU 和任务组合。
-
-另有 612 个 CPU 样本和 480 个亲和性对照样本。四线程 `join` 的每次操作累计 CPU 时间中位数从 118.9 ns 降至 112.1 ns，`oneshot` 从 54.5 ns 升至 56.0 ns。将来返回 4 KiB 数组的挂起任务，每任务 RSS 增量中位数从 429.5 B 降至 413.5 B。三个版本共 1,216,512 次正式睡眠未观察到提前返回。
-
-## 重构前的对照
-
-[重构前报告](extended/report.md) · [逐轮数据](extended/rounds.csv) · [统计汇总](extended/summary.csv) · [环境与工作量](extended/environment.json) · [CPU 测量](extended/cpu.csv) · [亲和性对照](extended/affinity.csv)
-
-在 AMD Ryzen 7 H 255 上交错运行 `b2dfb7a`、当时的工作区和 Tokio 1.55.0。文件读取另测同一 Tokio 版本的实验性 io_uring 构建。两份 nanio 使用相同的 [Rattle 入口](main.rt)和[混合负载模块](mixed.rt)。环境记录中的 `revision` 是测量时的 HEAD，`runtime_modified` 表明工作区有改动。构建记录分别保存源码、负载、脚本和二进制的 SHA-256 摘要。
-
-28 种负载分别使用 1 和 4 个工作线程，每组 24 轮，共 4,224 个主测试进程样本。下表选取 4 个工作线程的结果，倍数为同一轮内当时的工作区吞吐除以 `b2dfb7a` 吞吐后取中位数。区间为第一和第三四分位数。
-
-| 负载 | `b2dfb7a` | 当时工作区 | 配对倍数 [Q1, Q3] |
-|---|---:|---:|---:|
-| MPSC 每条消息计算 4,096 轮，同时等待连接 | 56.0 万条/s | 124.4 万条/s | 2.197 [1.920, 2.518] |
-| MPSC 每条消息计算 256 轮，同时等待连接 | 798.3 万条/s | 798.9 万条/s | 0.990 [0.924, 1.083] |
-| 单次通道创建与收发 | 8,201 万次/s | 11,904 万次/s | 1.559 [1.367, 1.834] |
-| 读写锁，七读一写 | 1,524 万次/s | 1,693 万次/s | 1.128 [1.062, 1.251] |
-| 逐个创建并等待子任务，长样本 | 1,129 万次/s | 1,074 万次/s | 0.949 [0.928, 0.962] |
-| 主动让出 | 2.86 亿次/s | 2.52 亿次/s | 0.882 [0.835, 0.979] |
-| `select` 取消长定时器 | 5,043 万次/s | 4,240 万次/s | 0.878 [0.761, 1.026] |
-| 单连接 64 B 回显 | 9.73 万次/s | 9.34 万次/s | 0.962 [0.951, 0.970] |
-| 32 连接 4 KiB 回显 | 1,717 MiB/s | 1,729 MiB/s | 1.011 [0.996, 1.015] |
-
-另有 612 个 CPU 测量样本和 480 个亲和性对照样本。四线程重计算通道的平均使用核数从 1.08 升至 2.06，每条消息的累计 CPU 时间从 2,498 ns 增至 2,724 ns，主动上下文切换从每千条 5.75 次增至 47.47 次。该组吞吐与常规 Tokio 的配对比为 0.986，四分位区间为 0.860 到 1.151。轻计算组两版 nanio 平均都只用到约 1.08 核。
-
-单线程 `join`、`timeout` 和 `select` 的吞吐分别为基线的 1.275、1.219 和 1.053 倍。四线程下这三项的四分位区间都跨过 1。单线程 16 连接小包回显约为基线的 0.910 倍。四线程普通挂起任务的 RSS 增量从每个 350.7 B 上升到 360.7 B，将来返回 4 KiB 数组的任务从 403.8 B 上升到 426.5 B。
-
-四线程、64 个并发定时器的 1 ms 睡眠 P99 从 1.046 ms 降至 1.023 ms。每次睡眠的累计 CPU 时间从 2.50 µs 增至 2.69 µs。所有版本累计 1,216,512 次正式睡眠未观察到提前返回。
-
-## 复跑
-
-沿用[主项目的构建环境](../README.md#构建和验证)，另需 Python 3.10 以上、支持 Rust 2024 的工具链、Cargo、`taskset`、`strace` 和至少两个可用逻辑 CPU。需要允许跟踪子进程、读取 `/proc` 并使用 io_uring。缺少 Rust 或 strace 时，脚本通过 Guix 获取。初次构建会下载 Cargo.lock 锁定的依赖。
-
-| 命令 | 用途 |
-|---|---|
-| `make bench-compare` | 从 Git 导出基线，默认是 `14df003`，用相同工作负载构建基线和当前版。交错测量 24 轮，输出到 `build/bench/compare/` |
-| `make bench` | 只比较当前版与 Tokio，默认 18 轮，输出到 `build/bench/results/` |
-| `make bench-build` | 构建当前 nanio、两个 Tokio 版本和独立 TCP 客户端，复用 `build/std/` |
-| `make bench-run` | 在源码、证明、程序等构建记录一致时重新测量，无须重新编译 |
-| `make bench-report BENCH_OUT=bench/refactored` | 按已存的逐轮数据重建 Markdown、CSV 汇总与 SVG |
-| `make bench-check` | 测试计量、顺序轮换、CPU 分配、损坏样本检测和报告复现 |
-
-当前版从 [main.rt](main.rt) 构建。对照脚本为尚未公开 `task` 模块的历史版本选择 [legacy.rt](legacy.rt)，并将入口文件名记入构建校验清单和环境记录。两套入口负责适配句柄、计时、让出和套接字调用，共用 [workload.rt](workload.rt) 和 [mixed.rt](mixed.rt)。所有 Rattle 文件都计入负载摘要。为保证取消定时器的工作量不变，当前入口使用先轮询左侧的 `select_biased`。
-
-对照原版需要本地仓库包含对应提交。可通过 `BENCH_REV` 指定兼容的其他版本。命令在临时目录中解开归档，保持当前分支和工作区不变。以下命令适合分别检查整个流程、重跑完整对照和选择部分负载。
+Start in the repository root with the [nanio toolchain](../README.md#quick-start). Add Python 3.10+, a Rust 2024 toolchain, Cargo, `taskset` and `strace`. The runner needs two disjoint CPU sets, access to `/proc` and permission to trace child processes and use io_uring. The scripts can obtain Rust and strace through Guix. Cargo needs the packages in [Cargo.lock](tokio/Cargo.lock) cached or available for download.
 
 ```sh
-make bench-compare BENCH_REV=efbf1e2 BENCH_ROUNDS=1 BENCH_CPU_ROUNDS=1 BENCH_OUT=build/bench/smoke
-make bench-run BENCH_ARGS=--before BENCH_ROUNDS=24 BENCH_OUT=build/bench/compare
-make bench-run BENCH_ROUNDS=12 BENCH_OUT=build/bench/selected \
-  BENCH_ARGS="--workers 1 4 --cases mpsc mpsc_work mpsc_heavy tcp4k_x32"
+make bench
 ```
 
-复用 `BENCH_OUT` 会替换该目录中的旧记录。默认按 Linux 的 `thread_siblings_list` 分组，从每个可用物理核选择一个逻辑 CPU。读不到拓扑或仅有一个物理核时退回可用逻辑 CPU。环境记录中的 `cpu_siblings` 保存进程可见的同核线程分组。可传入 `BENCH_ARGS="--server-cpus 2-7 --client-cpus 8-19 --seed 20261224"` 指定互不相交的两个可用 CPU 集合，显式选择可以包含同核线程。
+Results go to `build/bench/results/`. Keep the machine idle and use a separate output directory for each experiment. The following commands rebuild the executables, run a smaller experiment and regenerate the published report independently.
 
-每轮使用固定种子打乱负载与线程数组合。同一组内各实现相邻运行，按随机顺序遍历所有排列。两、三、四个实现分别需要 2、6、24 轮才能覆盖所有顺序。
+```sh
+make bench-build
+make bench-run BENCH_ROUNDS=6 BENCH_CPU_ROUNDS=2 BENCH_OUT=build/bench/selected \
+  BENCH_ARGS="--workers 1 4 --cases mpsc reserve notify read64k sleep64 tcp4k_x32 parked"
+make bench-report BENCH_OUT=bench/results
+make bench-check
+```
 
-## 测量方法
+`bench-report` and `bench-check` only need Python. To override CPU placement, pass both `--server-cpus 2-7` and `--client-cpus 8-19` in `BENCH_ARGS`, adjusted for your host. Set `--seed` to change the workload order and input data. Use a multiple of six main rounds to balance all execution orders, including the three-way read comparison.
 
-2026 年 12 月 25 日的重构对照使用 Guix、Linux 7.3.10 和 Btrfs。12 月 24 日的历史对照使用 Linux 7.3.9。调频策略为 `powersave`，频率未锁定。运行时进程使用逻辑 CPU 6、8、10、12、14，独立 TCP 客户端使用 CPU 0、2、4。这八个逻辑 CPU 各自位于不同的物理核。1 和 4 指异步工作线程数，主线程单独计算。nanio 在根任务或回退路径首次使用驱动时增加一个完成队列线程。常规 Tokio 的文件操作可以使用阻塞线程池。
+## What was measured
 
-两个版本均按各自的脚本做 release 验证并使用 `-O3 --whole-program`。基准使用原生任务入口。主库和基准入口将 `#![total]` 和 `#![never_panics]` 设为默认契约，当前链接裁决有 17 条 C 函数的外部无 panic 假设。详见[验证边界](../README.md#验证边界)。[Rust 负载](tokio/src/main.rs)使用 [Tokio 1.55.0](tokio/Cargo.toml)、Rust 1.98.1、release、LTO、单代码生成单元和 x86-64-v3。
+The [published run](results/environment.json) used an Intel Core Ultra 7 265, Linux 7.3.9 and Btrfs. Runtime processes ran on CPUs 2–7 and the client on 8–19. Each of 30 workloads ran with one and four workers for 18 rounds. The 2,304 main samples include four three-way read comparisons. The runner also collected 456 CPU samples in six rounds and 324 samples in a separate CPU affinity experiment.
 
-每个样本使用独立进程并关闭运行时日志。吞吐和延迟计时前做初始化与预热，计时结束后才输出结果。预热参数在[环境记录](refactored/environment.json)中。脚本校验工作量、结果、样本数量和顺序，遇到错误或超时中止。挂起内存使用独立的空闲基线。
+The snapshot records the working tree based on `22980fafd82e` with changes present. Its source hash identifies the measured code. The record also includes hashes of the Rattle workloads, measurement scripts and executables. [Build checks](build.sh) cover the final Rattle verdict and reviewed external assumptions. The runner rejects changed inputs or binaries before timing. Rattle uses `-O3 --whole-program`. Rust uses the locked release profile with fat LTO and `x86-64-v3`.
 
-| 负载 | 每个样本的正式工作量 |
-|---|---|
-| `spawn` | 每批创建 4,096 个立即返回编号的任务，按创建顺序等待，重复 64 批。每次操作包括创建与等待 |
-| `chain`、`chain_long` | 一个工作任务逐个创建 32,768 或 524,288 个子任务。每次等待上一个子任务返回，再创建下一个，检查返回值之和。长样本用于观察测量时长对短任务吞吐的影响 |
-| `yield` | 128 个任务各调用 4,096 次 `yield_now`。统计 API 调用次数，恢复时可能仍在原线程 |
-| `mutex` | 32 个任务各对一个共享计数器加锁递增 16,384 次，每 64 次在锁外主动让出。单线程时锁竞争很少 |
-| `mpsc` | 4 个生产者各发送 65,536 条 u64，单消费者，容量 64，按完整消息计数并检查总数与和 |
-| `mpsc_work`、`mpsc_heavy` | 4 个生产者分别各发 16,384 或 2,048 条消息。每条消息先做 256 或 4,096 次依赖前次结果的循环移位和加法。发送分支与空闲监听器的 `accept` 一起轮询。单消费者，容量 64，独立计算校验和 |
-| `rwlock` | 8 个任务各访问同一个读写锁 8,192 次。每 8 次先写 1 次再读 7 次，检查读数不回退和最终写入数 |
-| `semaphore` | 8 个任务各获取 8,192 次许可，每次申请 1 到 4 个，容量 4。每 32 次持有许可让出一次，检查结束后可用许可 |
-| `oneshot` | 8 个任务各创建 16,384 个单次通道，在同一任务里发送、接收并核对编号 |
-| `select`、`join`、`timeout` | 8 个任务各执行 8,192 次。分别用立即完成分支取消 60 秒定时器、组合等待主动让出与立即完成的分支、为主动让出设置 60 秒超时 |
-| `pingpong` | 两个工作任务通过两条容量为 1 的有界通道往返 32,768 次。每次校验回复的序号，统计完整往返次数 |
-| `read4k`、`read64k` | 单任务分别顺序读 128 MiB 和 256 MiB，计入打开文件，检查完整块长度和每块首尾字节之和 |
-| `read64k_x8` | 8 个任务独立打开同一文件，各从起点顺序读 128 MiB，共 1 GiB 逻辑数据 |
-| `read128k_x16` | 16 个任务各读取 256 个 128 KiB 块，共 512 MiB 逻辑数据 |
-| `write64k` | 创建或截断文件，将同一伪随机块写 512 次，共 32 MiB。末尾执行一次 `sync_data`，Tokio 先 `flush`。计时后逐字节复核整个文件 |
-| `sleep1`、`sleep64` | 单任务 256 次或 64 个任务各 128 次。从请求睡眠 1 ms 开始，用单调时钟量到任务恢复 |
-| `tcp64`、`tcp64_x16` | IPv4 回环请求和回显各 64 B。单连接 16,384 次，或 16 条长连接各 4,096 次 |
-| `tcp4k_x32` | 32 条长连接各 1,024 次，请求和回显各 4 KiB |
-| `tcp64k_x8` | 8 条长连接各 2,048 次，请求和回显各 64 KiB。吞吐仅统计请求方向字节 |
-| `parked`、`parked4k` | 分别保留 50,000 个无数据输出或 8,192 个将返回 4 KiB 数组的任务句柄。任务等待零许可的信号量。关闭信号量后等待所有任务退出并检查输出 |
+### Workloads
 
-**文件。** 读取前触碰输入文件的每个内存页，使数据处于页缓存中。nanio 使用显式偏移，Tokio 使用独立文件游标。测试反映热缓存逻辑吞吐，无法换算为物理磁盘带宽。实验性构建启用 Tokio 的 `io-uring` 特性及 `--cfg tokio_unstable`。正式计时前，用 strace 跟踪独立的 4 次预热和 32 次读取。常规 Tokio 对输入文件执行 36 次普通读取。两个 nanio 版本和实验性 Tokio 各观察到 38 次 `io_uring_enter`，没有对输入文件执行普通读取。正式样本均脱离跟踪运行。
+Each timed process creates its runtime before measuring. Most workloads run a smaller warmup in that same process. The [case definitions](run.py) give exact counts, including warmups. The two memory cases take snapshots instead of timing work.
 
-**网络。** 各服务共用[独立客户端](tokio/src/bin/client.rs)，每连接一个阻塞线程，双方启用 `TCP_NODELAY`。客户端预热后在屏障处会合，每条连接收到完整回显再发下一次请求。逐字节比较含序号的载荷。每次延迟从发送前量到收完回显，整体吞吐从最早线程开始量到最后线程完成。结果适用于该回环、固定并发、每连接只有一个在途请求的场景。
+| Cases | Operation and checks |
+| --- | --- |
+| `spawn` | Spawn 4,096 tasks, await every result and repeat 64 times. Verify the sum. |
+| `chain`, `chain_long` | A worker spawns and awaits one child at a time, for 32,768 or 524,288 children. |
+| `yield` | 128 tasks yield 4,096 times each. |
+| `mutex` | 32 tasks each increment a counter 16,384 times, yielding outside the lock every 64 updates. |
+| `rwlock` | Eight tasks each perform 8,192 operations, one write followed by seven reads. Check monotonic reads and the final count. |
+| `semaphore` | Eight tasks request one to four of four permits, 8,192 times per task. Yield while holding permits every 32 iterations. Verify all permits return. |
+| `mpsc`, `reserve` | Four producers each send 65,536 integers through a capacity-64 channel to one consumer. Compare direct sends with reserving a slot first. Check message count and sum. |
+| `mpsc_work`, `mpsc_heavy` | Four producers each send 16,384 or 2,048 messages while racing an idle TCP accept. Compute 256 or 4,096 dependent rotate-and-add steps per message. Verify against a separate Python calculation. |
+| `oneshot` | Eight tasks each create 16,384 channels, send and receive within the same task and verify the value. |
+| `pingpong`, `notify` | Two tasks complete 32,768 round trips over two capacity-one channels or two notification objects. Check sequence numbers for channels and completed exchanges for notifications. |
+| `select`, `join`, `timeout` | Eight tasks perform 8,192 operations each. Poll a 60 s timer first and cancel it with a ready branch, join a yield with a ready branch, or wrap a yield in a 60 s timeout. Both programs use left priority for the timer race. |
+| `read4k`, `read64k` | A task opens and sequentially reads 128 or 256 MiB. Verify exact reads and the sum of each block's first and last bytes. |
+| `read64k_x8`, `read128k_x16` | Each task opens the same input independently and starts at byte zero. Eight readers process 1 GiB in total, or 16 readers process 512 MiB. |
+| `write64k` | Create or truncate a file, write 512 copies of a seeded 64 KiB block and call `sync_data` once at the end. Tokio flushes first. Compare all 32 MiB after timing. |
+| `sleep1`, `sleep64` | Time 256 sleeps in one task or 128 sleeps each in 64 tasks, from requesting 1 ms to resumption. Record every early return. |
+| `tcp64`, `tcp64_x16` | Echo 64 B over one connection for 16,384 requests or over 16 connections for 4,096 requests each. |
+| `tcp4k_x32`, `tcp64k_x8` | Echo 4 KiB over 32 connections for 1,024 requests each, or 64 KiB over eight connections for 2,048 requests each. |
+| `parked`, `parked4k` | Hold handles for 50,000 tasks with empty output or 8,192 tasks returning 4 KiB arrays. Park them on a semaphore with zero permits, then close it and verify all returned values. |
 
-**内存。** 读取空闲和全部任务启动后各静置 50 ms 的 `smaps_rollup`。每任务的 RSS 增量包含任务、句柄、等待队列和分配器开销。采样时尚未返回结果。当前 nanio 在成功完成时才分配输出，因此大输出组不包括完成后可能同时留存的结果。
+The [Rattle](mixed.rt) and [Rust](tokio/src/mixed.rs) mixed workloads exercise scheduling while an I/O request is pending. Comparing language implementations includes differences in compiler output, task representation, synchronization and drivers.
 
-**统计。** 先在每轮内按最近秩计算延迟分位数，再取各轮分位数的中位数。相对吞吐先对同轮的两个实现做除法，再汇总中位数和包含端点的四分位数，因此与两列中位数直接相除可能略有差异。四分位区间描述测量离散程度。独立 CPU 测量采用 `RUSAGE_CHILDREN`，用户态和内核态时间覆盖预热、创建、退出与所有线程，分母包含预热操作。亲和性对照固定 4 个工作线程和 1 个读取任务，只改变可用 CPU 集合，每轮轮换编号。
+## Reading the results
 
-平均使用核数按各线程累计 CPU 时间除以进程经过时间计算，再取各轮中位数，包括主线程、预热和退出。核数上升可能由有效计算、竞争或自旋造成，需要结合吞吐量和每次操作 CPU 时间解读。共享锁和通道的参与者允许迁移，工作线程数不表示消息每次都需要跨核。不同机器、磁盘、连接模式和长时间混合负载需要单独测量。
+- **Pairing.** The runner shuffles case and worker groups and cycles through randomized permutations of engine order per group. It starts a fresh process for every [trial](results/rounds.csv) with logging disabled. For each pair it divides nanio throughput by standard Tokio throughput, then takes the median and inclusive quartiles. Dividing the two absolute medians may give a different number. The whiskers show spread across trials.
+- **Files.** The runner touches each input page before reading. Reported MiB/s measures logical throughput from the warm page cache. Physical storage performance requires a separate experiment. nanio uses explicit offsets and Tokio uses independent cursors. The `tokio-ring` build enables `tokio/io-uring` and `--cfg tokio_unstable`. Before timing, strace observed 36 regular input reads for standard Tokio, and 38 `io_uring_enter` calls with zero regular input reads for each ring build. The timed runs execute without tracing.
+- **Network.** Each IPv4 loopback connection uses a separate blocking client thread and one outstanding request. Both endpoints enable `TCP_NODELAY`. After warmup the clients synchronize at a barrier. Each request includes a sequence number and every echo is checked byte for byte. Elapsed time spans the earliest start to the latest finish. MiB/s counts request bytes only.
+- **Latency.** The [summary](results/summary.csv) reports the median of each round's nearest-rank P50, P95 and P99. TCP measures send to full reply. Timer latency includes the requested sleep. The latency, CPU and memory charts scale each row independently.
+- **Memory.** After 50 ms at each checkpoint, the runner samples `smaps_rollup`. The RSS delta includes tasks, handles, wait queues and allocator overhead. nanio allocates output storage on completion. The parked-task cases exclude completed results held by callers.
+- **CPU.** [Separate processes](results/cpu.csv) measure `RUSAGE_CHILDREN` over creation, warmup, execution and teardown. Operation counts include warmups. Effective cores equal user plus system CPU time divided by wall time. A higher value can reflect useful work, contention or spinning. [Affinity trials](results/affinity.csv) hold the worker count at four and rotate CPU IDs at each allowed width for a single 64 KiB sequential reader.
 
-## 历史结果
-
-[17 项对照](optimized/report.md)保留了从 `14df003` 到 `b2dfb7a` 的 24 轮配对结果。[早期测量](results/report.md)记录了 `14df003` 与 Tokio 的 18 轮对照。两份历史报告均使用 Intel Core Ultra 7 265，运行时使用 CPU 2 到 7，客户端使用 CPU 8 到 19。硬件、CPU 分配和工作负载都与本轮不同。比较代码改动时请使用各份报告内部的配对比值。
+Work can migrate between workers. A four-worker run can use additional threads for the caller, I/O or blocking operations. These results apply to this host, cache state and concurrency pattern.

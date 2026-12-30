@@ -146,7 +146,7 @@ impl Future for Notified<'_> {
         if self.ticket.empty() && !Arc::ptr_eq(&self.generation, &state.generation) {
             drop(state);
             self.done = true;
-            ffi::nio_log("等待通知前已收到广播".as_bytes(), 0, 0);
+            ffi::nio_log("Received broadcast before waiting".as_bytes(), 0, 0);
             return Poll::Ready(Ok(()));
         }
         if state.take(&mut self.ticket) {

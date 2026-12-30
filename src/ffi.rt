@@ -104,7 +104,7 @@ impl Ring {
     pub fn new(depth: u32) -> crate::Result<(Ring, bool)> {
         let mut handle = 0;
         let code = nio_ring(depth, &mut handle);
-        nio_log("初始化 io_uring".as_bytes(), depth as u64, code);
+        nio_log("Initialize io_uring".as_bytes(), depth as u64, code);
         crate::checked(code)?;
         Ok((Ring(handle), code > 0))
     }

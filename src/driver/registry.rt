@@ -104,7 +104,7 @@ impl Registry {
         let id = self.requests.reserve(charge)?;
         if let Some(at) = timer {
             timers::insert(&mut self.timers, &mut self.requests, id, at, signal);
-            ffi::nio_log("登记定时器".as_bytes(), id, i32::try_from(io.request.flags).unwrap_or(-1));
+            ffi::nio_log("Registered timer".as_bytes(), id, i32::try_from(io.request.flags).unwrap_or(-1));
             return Ok(Started::Waiting(id));
         }
         let mut request = io.request;
@@ -113,12 +113,12 @@ impl Registry {
         match submitted {
             ffi::Submission::Rejected(code) => {
                 self.requests.release(id, Release::Rejected);
-                ffi::nio_log("异步操作提交失败".as_bytes(), id, code);
+                ffi::nio_log("I/O submission failed".as_bytes(), id, code);
                 Err(Error::Os(code.saturating_neg()))
             }
             ffi::Submission::Immediate(value) => {
                 let result = self.receive(id, value, io);
-                ffi::nio_log("提交时操作已完成".as_bytes(), id, value);
+                ffi::nio_log("I/O completed during submission".as_bytes(), id, value);
                 Ok(Started::Ready(result?))
             }
             ffi::Submission::Waiting => {
@@ -200,7 +200,7 @@ impl Registry {
                 let pos = *index;
                 timers::remove(&mut self.timers, &mut self.requests, id, pos, None);
                 self.requests.release(id, Release::Expired);
-                ffi::nio_log("撤销定时器".as_bytes(), id, 0);
+                ffi::nio_log("Removed timer".as_bytes(), id, 0);
                 return Withdrawal::Timer;
             }
             Status::Elapsed(_) => self.requests.release(id, Release::Expired),

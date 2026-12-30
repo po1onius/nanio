@@ -25,7 +25,7 @@ fn main() -> u8 {
     match result {
         Ok(42) => 0,
         _ => {
-            let _ = writeln!(std::io::stderr(), "调度验证失败 {result:?}");
+            let _ = writeln!(std::io::stderr(), "Scheduler check failed {result:?}");
             1
         }
     }

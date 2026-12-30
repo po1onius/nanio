@@ -38,19 +38,19 @@ pub(super) struct Transfer<'a> {
 impl Transfer<'_> {
     pub(super) fn operation(&self) -> &'static str {
         match self.request.kind {
-            SLEEP => "设置定时器",
-            OPEN => "打开文件",
-            READ => "读取文件",
-            WRITE => "写入文件",
-            SYNC => "同步文件",
-            UNLINK => "删除路径",
-            MKDIR => "创建目录",
-            RENAME => "重命名路径",
-            CONNECT => "发起连接",
-            ACCEPT => "等待连接",
-            READABLE => "等待套接字可读",
-            SEND => "发送数据",
-            SHUTDOWN => "关闭写端",
+            SLEEP => "Set timer",
+            OPEN => "Open file",
+            READ => "Read file",
+            WRITE => "Write file",
+            SYNC => "Sync file",
+            UNLINK => "Unlink path",
+            MKDIR => "Create directory",
+            RENAME => "Rename path",
+            CONNECT => "Connect socket",
+            ACCEPT => "Accept connection",
+            READABLE => "Wait for socket readability",
+            SEND => "Send data",
+            SHUTDOWN => "Shut down write side",
         }
     }
 
@@ -120,10 +120,10 @@ impl<'a> Io<'a> {
         if matches!(self.transfer.request.kind, SEND) {
             let code = ffi::nio_try_send(self.transfer.request.fd, self.transfer.input);
             if code != ffi::EAGAIN {
-                ffi::nio_log("套接字立即发送".as_bytes(), signal.id(), code);
+                ffi::nio_log("Immediate socket send".as_bytes(), signal.id(), code);
                 return Ok(Some(checked(code)?));
             }
-            ffi::nio_log("发送遇到背压，提交 io_uring".as_bytes(), signal.id(), self.transfer.request.fd);
+            ffi::nio_log("Socket backpressure, submitting send via io_uring".as_bytes(), signal.id(), self.transfer.request.fd);
         }
         let driver = signal.driver()?;
         match driver.start(signal, &mut self.transfer)? {

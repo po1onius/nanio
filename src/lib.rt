@@ -54,21 +54,21 @@ impl std::fmt::Display for Error {
         let os;
         let text = match self {
             Error::Os(code) => {
-                os = format!("系统调用失败，错误码 {code}");
+                os = format!("system call failed with error code {code}");
                 os.as_str()
             }
-            Error::InvalidInput => "参数无效",
-            Error::InvalidData => "数据不符合预期",
-            Error::OutsideRuntime => "当前线程没有活动的异步任务",
-            Error::BlockingInRuntime => "异步任务中不能阻塞等待",
-            Error::WouldBlock => "当前操作需要等待",
-            Error::Closed => "资源已关闭",
-            Error::Cancelled => "任务已取消",
-            Error::Consumed => "结果已被取走",
-            Error::Exhausted => "容量或编号已耗尽",
-            Error::TimedOut => "操作超时",
-            Error::UnexpectedEof => "读取完成前已到达末尾",
-            Error::WriteZero => "写入没有取得进展",
+            Error::InvalidInput => "invalid input",
+            Error::InvalidData => "invalid data",
+            Error::OutsideRuntime => "no active task on this thread",
+            Error::BlockingInRuntime => "cannot block inside an async task",
+            Error::WouldBlock => "operation would block",
+            Error::Closed => "resource closed",
+            Error::Cancelled => "task cancelled",
+            Error::Consumed => "result already taken",
+            Error::Exhausted => "capacity or identifier space exhausted",
+            Error::TimedOut => "operation timed out",
+            Error::UnexpectedEof => "unexpected end of file",
+            Error::WriteZero => "write made no progress",
         };
         out.pad(text)
     }

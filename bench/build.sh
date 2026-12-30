@@ -13,7 +13,7 @@ if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
 fi
 digest=$(cd bench && "${PYTHON:-python3}" -B -c 'from run import source_digest; print(source_digest())')
 rm -f -- "$out/source.sha256" "$out/binaries.sha256"
-printf '正在构建 Tokio 常规版、实验性 io_uring 版和独立 TCP 客户端\n'
+printf 'Building standard Tokio, experimental Tokio io_uring and the standalone TCP client\n'
 rattle_path=$(command -v rattle || echo "$(guix build rattle@0.0-0.3237c14)/bin/rattle")
 uring_prefix=${LIBURING:-$(guix build liburing)}
 {
@@ -28,7 +28,7 @@ cp "$CARGO_TARGET_DIR/release/tokio-bench" "$out/tokio"
 cp "$CARGO_TARGET_DIR/release/client" "$out/client"
 RUSTFLAGS="$RUSTFLAGS --cfg tokio_unstable" cargo build --release --locked --manifest-path "$manifest" --features uring --bin tokio-bench
 cp "$CARGO_TARGET_DIR/release/tokio-bench" "$out/tokio-ring"
-printf '正在验证并优化 nanio 性能测试程序\n'
+printf 'Verifying and optimizing the nanio benchmark\n'
 BUILD_DIR="$out/rattle" bash tools/build.sh release bench/main.rt nanio
 (
     cd "$out"

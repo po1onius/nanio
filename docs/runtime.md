@@ -1,93 +1,104 @@
-# nanio 运行时设计
+# Runtime design
 
-本文说明调度器、同步对象和 I/O 驱动之间的约定。公开接口、构建命令和平台要求见[项目说明](../README.md)。
+The [API guide](api.md) describes the public interface. This document follows tasks through scheduling, synchronization and kernel I/O. See the [project overview](../README.md) for platform requirements.
 
-## 任务从创建到完成
+## Task lifecycle
 
-[调度器](../src/runtime.rt)把工作任务的 Future 和完成通知一起固定在堆上。就绪队列里移动的是持有它的 `Job`。`JoinHandle` 独占结果领取权，并在析构时请求取消尚未结束的任务。`detach()` 先解除这项责任，再释放句柄。运行时只在成功生成结果时为输出申请独立空间，所以一个等待中的任务无须预留整个输出值。输出被等待者取走或最后一个持有者释放时，这部分空间归还分配器。
+The [scheduler](../src/runtime.rt) pins a worker task's future and completion publisher together on the heap. The owning `Job` moves through ready queues. A `JoinHandle` owns the exclusive right to take the output. Dropping a live handle requests cancellation. `detach()` disarms that responsibility first. A pending task needs no separate allocation for its eventual output. A successful completion allocates the output, which is released when taken or when the last owner drops.
 
-[`Running`](../src/runtime/completion.rt) 在轮询返回 Ready 时原位析构 Future，随即由 `Delivery` 取走发布端并写入结果。仍持有发布端就被析构时，`Delivery` 发布取消。发布在锁内写入结果并取走等待者，释放锁后才发送通知。阻塞等待先监听条件变量再进锁检查结果，异步等待在锁内登记 `Signal`。执行中的一次轮询允许先完成。已经产生的结果不会被并发到达的取消请求覆盖。
+When a poll returns Ready, [`Running`](../src/runtime/completion.rt) drops the future in place before `Delivery` takes the publisher and writes the result. Dropping a `Delivery` that still owns the publisher publishes cancellation. Publication writes the result and takes the waiter under the lock, then sends the notification after unlocking. A blocking waiter listens on a condition variable before taking the lock to check the result. An async waiter registers a `Signal` under the lock. An in-progress poll can finish before cancellation takes effect. A concurrent cancellation cannot overwrite a produced result.
 
-`try_join`、`blocking_join` 和异步等待共用完成槽。槽内没有结果时，前者不登记唤醒目标，后两者分别登记线程通知或任务信号。两种同步调用都借用可变句柄。`blocking_join` 在任务内直接返回 `BlockingInRuntime`，不会消费领取权。成功领取、确认取消或确认已消费后，句柄释放完成槽引用并解除析构取消。控制块仍然存活，原任务编号可以继续查询。`abort_and_wait` 先请求取消再异步读取，允许返回并发完成的值。单独的 `abort` 只报告是否接受了请求。
+`try_join`, `blocking_join` and async polling share a completion slot. When pending, `try_join` leaves the wake target alone, `blocking_join` installs a thread notification and polling registers a task signal. Both synchronous methods borrow a mutable handle. Inside a task `blocking_join` returns `BlockingInRuntime` without consuming the right to take the output. Taking a value, observing cancellation or confirming prior consumption releases the slot reference and disarms cancellation on drop. The control block remains available for querying the original task ID. `abort_and_wait` requests cancellation and then awaits the outcome, including any value completed concurrently. `abort` reports whether the request was accepted.
 
-普通 `spawn` 和 `spawn_tracked` 共用调度、交付和领取路径。后者用 `Seen<F>` 在证明里记住初始 Future。写端、读端各持一个与完成槽配对的 `Half`，校验领取和发布至多各一次。这些证明数据不需要额外的运行时锁。
+`spawn` and `spawn_tracked` use the same scheduling and delivery machinery. The latter remembers the initial future via `Seen<F>` in the proof. Each endpoint holds a `Half` paired with the completion slot, enforcing at most one publication and one successful take. This proof state needs no extra runtime locks.
 
-### 唤醒与取消
+## Waking and cancelling tasks
 
-[原生任务的控制字](../src/runtime/control.rt)与任务本体分开存放。同一个原生任务的 `Runnable` 只由一个位置持有。它可以在队列中、在工作线程手里，或在工作线程的等待表中。信号只引用任务控制信息。每个运行时使用不回绕的任务编号，耗尽编号会返回 `Error::Exhausted`。每个原生工作线程可保留最近结束任务的一个控制块。下一次提交时，只有 `Arc::get_mut` 确认没有其他引用，才能替换任务编号、运行时句柄和控制字。旧信号、Waker 或句柄仍存活时会申请新控制块。
+The [native control word](../src/runtime/control.rt) lives separately from the task. A native `Runnable` has one owner at any time, either a queue, a worker or a worker's parking table. Signals reference only the control state. Task IDs never wrap within a runtime. Exhaustion returns `Error::Exhausted`.
 
-| 控制字 | 含义 |
-|---|---|
-| 低位 `QUEUED` | 已经收到唤醒或重新排队请求。新建任务和主动让出的任务可以直接在队列里，无须设置这一位 |
-| 低位 `CANCEL` | 下次开始轮询前放弃任务。设置时同时请求重新入队 |
-| 低位 `FINISHED` | 已结束，旧信号不能恢复任何任务 |
-| 第 3 至 10 位 | 挂起时所属的工作线程，范围 0 到 255 |
-| 第 11 位及以上 | 挂起时的槽位加一。零表示没有等待表位置 |
+Each native worker can retain one recently finished control block. On the next submission it replaces the ID, runtime handle and control word only if `Arc::get_mut` confirms exclusive ownership. An outstanding signal, waker or handle forces a new allocation.
 
-轮询开始时取走唤醒和取消标志。若返回 Pending，工作线程持有自己的队列锁，尝试把零原子替换为编码后的等待位置。此时有两种情况。
+| Control word field | Meaning |
+| --- | --- |
+| `QUEUED` | A wake or requeue has been requested. New and yielding tasks can already be in a queue with this flag clear. |
+| `CANCEL` | Drop before the next poll. Setting this flag also requests a requeue. |
+| `FINISHED` | The task ended. Old signals cannot resume it. |
+| Bits 3–10 | Native worker holding the parked task, from 0 to 255 |
+| Bits 11 and above | Parking slot plus one. Zero indicates no slot. |
 
-1. 唤醒先发生，控制字已经带有请求位。替换失败，当前线程把任务放回就绪队列。
-2. 工作线程先公布等待位置。第一个设置请求位的唤醒者负责取回任务。取回时要获取同一把队列锁，并再次核对任务编号。其他唤醒者只合并请求位。
+Starting a poll consumes wake and cancellation flags. On Pending, the worker holds its queue lock and tries to replace zero atomically with the encoded parking location.
 
-本线程唤醒本线程的任务时，可以把一个待取回的位置和编号留到下一次取任务时一起处理。跨线程、跨运行时的唤醒和取消仍走同步路径。工作线程收到本地完成事件时可以在一次加锁中取回多个等待者。关闭运行时会先设置关闭标志，再在锁内移出各队列，最后在锁外析构任务。
+1. If a wake set the request bit first, the replacement fails. The worker puts the task back in its ready queue.
+2. If the worker published the location first, the first waker to set the request bit takes responsibility for retrieval. It acquires the same queue lock and checks the task ID again. Later wakes merge their request bits.
 
-### 任务分配与协作
+A worker waking one of its own tasks can defer a location and ID until the next dequeue. Cross-thread and cross-runtime wakes and cancellation use synchronous routing. Local completions can resume several waiters under one lock. Shutdown sets the closed flag, drains queues under their locks and drops tasks after unlocking.
 
-每个原生工作线程维护一个 [FIFO 就绪队列](../src/runtime/queue.rt)和容纳挂起任务的[等待表](../src/runtime/parking.rt)。外部提交轮换使用工作线程。同一轮询内的少量子任务从本线程开始分配，大批提交会分段分配。回收本地完成事件后，如果没有本地就绪任务，即使还有在途 I/O 也会尝试窃取。窃取用非阻塞加锁，从至少两个就绪任务的队列转移约一半，单次最多 32 个。提交任务或从等待表直接恢复任务时，就绪队列长度每达到 32 的倍数就重试主动分发。没有全局 FIFO 顺序保证。
+## Scheduling and cooperation
 
-多线程模式每 16 次轮询采样一次单调时钟。队列清空后重新开始采样。如果一段连续轮询耗时达到 128 µs，工作线程会尝试分发余下的任务。接下来的 5 ms 内，原队列与接收任务的队列都优先在空闲时恢复自己的任务，减少刚分出的计算任务被其他线程立刻拉回的情况。队列已经在执行任务或偏好过期后，唤醒者可以把任务移到本线程，减少锁或通道交接时的跨核通信。该偏好不影响工作窃取。
+Each native worker has a [FIFO ready queue](../src/runtime/queue.rt) and a [parking table](../src/runtime/parking.rt). External submissions rotate across workers. Within a poll, small batches of children start locally and large batches are distributed in chunks. After collecting local completions, an idle worker can steal even with pending I/O. Stealing tries a nonblocking lock and moves about half a queue of at least two tasks, up to 32 at once. Submission or direct resumption retries work sharing when the ready length reaches a multiple of 32. Global FIFO ordering is unspecified.
 
-`Runtime::run` 通过 `block_on` 驱动返回 `nanio::Result` 的任务，再合并两层同类错误。`block_on` 使用调用线程。它可以驱动借用调用方数据的根任务。工作任务在执行过程中可能迁移，不能依赖线程局部数据在两次轮询间不变。跨运行时提交时，显式传入的 `Handle` 决定归属。
+With multiple workers, the scheduler samples the monotonic clock every 16 polls, restarting sampling when the queue empties. If a span of continuous polling reaches 128 µs, the worker tries to distribute remaining work. For 5 ms the source and receiving queues prefer to resume their own tasks when idle. This reduces immediate migration of newly distributed computation. While a queue is busy or after the preference expires, a waking worker can take the task locally to reduce cross-core lock and channel handoffs. The preference leaves stealing enabled.
 
-异步锁、许可、通道、通知、任务等待和 I/O 在持续就绪时共享协作预算。每次轮询初始预算为 128，预算用完后会请求重新调度。已登记的等待不会因为预算不足被撤销。纯计算仍需主动调用 `task::yield_now().await`。工作线程在下一轮入队，根任务和兼容任务通过同一个线程局部标记决定是否立即重新轮询。
+`Runtime::run` drives the root via `block_on` and combines the two layers of `nanio::Error`. The calling thread runs the root, which can borrow caller data. Worker tasks can migrate between polls and must allow thread-local state to change. An explicit `Handle` determines the destination when submitting across runtimes.
 
-### 标准唤醒和组合子
+Continuously ready locks, permits, channels, notifications, joins and I/O share a budget of 128 per poll. Exhaustion requests rescheduling while keeping existing registrations intact. CPU-bound code should periodically call `task::yield_now().await`. A yielding worker task requeues on the next turn. Roots and compatibility tasks use the same thread-local flag to decide whether to repoll immediately.
 
-[`compat::block_on` 和 `compat::spawn_on`](../src/runtime/compat.rt) 分别用 `Arc<Parker>` 和 `Arc<Control>` 创建标准 Waker。标准任务的控制字在没有等待表槽位时用第 3 位置位表示挂起。唤醒者将任务编号放入兼容队列。工作线程在轮询前从任务表取走任务，先放回任务再发布等待状态。如果轮询期间已经收到唤醒，就直接重新入队。完成、取消和过期唤醒仍由同一组控制位处理。
+## Standard wakers and combinators
 
-标准任务的用户代码和析构契约允许 panic。标准根任务正常返回时，如果传入的 Future 可以从初态轮询，调用者可以使用它的完成契约。独立线程按需创建。上限由 `Builder::compat_workers` 配置，默认与原生工作线程数相同。工作线程强引用标准任务表，运行时只保留表的弱引用、就绪编号和线程句柄。关闭时唤醒所有兼容线程，由最后一个持有者释放挂起任务。未使用标准入口时不启动这些线程。
+[`compat::block_on` and `compat::spawn_on`](../src/runtime/compat.rt) build standard wakers from `Arc<Parker>` and `Arc<Control>` respectively. A compatibility task uses bit 3 to represent parking without a table slot encoded in the word. Wakers queue task IDs. Workers remove tasks from the table before polling and put them back before publishing the parked state. A wake during a poll triggers immediate requeue. The same flags handle completion, cancellation and stale wakes.
 
-[`Active`](../src/task.rt) 在原位保留一个固定的 Future 或完成标记。轮询成功和取消都在原位置切换到完成标记。`join` 只保留已经结束的分支的输出，不会为了等待另一个分支而延长已完成 Future 的生命周期。`select` 在创建时通过线程局部的轮换标记选择先检查的一侧，后续轮询保留顺序。`select_biased` 固定左侧优先。完成时两者都原位丢弃落选的一侧。`timeout` 和 `timeout_at` 先轮询用户 Future，再检查定时器。丢弃拥有的任务句柄会请求取消，丢弃对句柄的可变借用只结束这次等待。
+Standard tasks allow user code and destructors to panic. On normal successful return from a standard root, the caller can use the future's completion contract given initial pollability. Dedicated threads start on demand. `Builder::compat_workers` sets their maximum, defaulting to the native worker count. Workers hold strong references to the compatibility task table. The runtime retains a weak reference, ready IDs and thread handles. Shutdown wakes all compatibility threads and the final owner drops parked tasks. Native-only applications start no compatibility threads.
 
-## 同步原语
+[`Active`](../src/task.rt) holds a pinned future or a completion marker in place. Both completion and cancellation replace the future with the marker. `join` retains an early branch's output and drops the completed future immediately. `select` uses a thread-local toggle at creation to choose the first side and keeps that order through later polls. `select_biased` always starts on the left. Both drop the losing branch in place. `timeout` and `timeout_at` poll the user's future before the timer. Dropping an owned handle requests cancellation. Dropping a mutable borrow only ends that wait.
 
-[等待队列](../src/sync/waiters.rt)用下标连接前后节点，释放后的节点可复用。插入、取消和取队首不需要遍历整个队列。唤醒信号在同步对象解锁后发送，避免持有内部锁进入调度器。
+## Synchronization
 
-- 互斥锁解锁时把队首从等待转为已分配，直接取走队首信号。获选者领取前，其他调用者不能取得值。获选者取消时，下一位获得预留。互斥锁使用 `Box<T>` 固定数据地址，锁和守卫交接所有权时只移动指针。读写锁在连续写入时复用同一个 Box。写后第一个读者建立共享的 Arc，读者按引用访问。写者取得全部许可后取回独占的 Box。读守卫先释放 Arc，再归还许可。两种写入路径都使用[独占槽](../src/sync/ledger.rt)。写入者归还值时需要原槽签发的凭据，归还前槽位必须为空。
-- 信号量记录各个等待者申请的数量。按 FIFO 顺序为连续满足条件的请求预留许可，遇到第一份无法满足的申请就停止。一次归还可以唤醒多个读者。已预留的许可不计入 `available_permits()`。取消会归还预留并继续分配。关闭会撤销未消费的预留。
-- 单次通道和任务完成通知共用[结果槽](../src/output.rt)。槽位在等待登记、已发布、已消费三种状态中取其一。接收端成功领取或确认已关闭后立即释放共享引用。提前析构时清除信号，并在锁外销毁未取走的值。
-- 有界 MPSC 在接收消息后按等待顺序预留腾出的容量。消息入队与消耗预留名额在同一状态转换内完成。新的发送者不能占用预留名额。获得名额的发送操作若被丢弃，会把机会交给下一位。`reserve` 和 `try_reserve` 返回的 `mpsc::Permit` 持有一张已分配的票。空位充足时直接分配新票，排队后由等待对象把获选的原票移交给许可。使用许可发送会在同一个锁内消耗票并入队。关闭时清空等待队列，尚未使用的许可再发送时取回原值。消息按实际入队顺序接收。所有发送端共享一个 `Arc<Producers<T>>`。最后一个发送端释放时关闭写入并唤醒等待接收的一方。关闭后仍可排空已入队的消息。
-- `notify_one` 交付后如果接收方尚未消费就取消，会把通知转交或存为一份许可。`notified()` 在锁内记录当前广播代的 `Arc`。`notify_waiters` 在同一把锁内切换仍有观察者的广播代，并为已排队的请求分配广播标记。尚未登记的等待对象首次轮询时若发现代已改变，立即完成且不消耗单次通知。只要有旧对象持有该代，指针就不会被复用。
+[Wait queues](../src/sync/waiters.rt) use indices to link neighbors and reuse released nodes. Insertion, cancellation and removal at the head avoid full scans. Notifications enter the scheduler after the internal lock is released.
 
-## 环与内核请求
+- **Locks.** Mutex unlock reserves the value for the first waiter and takes its signal. Cancellation transfers this reservation. A `Box<T>` keeps the address stable as ownership moves between lock and guard. An RwLock reuses the box across consecutive writes. The first reader after a write creates a shared `Arc`. A writer recovers exclusive ownership after acquiring all permits. Read guards release the `Arc` before returning permits. Both write paths use an [exclusive slot](../src/sync/ledger.rt). Returning a value requires a token from its original slot and the slot must be empty.
+- **Semaphore.** Each waiter records its requested amount. Allocation reserves permits in FIFO order until the first unsatisfied request. A single release can wake multiple readers. `available_permits()` excludes reservations. Cancellation refunds and redistributes them. Closing revokes unused reservations.
+- **Oneshot.** Task completion and oneshot share an [output slot](../src/output.rt) in a waiting, published or consumed state. A receiver releases its shared reference upon successful receipt or confirmed closure. Early drop clears the signal and destroys any unclaimed value outside the lock.
+- **Bounded MPSC.** Each receive makes room for a queued sender in order. Enqueue and reservation consumption are one transition. New senders cannot take reserved space. Cancellation passes the slot on. A `mpsc::Permit` from `reserve` or `try_reserve` holds an assigned ticket. Immediate reservations create a ticket, queued ones transfer the original winning ticket. A permit send consumes the ticket and enqueues under one lock. Closing empties the wait queue. An unused permit then returns the original value on a failed send. Messages arrive in enqueue order. Senders share an `Arc<Producers<T>>`. The last sender closes writes and wakes the receiver. Buffered messages remain available.
+- **Notify.** If a selected waiter cancels before consuming `notify_one`, the notification passes on or becomes a stored permit. `notified()` records an `Arc` for the current broadcast generation under lock. `notify_waiters` switches an observed generation under the same lock and marks queued requests. A previously created waiter observing a changed generation on first poll completes without consuming a single notification. A live reference prevents pointer reuse.
 
-运行时创建时先申请一个共享环，让内核不支持 io_uring、访问受限等错误能在构造时返回。工作线程首次使用驱动时申请独立的环。独立环创建失败时，该线程改用共享环。根任务和回退路径共用按需启动的完成队列线程。私有环由对应工作线程在轮询间隙和休眠前回收完成事件。
+## Rings and kernel requests
 
-[I/O Future](../src/driver/operation.rt) 区分未登记、等待中和已结束。只有未登记时可以绑定描述符或输出缓冲区。驱动检查结果只借用传输参数。重复轮询仍在等待的请求时沿用原驱动和原编号，在登记表中更新唤醒目标。
+Construction creates a shared ring so unsupported or denied io_uring access fails early. A worker tries to create a private ring on first driver use and falls back to the shared ring on failure. The root and fallback paths use an on-demand completion thread. A private ring's worker drains completions between polls and before sleeping.
 
-[驱动](../src/driver.rt)通过[登记表](../src/driver/registry.rt)为每个请求生成一个 64 位编号，低 32 位是槽位，随后 31 位是代数。代数用尽的槽位不再复用。零留给唤醒，最高位置位表示异步取消的回执。只有原操作的完成事件可以释放请求资源。完成处理与提交共用登记表锁。执行用户任务、唤醒信号和阻塞式内核等待时都不持这把锁。
+An [I/O future](../src/driver/operation.rt) can be fresh, waiting or finished. Only a fresh operation can bind a descriptor or an output buffer. The driver borrows transfer parameters when checking results. Repolling a pending operation reuses its driver and ID and updates its wake target.
 
-- [C 接口](../ffi/uring.c)为内核延后读取的地址、路径、时间参数和数据维持稳定存储。每个环的缓冲区复用预算为 512 KiB，按槽位申请过的最大载荷计费，每个至少计 4 KiB。预算不足时仍可提交请求，完成后释放该缓冲区。预算不包括 C 元数据和在途请求临时占用。单纯等待可读和使用堆定时器都不需要申请数据缓冲区。
-- 普通文件读写若提交后队首已经是本次请求的完成事件，就直接取回结果。否则保存信号和文件描述符引用，等待完成。用户缓冲区只在调用期间参与复制。`fs::read` 直接把内核缓冲区中的数据复制到结果向量的尾部，读到文件末尾再截断。
-- TCP 端点使用标准库的 `SocketAddr`。Rattle 按目标平台的 `sockaddr_in` 和 `sockaddr_in6` 布局编码数据，C 层检查长度与地址族，连接请求把地址复制到内核操作期间稳定的缓冲包。地址查询返回 IP 和端口，IPv6 另含流信息与作用域。
-- TCP 发送先尝试带 `MSG_DONTWAIT` 和 `MSG_NOSIGNAL` 的发送。遇到背压时，复制输入并提交异步发送。每次 TCP 接收都用 `POLL_ADD` 等待可读，不给内核提交接收缓冲区。就绪后在本次轮询内执行非阻塞读取，若数据已被其他读者取走则重新等待。
-- 私有环可将多个可读性请求一起提交，最多 16 项且不超过环深度。回收前会先提交暂存项。取消尚未发布的可读性请求时，`unstage` 从暂存区移除提交项并以原编号生成 `-ECANCELED`。驱动收到这条记录或内核返回的原请求完成事件后才回收登记。异步取消本身的回执没有回收权。迟到的打开文件和接受连接结果会关闭描述符。
-- 工作线程在有内核请求或定时器时通过 io_uring 等待。外部入队若发现工作线程正在等待环，会向该环提交空操作。处理完成队列时使用 liburing 的探测接口，让内核有机会把溢出的完成事件移回环。即使另有任务一直主动让出，也会定期探测。
-- 驱动在登记表锁内重新检查待处理数、读取最近期限并公布等待状态。先到的通知会被记住，后到的通知提交空操作。其他线程撤销最后一个定时器时也会打断已公布的等待。提交唤醒失败最多尝试三次，失败后允许下一次入队重新通知。单次内核等待最多 100 ms，缺少 `IORING_FEAT_EXT_ARG` 时用 `ppoll` 等待环可读。没有待处理请求时，线程仍使用条件变量休眠。
-- 关闭时标记登记表并排队取消，每次回收最多处理 64 个取消请求。异步取消提交失败或收到意外错误时，每次回收至多在锁外做一次限时 1 ms 的同步取消，失败后重新排队。回收时按完整的请求编号核对代数。单次等待上限不代表整个关闭过程的上限，运行时仍需等待内核完成原请求。
+The [driver](../src/driver.rt) uses a [registry](../src/driver/registry.rt) to issue 64-bit IDs. The low 32 bits hold a slot and the next 31 bits hold a generation. Slots retire on generation exhaustion. Zero is reserved for wakeups and the high bit marks cancellation acknowledgements. The original completion releases request resources. Submission and completion share the registry lock. User tasks, wake delivery and blocking kernel waits run outside it.
 
-## 定时器
+### Buffers and sockets
 
-`Instant` 持有小于 2⁶³ 的单调时钟纳秒值。`sleep_until` 和 `timeout_at` 只接收这个类型。相对等待接收 `Duration`，在首次登记时计算截止时刻。`Interval::tick` 先检查下一个时刻是否溢出，成功到期后才推进周期，取消或失败保留原进度。
+The [C interface](../ffi/uring.c) keeps addresses, paths, time arguments and data stable while the kernel can access them. Each ring budgets 512 KiB for buffer reuse. Each slot costs its largest requested payload, at least 4 KiB. Submissions beyond the budget can proceed and free their buffers on completion. The budget excludes C metadata and temporary in-flight storage. Readability waits and heap timers require no data buffers.
 
-支持 `IORING_FEAT_EXT_ARG` 的私有环使用[最小堆](../src/driver/registry/timers.rt)管理单调时钟截止时间，槽位记录元素的当前位置。新项与父节点已满足顺序时，插入只向堆尾追加一次。其余插入和删除沿途搬移元素，同时更新反向索引。登记和取消为 O(log n)，读取最近截止时间为 O(1)。内核等待使用最近的截止时间，一次唤醒可以处理多个已到期的任务。线程繁忙时也会定期检查堆顶。共享环或缺少该特性的内核使用逐请求的 `IORING_OP_TIMEOUT`。
+For regular file reads and writes, a matching completion at the queue head immediately after submission can return directly. Otherwise the driver retains a signal and descriptor reference. User buffers participate only during copies. `fs::read` copies into the result vector's tail and truncates at EOF.
 
-驱动记录内核等待的迟到量，允许下一次较长的等待略早结束。提前量最多为剩余时间的四分之一且不超过 250 µs。唤醒后重新读取单调时钟，尚未到期的定时器仍留在堆上。这可能增加一次内核等待，实际延迟仍受系统负载和调频影响。
+TCP endpoints use `SocketAddr`. Rattle encodes the platform layouts of `sockaddr_in` and `sockaddr_in6`. C checks lengths and address families. Connect copies the address into stable storage for the request. Address queries include IP and port, plus IPv6 flow and scope information. Socket creation, binding, listening, address queries, options and final descriptor closure use short POSIX calls. Connect, accept and write shutdown use io_uring.
 
-## 验证范围
+Sends first try `MSG_DONTWAIT` and `MSG_NOSIGNAL`. Backpressure triggers a copy and asynchronous submission. Each nonempty receive uses `POLL_ADD` for readability. On readiness a nonblocking receive writes directly to the caller's buffer in that poll. If another reader consumed the data first, the operation waits again.
 
-[分派契约](../specs/Job.antt)和[手写证明](../proofs/Job.antt)在擦除类型时保留具体 Future 的状态条件。构造检查初始状态、跨线程传递条件及轮询和析构的无 panic 承诺。每次轮询都要在原位置借用任务，调用 vtable 中的方法，确认新状态满足条件，再结束借用。类型擦除不会产生新的外部公理。
+Private rings batch up to 16 readability requests within the ring depth and flush staged entries before draining completions. For cancellation before submission, `unstage` removes the entry and emits `-ECANCELED` with the original ID. This record or a kernel completion of the original request permits reclamation. A cancellation acknowledgement alone cannot free the slot. Late open and accept completions close returned descriptors.
 
-[证明架构](proof-architecture.md)列出各层的不变量、调用者可以使用的结论和反例检查。队列顺序、挂起槽和原子控制字分别有对应的证明。跨线程调度、外部事件和线程局部上下文组合后的全部交错仍需结合并发测试检查。
+### Waiting and shutdown
 
-Rattle 检查 MIR 对契约的遵守情况。构建脚本按[固定声明](../ffi/assumptions.txt)核对最终裁决里的外部假设，C 层另由 `make sanitize` 检查。使用 `NANIO_LOG=1` 可查看任务分配、提交、完成、取消和关闭日志。性能对照运行时会清除这一环境变量。
+A worker with kernel requests or timers can sleep in io_uring. External enqueue submits a no-op when a worker is waiting on its ring. Completion processing periodically probes through liburing to let the kernel move overflowed events back into the ring, even when another task keeps yielding.
+
+Under the registry lock the driver rechecks the pending count, reads the next deadline and publishes the waiting state. Earlier notifications are remembered. Later ones submit a no-op. Removing the last timer from another thread interrupts a published wait. Wake submission makes up to three attempts and a subsequent enqueue can retry. Each kernel wait is bounded by 100 ms. Kernels without `IORING_FEAT_EXT_ARG` use `ppoll` for ring readability. An idle thread without pending work sleeps on a condition variable.
+
+Shutdown marks the registry and queues cancellations. A drain handles up to 64 cancellation requests. When `IORING_OP_ASYNC_CANCEL` submission fails or yields an unexpected error, a drain can attempt one synchronous cancellation outside the lock with a 1 ms limit, requeuing on failure. Reclamation checks the complete ID including generation. Total shutdown time depends on the kernel completing original requests.
+
+## Timers
+
+`Instant` holds a monotonic nanosecond value below 2⁶³. `sleep_until` and `timeout_at` take instants. Relative waits compute deadlines from `Duration` at initial registration. `Interval::tick` first checks the next instant for overflow. It advances the period only on success and preserves progress on failure or cancellation.
+
+Private rings supporting `IORING_FEAT_EXT_ARG` use a [min-heap](../src/driver/registry/timers.rt) of deadlines. Slots store reverse indices. An already ordered insertion appends once. Other insertions and removals move entries along the path and update reverse indices. Registration and cancellation take O(log n), and reading the next deadline takes O(1). The nearest deadline determines the kernel wait. One wake can cover multiple timers. Busy workers also check the heap head periodically. Shared rings and older kernels use `IORING_OP_TIMEOUT` per timer.
+
+The driver measures late kernel wakeups and may end a subsequent long wait slightly early. The adjustment is capped at a quarter of the remaining time and 250 µs. After waking, the driver reads the clock again and leaves unexpired timers in the heap. This can add a kernel wait. Load and clock scaling still affect latency.
+
+## Verification and tracing
+
+[Dispatch contracts](../specs/Job.antt) and [proofs](../proofs/Job.antt) preserve concrete future state across type erasure. Construction checks initial state, thread transfer and no-panic obligations for polling and drop. Each poll borrows the pinned task, calls the vtable method, verifies the resulting state and ends the borrow. Erasure adds no external axioms.
+
+The [proof guide](proof-architecture.md) details invariants and counterexamples. Queue order, parking and atomic control transitions have individual proofs. Concurrent tests exercise interactions among scheduling, external events and thread-local state. Rattle checks MIR contracts. The build checks the verdict against [fixed declarations](../ffi/assumptions.txt) and `make sanitize` exercises the C layer. Set `NANIO_LOG=1` to trace scheduling, submission, completion, cancellation and shutdown. Benchmarks clear this variable.

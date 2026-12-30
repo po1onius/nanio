@@ -23,7 +23,7 @@ void nio_log(const char *message, size_t size, uint64_t id, int32_t status) {
         enabled = setting && *setting == '1';
     }
     if (enabled && size <= INT_MAX)
-        fprintf(stderr, "[nanio] %.*s，编号=%" PRIu64 "，状态=%d\n", (int)size, message, id, status);
+        fprintf(stderr, "[nanio] %.*s, id=%" PRIu64 ", status=%d\n", (int)size, message, id, status);
 }
 
 enum operation {
@@ -227,8 +227,8 @@ int nio_cancel(uintptr_t handle, uint64_t id, uint64_t tag) {
     return publish(ring, &entry);
 }
 
-_Static_assert(sizeof(struct sockaddr_in) == 16 && sizeof(struct sockaddr_in6) == 28, "套接字地址布局不匹配");
-_Static_assert(AF_INET == 2 && AF_INET6 == 10, "地址族编号不匹配");
+_Static_assert(sizeof(struct sockaddr_in) == 16 && sizeof(struct sockaddr_in6) == 28, "socket address layout mismatch");
+_Static_assert(AF_INET == 2 && AF_INET6 == 10, "address family number mismatch");
 
 static int address_of(struct sockaddr_storage *addr, const uint8_t *raw, size_t len) {
     if (len != sizeof(struct sockaddr_in6)) return -EINVAL;

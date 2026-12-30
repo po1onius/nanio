@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1038 623" width="1038" height="623" role="img" aria-labelledby="title desc">
+<title id="title">P99 latency</title>
+<desc id="desc">Microseconds   /   Lower is better. Bars share a scale within each row only.</desc>
+<rect width="100%" height="100%" rx="16" fill="white"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#172642">
+<text x="26" y="39" font-size="25" fill="#172642" text-anchor="start" font-weight="700">P99 latency</text>
+<text x="26" y="67" font-size="14" fill="#495d78" text-anchor="start" font-weight="400">Microseconds   /   Lower is better. Bars share a scale within each row only.</text>
+<text x="26" y="109" font-size="15" fill="#172642" text-anchor="start" font-weight="700">Workload</text>
+<text x="302" y="109" font-size="15" fill="#172642" text-anchor="middle" font-weight="700">Workers</text>
+<text x="864" y="109" font-size="15" fill="#007769" text-anchor="end" font-weight="700">nanio</text>
+<text x="1008" y="109" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">Tokio</text>
+<rect x="16" y="123" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="148" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms</text>
+<text x="302" y="148" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="132" width="155.872" height="9" rx="3" fill="#007769"/>
+<text x="864" y="148" font-size="15" fill="#007769" text-anchor="end" font-weight="700">1,009.92</text>
+<rect x="380" y="145" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="148" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">2,254.74</text>
+<text x="26" y="188" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms</text>
+<text x="302" y="188" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="172" width="156.401" height="9" rx="3" fill="#007769"/>
+<text x="864" y="188" font-size="15" fill="#007769" text-anchor="end" font-weight="700">1,014.74</text>
+<rect x="380" y="185" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="188" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">2,257.85</text>
+<rect x="16" y="203" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="228" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms × 64</text>
+<text x="302" y="228" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="212" width="150.374" height="9" rx="3" fill="#007769"/>
+<text x="864" y="228" font-size="15" fill="#007769" text-anchor="end" font-weight="700">1,016.05</text>
+<rect x="380" y="225" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="228" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">2,351.38</text>
+<text x="26" y="268" font-size="15" fill="#172642" text-anchor="start" font-weight="400">Sleep 1 ms × 64</text>
+<text x="302" y="268" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="252" width="149.097" height="9" rx="3" fill="#007769"/>
+<text x="864" y="268" font-size="15" fill="#007769" text-anchor="end" font-weight="700">1,017.28</text>
+<rect x="380" y="265" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="268" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">2,374.39</text>
+<rect x="16" y="283" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="308" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 64 B × 1</text>
+<text x="302" y="308" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="292" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="308" font-size="15" fill="#007769" text-anchor="end" font-weight="700">8.09</text>
+<rect x="380" y="305" width="340.212" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="308" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">7.91</text>
+<text x="26" y="348" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 64 B × 1</text>
+<text x="302" y="348" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="332" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="348" font-size="15" fill="#007769" text-anchor="end" font-weight="700">8.07</text>
+<rect x="380" y="345" width="338.899" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="348" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">7.86</text>
+<rect x="16" y="363" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="388" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 64 B × 16</text>
+<text x="302" y="388" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="372" width="340.362" height="9" rx="3" fill="#007769"/>
+<text x="864" y="388" font-size="15" fill="#007769" text-anchor="end" font-weight="700">45.61</text>
+<rect x="380" y="385" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="388" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">46.63</text>
+<text x="26" y="428" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 64 B × 16</text>
+<text x="302" y="428" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="412" width="282.974" height="9" rx="3" fill="#007769"/>
+<text x="864" y="428" font-size="15" fill="#007769" text-anchor="end" font-weight="700">19.41</text>
+<rect x="380" y="425" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="428" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">23.88</text>
+<rect x="16" y="443" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="468" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 4 KiB × 32</text>
+<text x="302" y="468" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="452" width="348" height="9" rx="3" fill="#007769"/>
+<text x="864" y="468" font-size="15" fill="#007769" text-anchor="end" font-weight="700">109.28</text>
+<rect x="380" y="465" width="342.728" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="468" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">107.62</text>
+<text x="26" y="508" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 4 KiB × 32</text>
+<text x="302" y="508" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="492" width="244.037" height="9" rx="3" fill="#007769"/>
+<text x="864" y="508" font-size="15" fill="#007769" text-anchor="end" font-weight="700">43.84</text>
+<rect x="380" y="505" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="508" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">62.51</text>
+<rect x="16" y="523" width="1006" height="40" rx="4" fill="#f3f7fb"/>
+<text x="26" y="548" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 64 KiB × 8</text>
+<text x="302" y="548" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">1</text>
+<rect x="380" y="532" width="301.97" height="9" rx="3" fill="#007769"/>
+<text x="864" y="548" font-size="15" fill="#007769" text-anchor="end" font-weight="700">100.19</text>
+<rect x="380" y="545" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="548" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">115.46</text>
+<text x="26" y="588" font-size="15" fill="#172642" text-anchor="start" font-weight="400">TCP 64 KiB × 8</text>
+<text x="302" y="588" font-size="15" fill="#495d78" text-anchor="middle" font-weight="400">4</text>
+<rect x="380" y="572" width="298.974" height="9" rx="3" fill="#007769"/>
+<text x="864" y="588" font-size="15" fill="#007769" text-anchor="end" font-weight="700">42.89</text>
+<rect x="380" y="585" width="348" height="9" rx="3" fill="#5545b4"/>
+<text x="1008" y="588" font-size="15" fill="#5545b4" text-anchor="end" font-weight="700">49.92</text>
+</g>
+</svg>
