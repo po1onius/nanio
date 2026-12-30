@@ -328,7 +328,7 @@ def measure(engine, case, workers, cwd, block, server, client):
 def verify_backends(cwd, server):
     tracer = shutil.which("strace")
     if not tracer:
-        tracer = subprocess.check_output(["guix", "build", "strace"], text=True).strip() + "/bin/strace"
+        raise RuntimeError("Install strace on PATH to verify benchmark backends.")
     case = Case("probe", "read", 1, 32, 4, 4096)
     trace = cwd / "trace"
     result = {}
@@ -373,7 +373,7 @@ def source_digest():
     folders = ("src", "ffi", "dispatch", "proofs", "specs", "examples/proofs", "bench")
     files = [p for path in folders for p in (ROOT / path).rglob("*")
              if p.suffix in {".rt", ".antt", ".c", ".rs", ".toml", ".lock"} and "target" not in p.parts]
-    files.extend(ROOT / p for p in ("tools/build.sh", "tools/verify-std.sh", "bench/build.sh", "ffi/assumptions.txt"))
+    files.extend(ROOT / p for p in ("tools/build.sh", "tools/check-ffi.sh", "tools/verify-std.sh", "bench/build.sh", "ffi/assumptions.txt"))
     return digest_files(files)
 
 

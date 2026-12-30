@@ -1,3 +1,5 @@
 /build/
+/bazel-*
+/.local/
 /bench/__pycache__/
 /bench/tokio/target/

@@ -3,7 +3,7 @@
 <p align="center"><strong>An async runtime for Rattle on Linux, built around io_uring.</strong></p>
 
 <p align="center">
-  <a href="manifest.scm"><img alt="Rattle 3237c14" src="https://img.shields.io/badge/Rattle-3237c14-5447ad"></a>
+  <a href="https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56"><img alt="Rattle 3237c14" src="https://img.shields.io/badge/Rattle-3237c14-5447ad"></a>
   <a href="#quick-start"><img alt="Linux x86-64-v3" src="https://img.shields.io/badge/Linux-x86--64--v3-263750"></a>
   <a href="docs/runtime.md"><img alt="I/O via io_uring" src="https://img.shields.io/badge/I%2FO-io__uring-007769"></a>
 </p>
@@ -31,12 +31,18 @@ nanio runs async tasks, timers, TCP connections and file operations in Rattle. Y
 
 Use an x86-64-v3 CPU and Linux with io_uring enabled and `IORING_FEAT_NODROP` available. Linux 6.1 or newer is recommended. The test suite uses IPv4 and IPv6 loopback. Container filters can block io_uring setup.
 
-With Guix and the [chorong channel](https://github.com/po1onius/cchanl) configured, run these commands from the repository root. The [manifest](manifest.scm) selects `rattle@0.0-0.3237c14`, liburing and the build tools. Allow at least 12 GiB for the first build. Later runs reuse the verified standard library in `build/std/`.
+Install [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel` or use Bazel 9.3.1. You also need a C toolchain and the liburing development files (tested with 2.15).
+
+Check out [Rattle 3237c14](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) beside nanio and follow [Rattle's bootstrap instructions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Keep the whole checkout, including `antt/` and `x86-model/`. The [Bazel module](MODULE.bazel) expects the compiler at `../rattle/rattle/build/rattle`.
+
+From the nanio root, build both examples and run the scheduler check.
 
 ```sh
-guix shell -m manifest.scm -- bash tools/build.sh verify examples/basic.rt basic
-./build/basic
+bazel build //examples:basic //examples:echo
+bazel run //examples:basic
 ```
+
+For a different checkout, pass `--override_module=rattle=/path/to/rattle/rattle` after `build` or `run`. The first build downloads Bazel dependencies, including the Rust toolchain for the C bridge, and verifies Rattle's standard library. Both examples check the [reviewed C declarations](ffi/assumptions.txt).
 
 The [example](examples/basic.rt) starts two workers and exits with status 0 when the child returns 42. Set `NANIO_LOG=1` to see scheduling and I/O events on stderr.
 
@@ -64,7 +70,7 @@ let result = Runtime::new(2).and_then(|rt| {
 });
 ```
 
-For a network example, run `NANIO_CLIENTS=4 make echo` in the development shell. The [server](examples/echo.rt) prints its loopback address, accepts four connections and applies a 30-second timeout to each read.
+For a network example, run `NANIO_CLIENTS=4 bazel run //examples:echo`. The [server](examples/echo.rt) prints its loopback address, accepts four connections and applies a 30-second timeout to each read.
 
 > [!IMPORTANT]
 > Native tasks use `task::Signal`. Their `Context` has a no-op waker. Futures that depend on `cx.waker()` need [`nanio::compat`](docs/api.md#wakers) and the `std` build profile.
@@ -81,7 +87,7 @@ Each ratio compares the two runtimes within a round. Values above 1× favor nani
 
 ## Development
 
-Enter the environment with `guix shell -m manifest.scm`. With the toolchain already available, run Make directly.
+The [Make targets](Makefile) use the standalone Rattle compiler and precompiled standard library. See [building an application](docs/api.md#building-an-application) for the required paths and tools.
 
 | Command | Purpose |
 | --- | --- |

@@ -10,14 +10,24 @@ case $mode in
     verify|release|std|dev) ;;
     *) echo "Invalid build mode $mode" >&2; exit 2 ;;
 esac
-if ! command -v rattle >/dev/null; then
-    prefix=$(guix build rattle@0.0-0.3237c14)
-    export PATH="$prefix/bin:$PATH"
+if ! compiler=$(command -v rattle); then
+    echo "Rattle 3237c14 is required on PATH. See the build instructions in README.md." >&2
+    exit 1
 fi
-export RATTLE_LIB=${RATTLE_LIB:-$(dirname "$(realpath "$(command -v rattle)")")/../lib/rattle}
-uring=${LIBURING:-$(guix build liburing)}
+compiler_dir=$(dirname "$(realpath "$compiler")")
+RATTLE_LIB=$(realpath -m "${RATTLE_LIB:-$compiler_dir/../lib/rattle}")
+export RATTLE_LIB
+if [[ ! -f "$RATTLE_LIB/std.rti" ]]; then
+    echo "Set RATTLE_LIB to the directory containing std.rti and the matching Rattle standard library files." >&2
+    exit 1
+fi
 read -r -a cflags <<< "${CFLAGS:-}"
 read -r -a ldflags <<< "${LDFLAGS:-}"
+if [[ -n ${LIBURING:-} ]]; then
+    uring=$(realpath "$LIBURING")
+    cflags+=(-isystem "$uring/include")
+    ldflags+=("-L$uring/lib" "-Wl,-rpath,$uring/lib")
+fi
 std=$out/std
 args=(--threads "$threads")
 contracts=()
@@ -96,7 +106,7 @@ link_app() (
     compile_crate app "$(dirname "$file")" "$file" "${3:-native}"
     local target=$out/$name
     rattle imports --crate-name app --output "$target.imports.o" "${objects[@]}"
-    "${CC:-cc}" "$target.imports.o" "$out/uring.o" -L"$uring/lib" -Wl,-rpath,"$uring/lib" -luring -pthread "${ldflags[@]}" -o "$target.image"
+    "${CC:-cc}" "$target.imports.o" "$out/uring.o" "${ldflags[@]}" -luring -pthread -o "$target.image"
     local link=(--crate-name app --image "$target.image" --output "$target" "${args[@]}")
     if [[ $mode == dev ]]; then
         rattle link --unproved "${link[@]}" "${objects[@]}"
@@ -113,35 +123,18 @@ link_app() (
         cat "$target.verdict" >&2
         exit 1
     fi
-    awk -v RS='' '/^axiom / {
-        if ($2 !~ /^nanio::ffi::nio_[a-z_0-9]+,$/ || !index($0, "\n    #[never_panics]\n")) {
-            print "Unexpected external assumption", $2 > "/dev/stderr"
-            exit 1
-        }
-        n++
-    } END { if (!n) exit 1; printf "Checked %d external no-panic assumptions\n", n }' "$target.axioms"
-    if ! diff -u "$project/ffi/assumptions.txt" "$target.axioms"; then
-        echo "External assumptions differ from reviewed declarations. Check symbols, types, layouts and contracts." >&2
-        exit 1
-    fi
+    bash "$project/tools/check-ffi.sh" "$target.axioms"
     printf 'Built %s\n' "$target"
 )
 
-opcodes() {
-    sed -En '/^    [A-Z_]+ = [0-9]+,$/p' "$1"
-}
-
-if ! cmp <(opcodes "$project/src/ffi.rt") <(opcodes "$project/ffi/uring.c"); then
-    echo "Rattle and C I/O operation codes differ" >&2
-    exit 1
-fi
+bash "$project/tools/check-ffi.sh"
 
 add_interface "$RATTLE_LIB/core"
 add_interface "$RATTLE_LIB/std"
 compile_crate dispatch "$project/dispatch" "$project/dispatch/src/lib.rt"
 trial=("${args[@]}" "${common[@]}" "${interfaces[@]}" "${contracts[@]}")
 compile_crate nanio "$project" "$project/src/lib.rt"
-"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -isystem "$uring/include" "${cflags[@]}" -c "$project/ffi/uring.c" -o "$out/uring.o"
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow "${cflags[@]}" -c "$project/ffi/uring.c" -o "$out/uring.o"
 case ${2:-} in
     '') ;;
     proof-check)

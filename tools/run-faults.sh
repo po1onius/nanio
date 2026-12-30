@@ -1,9 +1,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$(realpath -m "${BUILD_DIR:-build}/faults")
-uring=${LIBURING:-$(guix build liburing)}
+includes=()
+if [[ -n ${LIBURING:-} ]]; then includes+=(-isystem "$LIBURING/include"); fi
 mkdir -p "$out"
-"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -isystem "$uring/include" -c tests/faults.c -o "$out/faults.o"
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow "${includes[@]}" -c tests/faults.c -o "$out/faults.o"
 wrap="-Wl,--wrap=io_uring_queue_init,--wrap=nio_interrupt,--wrap=nio_cancel,--wrap=nio_wait,--wrap=nio_peek"
 export BUILD_DIR="$out" LDFLAGS="${LDFLAGS:-} $out/faults.o $wrap"
 unset NANIO_TEST_SUITE NANIO_TEST_LEGACY NANIO_TEST_CANCEL_BUSY NANIO_TEST_CANCEL_CQE

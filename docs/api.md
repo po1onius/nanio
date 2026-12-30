@@ -121,8 +121,34 @@ The `fs` module also provides `read`, `write`, `rename`, `create_dir`, `remove_f
 
 ## Building an application
 
+### Bazel
+
+Follow the [quick start](../README.md#quick-start) to set up Rattle. The [example targets](../examples/BUILD.bazel) use Rattle's `rattle_binary` rule. Each declares its own entry file and depends on `//:nanio` and `@rattle//library/std`. The [nanio library](../BUILD.bazel) pulls in `//dispatch` and the C bridge. The binaries set `cc_deps = []` to link that bridge and list the foreign contracts under `nanio::ffi`. Before publishing each example, the build checks the operation codes and compares the verdict's assumptions with [the reviewed declarations](../ffi/assumptions.txt).
+
+```sh
+bazel build //examples:basic //examples:echo
+./bazel-bin/examples/basic
+python3 tests/interop.py bazel-bin/examples/echo
+```
+
+### Standalone compiler and Make
+
+Use Rattle `3237c14` on `PATH`, the matching precompiled standard library, a C toolchain, liburing development files, Bash, Make and GNU command line tools. The tests also use Python 3. Set `RATTLE_LIB` to the directory containing `core.rti`, `std.rti` and their companion files if they are outside `<prefix>/lib/rattle`. Set `LIBURING` for a custom prefix with `include/` and `lib/`. Otherwise the compiler and linker use their default search paths.
+
+With the checkout from the quick start, you can prepare those files from the nanio root in Bash.
+
+```bash
+export PATH="$PWD/../rattle/rattle/build:$PATH"
+export RATTLE_LIB="$PWD/build/rattle-lib"
+bazel build --output_groups=code @rattle//library/{core,os,access,heap,global,alloc,std}
+mkdir -p "$RATTLE_LIB"
+for crate in core os access heap global alloc std; do
+    cp bazel-bin/external/rattle+/library/"$crate"/"$crate".{rti,rtc,rtg,rto} "$RATTLE_LIB/"
+done
+```
+
 Run `bash tools/build.sh verify path/to/main.rt app` from the project root to produce `build/app`. The build uses the [example AnTT rules](../examples/proofs/Lib.antt) when the application's directory has no proof files. If you supply your own `proofs/Lib.antt`, add the `ready` rules from `Rattle.nanio.specs` to your `default_tactic`.
 
-The [Guix manifest](../manifest.scm) lists the dependencies. The build scripts can locate missing Rattle and liburing installations through Guix. The first verification checks the Rattle source archive against a fixed checksum and verifies the Linux models and standard library. `RATTLE_THREADS` sets verification parallelism and defaults to eight. Override `RATTLE_LIB`, `RATTLE_SOURCE` or `LIBURING` to select the matching Rattle library directory, source archive or liburing prefix. `make clean` deletes the default `build/` directory including its standard library cache.
+The first verification uses curl to download the pinned Rattle source archive or reads a local archive from `RATTLE_SOURCE`. It checks the SHA-256 digest and verifies the Linux models and standard library. Allow at least 12 GiB of disk space. `RATTLE_THREADS` sets verification parallelism and defaults to eight. `make clean` deletes the default `build/` directory including its standard library cache.
 
 `make faults` uses a separate development build to inject ring wake and cancellation failures, then runs the native suite without `IORING_FEAT_EXT_ARG`. The persistent async cancellation failure case needs kernel support for synchronous cancellation.

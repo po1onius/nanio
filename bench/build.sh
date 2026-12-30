@@ -9,16 +9,20 @@ export CARGO_TARGET_DIR="$out/target"
 export RUSTFLAGS="-C target-cpu=x86-64-v3"
 manifest=bench/tokio/Cargo.toml
 if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
-    exec guix shell rust rust:cargo -- bash bench/build.sh
+    echo "The benchmarks require Cargo and a Rust 2024 toolchain on PATH." >&2
+    exit 1
 fi
 digest=$(cd bench && "${PYTHON:-python3}" -B -c 'from run import source_digest; print(source_digest())')
 rm -f -- "$out/source.sha256" "$out/binaries.sha256"
 printf 'Building standard Tokio, experimental Tokio io_uring and the standalone TCP client\n'
-rattle_path=$(command -v rattle || echo "$(guix build rattle@0.0-0.3237c14)/bin/rattle")
-uring_prefix=${LIBURING:-$(guix build liburing)}
+rattle_path=$(command -v rattle) || { echo "Rattle is required on PATH." >&2; exit 1; }
 {
     realpath "$rattle_path"
-    realpath "$uring_prefix"
+    if [[ -n ${LIBURING:-} ]]; then
+        realpath "$LIBURING"
+    else
+        "${CC:-cc}" -print-file-name=liburing.so
+    fi
     "${CC:-cc}" --version | head -1
 } >"$out/toolchain.txt"
 rustc -vV >"$out/rustc.txt"

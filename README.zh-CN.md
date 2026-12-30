@@ -3,7 +3,7 @@
 <p align="center"><strong>基于 io_uring 的 Linux 异步运行时，使用 Rattle 编写。</strong></p>
 
 <p align="center">
-  <a href="manifest.scm"><img alt="Rattle 3237c14" src="https://img.shields.io/badge/Rattle-3237c14-5447ad"></a>
+  <a href="https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56"><img alt="Rattle 3237c14" src="https://img.shields.io/badge/Rattle-3237c14-5447ad"></a>
   <a href="#快速上手"><img alt="Linux x86-64-v3" src="https://img.shields.io/badge/Linux-x86--64--v3-263750"></a>
   <a href="docs/runtime.md"><img alt="I/O via io_uring" src="https://img.shields.io/badge/I%2FO-io__uring-007769"></a>
 </p>
@@ -31,12 +31,18 @@ nanio 让你在 Rattle 中使用异步任务、定时器、TCP 连接和文件�
 
 需要 x86-64-v3 处理器和允许使用 io_uring、支持 `IORING_FEAT_NODROP` 的 Linux 系统，推荐 Linux 6.1 或更新版本。测试使用 IPv4 和 IPv6 回环地址。容器的系统调用过滤规则可能阻止 io_uring 初始化。
 
-配置好 Guix 和 [chorong 频道](https://github.com/po1onius/cchanl)后，在仓库根目录运行以下命令。[环境清单](manifest.scm)会选用 `rattle@0.0-0.3237c14`、liburing 和构建工具。首次构建建议预留至少 12 GiB 空间。后续构建会复用 `build/std/` 中已验证的标准库。
+安装 [Bazelisk](https://github.com/bazelbuild/bazelisk) 并将命令命名为 `bazel`，也可以直接使用 Bazel 9.3.1。还需要 C 工具链和 liburing 开发文件（使用 2.15 测试）。
+
+将 [Rattle 3237c14](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) 检出到 nanio 的同级目录，按 [Rattle 自举说明](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) 构建编译器。请保留包括 `antt/` 和 `x86-model/` 在内的完整仓库。[Bazel 模块](MODULE.bazel) 默认使用 `../rattle/rattle/build/rattle`。
+
+在 nanio 根目录构建两个示例并运行调度检查。
 
 ```sh
-guix shell -m manifest.scm -- bash tools/build.sh verify examples/basic.rt basic
-./build/basic
+bazel build //examples:basic //examples:echo
+bazel run //examples:basic
 ```
+
+若 Rattle 位于其他目录，在 `build` 或 `run` 后添加 `--override_module=rattle=/path/to/rattle/rattle`。首次构建会下载 Bazel 依赖，包括链接 C 接口所需的 Rust 工具链，并验证 Rattle 标准库。两个示例都会核对[已审查的 C 声明](ffi/assumptions.txt)。
 
 [完整示例](examples/basic.rt)启动两个工作线程，子任务返回 42 时程序以状态码 0 退出。设置 `NANIO_LOG=1` 可在标准错误中查看英文调度与 I/O 日志。
 
@@ -64,7 +70,7 @@ let result = Runtime::new(2).and_then(|rt| {
 });
 ```
 
-要体验网络示例，在开发环境中执行 `NANIO_CLIENTS=4 make echo`。[回显服务](examples/echo.rt)会打印回环地址，接收四个连接，并对每次读取设置 30 秒超时。
+要体验网络示例，运行 `NANIO_CLIENTS=4 bazel run //examples:echo`。[回显服务](examples/echo.rt)会打印回环地址，接收四个连接，并对每次读取设置 30 秒超时。
 
 > [!IMPORTANT]
 > 原生任务使用 `task::Signal`，其 `Context` 中的 Waker 为空操作。依赖 `cx.waker()` 的 Future 需要使用 [`nanio::compat`](docs/api.md#wakers) 和 `std` 构建配置。
@@ -81,7 +87,7 @@ let result = Runtime::new(2).and_then(|rt| {
 
 ## 开发
 
-通过 `guix shell -m manifest.scm` 进入开发环境。已有工具链时可以直接使用 Make。
+[Make 目标](Makefile) 使用独立的 Rattle 编译器和预编译标准库。所需路径和工具见[应用构建说明](docs/api.md#building-an-application)。
 
 | 命令 | 用途 |
 | --- | --- |

@@ -1,0 +1,39 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "nanio_uring",
+    srcs = ["ffi/uring.c"],
+    copts = [
+        "-std=gnu11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wconversion",
+        "-Wshadow",
+    ],
+    linkopts = ["-luring", "-pthread"],
+)
+
+rattle_library(
+    name = "nanio",
+    cc_deps = [":nanio_uring"],
+    const_eval = True,
+    large = True,
+    deps = [
+        "//dispatch",
+        "@rattle//library/std",
+    ],
+)
+
+filegroup(
+    name = "ffi_review",
+    srcs = [
+        "ffi/assumptions.txt",
+        "ffi/uring.c",
+        "src/ffi.rt",
+    ],
+    visibility = ["//examples:__pkg__"],
+)
+
+exports_files(["tools/check-ffi.sh"], visibility = ["//examples:__pkg__"])

@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+load(":review.bzl", "reviewed_example")
+
+[
+    rattle_binary(
+        name = name + ".bin",
+        srcs = [name + ".rt"],
+        root = name + ".rt",
+        axioms = ["nanio::ffi::*"],
+        cc_deps = [],
+        visibility = ["//visibility:private"],
+        deps = [
+            "//:nanio",
+            "@rattle//library/std",
+        ],
+    )
+    for name in ["basic", "echo"]
+]
+
+reviewed_example(name = "basic", binary = ":basic.bin")
+
+reviewed_example(name = "echo", binary = ":echo.bin")

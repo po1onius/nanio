@@ -34,7 +34,7 @@ class Measurements(unittest.TestCase):
     def test_source_digest_covers_reviewed_ffi(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ("tools/build.sh", "tools/verify-std.sh", "bench/build.sh", "ffi/assumptions.txt"):
+            for name in ("tools/build.sh", "tools/check-ffi.sh", "tools/verify-std.sh", "bench/build.sh", "ffi/assumptions.txt"):
                 path = root / name
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(name)

@@ -6,7 +6,7 @@ The suite runs the same workloads with native nanio and Tokio's multithreaded ru
 
 ## Reproduce the measurements
 
-Start in the repository root with the [nanio toolchain](../README.md#quick-start). Add Python 3.10+, a Rust 2024 toolchain, Cargo, `taskset` and `strace`. The runner needs two disjoint CPU sets, access to `/proc` and permission to trace child processes and use io_uring. The scripts can obtain Rust and strace through Guix. Cargo needs the packages in [Cargo.lock](tokio/Cargo.lock) cached or available for download.
+Start in the repository root with the [Make toolchain](../docs/api.md#building-an-application). Add Python 3.10+, a Rust 2024 toolchain, Cargo, `taskset` and `strace`. The runner needs two disjoint CPU sets, access to `/proc` and permission to trace child processes and use io_uring. Cargo needs the packages in [Cargo.lock](tokio/Cargo.lock) cached or available for download.
 
 ```sh
 make bench

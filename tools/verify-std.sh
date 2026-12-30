@@ -4,7 +4,11 @@ out=$(realpath -m "${BUILD_DIR:-build}/std")
 threads=${RATTLE_THREADS:-8}
 mkdir -p "$out"
 if [[ ! -f "$out/source.ok" ]]; then
-    archive=${RATTLE_SOURCE:-$(guix build --source rattle@0.0-0.3237c14)}
+    archive=${RATTLE_SOURCE:-$out/rattle-3237c14.tar.gz}
+    if [[ -z ${RATTLE_SOURCE:-} ]]; then
+        echo "Downloading Rattle 3237c14 for standard library verification"
+        curl -fsSL --retry 3 -o "$archive" https://codeload.github.com/anthropics/rattle/tar.gz/3237c1496bb7566637d2bacf51c67d8c984d4e56
+    fi
     echo "4e5d430bc3da0ac290af65d97899923e08cb2941e95258d198666c8b752446f0  $archive" | sha256sum -c -
     mkdir -p "$out/source"
     tar -xf "$archive" -C "$out/source" --strip-components=1

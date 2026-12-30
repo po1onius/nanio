@@ -1,0 +1,6 @@
+ignore_directories([
+    ".local",
+    "bazel-*",
+    "build",
+    "bench/tokio/target",
+])
