@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/nanio.png" alt="nanio logo" width="160" height="160">
+</p>
+
 <h1 align="center">nanio</h1>
 
 <p align="center"><strong>An async runtime for Rattle on Linux, built around io_uring.</strong></p>

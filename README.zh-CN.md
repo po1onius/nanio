@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/nanio.png" alt="nanio 标志" width="160" height="160">
+</p>
+
 <h1 align="center">nanio</h1>
 
 <p align="center"><strong>基于 io_uring 的 Linux 异步运行时，使用 Rattle 编写。</strong></p>
